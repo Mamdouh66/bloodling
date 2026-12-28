@@ -41,8 +41,8 @@ Take one from [Releases](https://github.com/Mamdouh66/bloodling/releases), or ch
 
 ```sh
 platform=macos-arm64
-archive="bloodling-0.1.0-beta.1-$platform.tar.gz"
-url=https://github.com/Mamdouh66/bloodling/releases/download/v0.1.0-beta.1
+archive="bloodling-0.1.0-beta.2-$platform.tar.gz"
+url=https://github.com/Mamdouh66/bloodling/releases/download/v0.1.0-beta.2
 curl -fLO "$url/$archive" -fLO "$url/SHA256SUMS.txt"
 grep -F "  $archive" SHA256SUMS.txt | shasum -a 256 -c -
 ```

@@ -32,7 +32,7 @@ pub enum ChunkType {
 @derive(cli.Command)
 @cli.Command(
     name: "bloodling"
-    version: "bloodling 0.1.0-beta.1"
+    version: "bloodling 0.1.0-beta.2"
     after_help: "Reads DOCX, PPTX, XLSX, ODT, ODS, ODP, HTML, MHTML, EPUB, Markdown, AsciiDoc, LaTeX, CSV, WebVTT, JATS and USPTO XML,\nemail (EML, MSG), calendars (ICS), Box notes and DoclingDocument JSON. PDF files and images are not supported."
 )
 pub struct Args {

@@ -5,7 +5,7 @@
 # The build and the smoke test write down the commit, and the upload checks both and what GitHub has.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-version=0.1.0-beta.1
+version=0.1.0-beta.2
 out="$PWD/build/release"
 targets=(macos-arm64 linux-arm64 linux-x86_64)
 archives=()
@@ -79,6 +79,8 @@ apt-get update -o Acquire::Languages=none
 apt-get install -y --no-install-recommends binutils-x86-64-linux-gnu
 # Native arm64 builds otherwise inherit the new loader's packed relocations.
 export BLOOD_NO_RELR=1
+# Blood builds for processors with AVX2 or dot products unless told otherwise. A Raspberry Pi 4 has neither.
+export BLOOD_CPU=generic
 build_linux() {
     arch=$1
     triple=$2-unknown-linux-gnu

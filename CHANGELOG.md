@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.0-beta.2
+
+- The Linux programs run on older processors. Those of beta.1 stop with "Illegal instruction" on a Raspberry Pi 4
+  and on x86-64 without AVX2. Nothing else changed.
+
 ## 0.1.0-beta.1
 
 First public version.
