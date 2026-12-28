@@ -1,0 +1,74 @@
+/// Walks the document tree in reading order.
+namespace docling.doc
+
+@derive(Copy)
+pub struct Step {
+    pub node: u32
+    /// Depth below the root of the walk, which has level 0.
+    pub level: u32
+}
+
+/// An iterator over a subtree, without recursion or a stack: it follows the parent links back up.
+pub struct Walk {
+    priv root: u32
+    priv at: u32
+    priv level: u32
+    priv layers: u8
+    priv pictures: bool
+}
+
+/// Walk `root` and everything below it, yielding nodes whose layer is in `layers`. Children of a
+/// picture other than its captions are skipped unless `pictures` is set.
+pub fn Walk.new(root: u32, layers: u8, pictures: bool) -> Walk {
+    Walk { root, at: root, level: 0, layers, pictures }
+}
+
+pub fn Walk.next(mut w: Walk, d: Doc) -> Option<Step> {
+    while w.at != NONE {
+        let id = w.at
+        let level = w.level
+        w.advance(d)
+        if w.layers & d.nodes[id.to_u64()].layer.bit() != 0 { return .Some(Step { node: id, level }) }
+    }
+    .None
+}
+
+/// The first child at or after `c` that the walk may enter.
+priv fn Walk.enter(w: Walk, d: Doc, parent: u32, c: u32) -> u32 {
+    let i = c
+    if w.pictures || !(d.nodes[parent.to_u64()].kind is .Picture) { return i }
+    while i != NONE && !is_caption_of(d, parent, i) { i = d.nodes[i.to_u64()].next }
+    i
+}
+
+priv fn Walk.advance(mut w: Walk, d: Doc) {
+    let id = w.at
+    let down = w.enter(d, id, d.nodes[id.to_u64()].first)
+    if down != NONE {
+        w.at = down
+        w.level += 1
+        return
+    }
+    while id != w.root {
+        let p = d.nodes[id.to_u64()].parent
+        let side = w.enter(d, p, d.nodes[id.to_u64()].next)
+        if side != NONE {
+            w.at = side
+            return
+        }
+        id = p
+        w.level -= 1
+    }
+    w.at = NONE
+}
+
+/// Whether `id` is one of the captions of `owner`.
+pub fn is_caption_of(d: Doc, owner: u32, id: u32) -> bool {
+    let i = d.nodes[owner.to_u64()].captions
+    while i != NONE {
+        let l = d.links[i.to_u64()]
+        if l.node == id { return true }
+        i = l.next
+    }
+    false
+}

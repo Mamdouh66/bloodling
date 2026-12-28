@@ -1,0 +1,492 @@
+/// The block structure of Markdown, as marko reads it with upstream's extensions.
+namespace docling.md
+
+@derive(Copy, Eq)
+priv enum Kind {
+    Blank
+    /// A line across the page.
+    Rule
+    Heading
+    Paragraph
+    /// Indented or fenced code.
+    Code
+    Html
+    /// The definition of a link that other links refer to.
+    Definition
+    Quote
+    List
+    Item
+    Table
+}
+
+@derive(Copy)
+priv struct Block {
+    priv kind: Kind
+    /// Headings: 1 to 6. Lists: 1 if ordered.
+    priv level: u32 = 0
+    /// Headings: a line under the text makes it one.
+    priv underlined: bool = false
+    /// Lists: the first number. Blank lines: their position in the source. Tables: the first cell.
+    priv start: u32 = 0
+    /// Tables: the number of columns and rows.
+    priv cols: u32 = 0
+    priv rows: u32 = 0
+    /// The text, in `Tree.text`.
+    priv text: Piece = Piece { a: 0, b: 0 }
+    /// Code: the language that its fence names.
+    priv lang: Piece = Piece { a: 0, b: 0 }
+    priv first: u32 = NONE
+    priv next: u32 = NONE
+}
+
+priv struct Tree {
+    priv blocks: Vec<Block>
+    priv text: std.bytes.Bytes
+    priv cells: Vec<Piece>
+    priv defs: Definitions
+    /// Cells that were added to rows which are too short.
+    priv padded: u64 = 0
+    /// Work space for the lines of a paragraph and the cells of a row.
+    priv lines: Vec<Piece>
+    priv row: Vec<Piece>
+    /// The header of the table that `table_starts` found.
+    priv head: Vec<Piece>
+}
+
+/// The most cells to add to short rows of tables, as in cmark-gfm.
+priv const MAX_PADDED: u64 = 0x80000
+
+/// Blocks in a row, while they are read.
+@derive(Copy)
+priv struct Chain {
+    priv first: u32 = NONE
+    priv last: u32 = NONE
+    priv before: u32 = NONE
+}
+
+priv fn append(mut t: Tree, mut c: Chain, id: u32) {
+    if c.last == NONE { c.first = id } else { t.blocks[c.last.to_u64()].next = id }
+    c.before = c.last
+    c.last = id
+}
+
+priv fn add_block(mut t: Tree, b: Block) -> u32 {
+    t.blocks.push(b)
+    (t.blocks.len() - 1).to_u32()
+}
+
+/// Parse a document. The first block of the result, or `NONE`, is the first block of the document.
+priv fn parse_blocks(buf: [u8]) -> (Tree, u32) fails { docling.Error } {
+    let t = Tree {
+        blocks: []
+        text: std.bytes.Bytes.with_capacity(buf.len())
+        cells: []
+        defs: new_definitions(buf)
+        lines: []
+        row: []
+        head: []
+    }
+    let s = new_lines()
+    let c = children(mut s, mut t, buf)?
+    (move t, c.first)
+}
+
+/// Read blocks until a line does not belong to the open blocks any more.
+priv fn children(mut s: Lines, mut t: Tree, buf: [u8]) -> Chain fails { docling.Error } {
+    let c = Chain {}
+    while s.pos < buf.len() {
+        let id = block(mut s, mut t, buf)?
+        if id == NONE { break }
+        append(mut t, mut c, id)
+    }
+    c
+}
+
+/// Spaces at the start of a line, at most three.
+@inline
+priv fn indent_of(line: [u8]) -> u64 {
+    let i: u64 = 0
+    while i < line.len() && i < 3 && line[i] == ' ' { i += 1 }
+    i
+}
+
+/// Read one block, or return `NONE` if the line does not belong to the open blocks.
+priv fn block(mut s: Lines, mut t: Tree, buf: [u8]) -> u32 fails { docling.Error } {
+    let at = content(mut s, buf)
+    if at == NOPE { return NONE }
+    let line = buf[at..s.end]
+    match simple(mut s, buf, at, line) {
+        .Rule => {
+            consume(mut s, buf)
+            return add_block(mut t, Block { kind: .Rule })
+        },
+        .Fence => return fenced(mut s, mut t, buf, line),
+        .Heading => return heading(mut s, mut t, buf, line),
+        .List => return list(mut s, mut t, buf, at)?,
+        .Quote => {
+            push_open(mut s, Open { kind: .Quote })?
+            let c = children(mut s, mut t, buf)?
+            pop_open(mut s)
+            return add_block(mut t, Block { kind: .Quote, first: c.first })
+        },
+        .Blank => {
+            let start = s.pos.to_u32()
+            blanks(mut s, buf)
+            return add_block(mut t, Block { kind: .Blank, start })
+        },
+        .Html => return html_block(mut s, mut t, buf, line),
+        .Definition => {
+            let r = definition_at(mut s, buf, at)
+            if r.end > 0 {
+                define(mut t.defs, buf, r)
+                s.pos = r.end
+                leave_first(mut s)
+                return add_block(mut t, Block { kind: .Definition })
+            }
+        },
+        .Other => {},
+    }
+    if table_starts(mut s, mut t, buf) { return table(mut s, mut t, buf) }
+    let (code, _) = code_line(mut s, buf)
+    if code != NOPE { return indented(mut s, mut t, buf) }
+    paragraph(mut s, mut t, buf)
+}
+
+/// What a line starts, going by the line alone.
+@derive(Copy, Eq)
+priv enum Start {
+    Rule
+    Fence
+    Heading
+    List
+    Quote
+    Blank
+    Html
+    /// Perhaps the definition of a link.
+    Definition
+    Other
+}
+
+/// Tell the blocks that show at the start of a line apart, in the order upstream tries them.
+priv fn simple(mut s: Lines, buf: [u8], at: u64, line: [u8]) -> Start {
+    let i = indent_of(line)
+    let c = if i < line.len() { line[i] } else { '\n' }
+    match c {
+        '-' | '*' | '_' | '+' => {
+            if is_rule(line) { return .Rule }
+            if marker(line).b > 0 { return .List }
+        },
+        '`' | '~' => if fence(line).b > 0 { return .Fence },
+        '#' => if heading_text(line).a > 0 { return .Heading },
+        '>' => if quote_starts(mut s, buf) { return .Quote },
+        '<' => if html_kind(line) > 0 { return .Html },
+        '[' => return .Definition,
+        ' ' | '\t' | '\n' => if is_blank_line(line) { return .Blank },
+        _ => if (c >= '0' && c <= '9') || c >= 0x80 {
+            if marker(line).b > 0 { return .List }
+        },
+    }
+    .Other
+}
+
+priv fn is_blank_line(line: [u8]) -> bool {
+    for c in line { if c != ' ' && c != '\t' && c != '\n' { return false } }
+    true
+}
+
+priv fn blanks(mut s: Lines, buf: [u8]) {
+    while s.pos < buf.len() {
+        let at = content(mut s, buf)
+        if at == NOPE || !is_blank_line(buf[at..s.end]) { return }
+        consume(mut s, buf)
+    }
+}
+
+/// Three or more of the same mark, and nothing else but whitespace.
+priv fn is_rule(line: [u8]) -> bool {
+    let i = indent_of(line)
+    let mark = line[i]
+    if mark == '+' { return false }
+    let count: u64 = 0
+    while i < line.len() && line[i] != '\n' {
+        if line[i] == mark { count += 1; i += 1; continue }
+        let w = docling.text.space_len(line, i)
+        if w == 0 { return false }
+        i += w
+    }
+    count >= 3
+}
+
+/// The marker of a list item in a line, or an empty piece.
+priv fn marker(line: [u8]) -> Piece {
+    let none = Piece { a: 0, b: 0 }
+    let from = indent_of(line)
+    let i = from
+    if i == line.len() { return none }
+    if line[i] == '-' || line[i] == '*' || line[i] == '+' {
+        i += 1
+    } else {
+        let digits: u64 = 0
+        while i < line.len() && digits < 9 && docling.unicode.is_decimal(docling.text.char_at(line, i)) {
+            i += docling.text.char_len(line, i)
+            digits += 1
+        }
+        if digits == 0 || i >= line.len() || (line[i] != '.' && line[i] != ')') { return none }
+        i += 1
+    }
+    if i < line.len() && line[i] != ' ' && line[i] != '\t' && line[i] != '\n' { return none }
+    Piece { a: from.to_u32(), b: i.to_u32() }
+}
+
+/// Whether a quote starts here. The rest of a tab that an outer block ends in can push the `>` too far
+/// to the right.
+priv fn quote_starts(mut s: Lines, buf: [u8]) -> bool {
+    load(mut s, buf)
+    let k = s.scans[s.depth]
+    take_quote(mut k, buf, s.end, false)
+    k.ok
+}
+
+/// The text of a heading line. `a` is 0 if it is no heading.
+priv fn heading_text(line: [u8]) -> Piece {
+    let none = Piece { a: 0, b: 0 }
+    let from = indent_of(line)
+    let i = from
+    while i < line.len() && line[i] == '#' { i += 1 }
+    if i - from > 6 || i == from { return none }
+    let end = if line[line.len() - 1] == '\n' { line.len() - 1 } else { line.len() }
+    if i < end && line[i] != ' ' && line[i] != '\t' { return none }
+    let b = end
+    while b > i && (line[b - 1] == ' ' || line[b - 1] == '\t') { b -= 1 }
+    // Closing marks count if there is a space before them.
+    let c = b
+    while c > i && line[c - 1] == '#' { c -= 1 }
+    if c < b && c > i && (line[c - 1] == ' ' || line[c - 1] == '\t') { b = c }
+    while b > i && (line[b - 1] == ' ' || line[b - 1] == '\t') { b -= 1 }
+    while i < b && (line[i] == ' ' || line[i] == '\t') { i += 1 }
+    Piece { a: i.to_u32(), b: b.to_u32() }
+}
+
+priv fn heading(mut s: Lines, mut t: Tree, buf: [u8], line: [u8]) -> u32 {
+    let p = heading_text(line)
+    let from = indent_of(line)
+    let level: u32 = 0
+    while from + level.to_u64() < line.len() && line[from + level.to_u64()] == '#' { level += 1 }
+    let text = put(mut t, line[p.a.to_u64()..p.b.to_u64()])
+    consume(mut s, buf)
+    add_block(mut t, Block { kind: .Heading, level, text })
+}
+
+/// Copy a text into the tree.
+priv fn put(mut t: Tree, s: [u8]) -> Piece {
+    let a = t.text.len().to_u32()
+    t.text.push_bytes(s)
+    Piece { a, b: t.text.len().to_u32() }
+}
+
+/// The marks that open a code block, or an empty piece.
+priv fn fence(line: [u8]) -> Piece {
+    let from = indent_of(line)
+    let i = from
+    let mark = line[i]
+    while i < line.len() && line[i] == mark { i += 1 }
+    if i - from < 3 || (mark == '`' && line.find_byte(i, line.len(), '`') < line.len()) {
+        return Piece { a: 0, b: 0 }
+    }
+    Piece { a: from.to_u32(), b: i.to_u32() }
+}
+
+priv fn fenced(mut s: Lines, mut t: Tree, buf: [u8], line: [u8]) -> u32 {
+    let f = fence(line)
+    let mark = line[f.a.to_u64()]
+    let info = docling.text.trim_start(line[f.b.to_u64()..])
+    let n: u64 = 0
+    while n < info.len() && info[n] != ' ' && info[n] != '\t' && info[n] != '\n' { n += 1 }
+    let lang_a = t.text.len().to_u32()
+    push_unescaped(mut t.text, info[0..n])
+    let lang = Piece { a: lang_a, b: t.text.len().to_u32() }
+    consume(mut s, buf)
+    let a = t.text.len().to_u32()
+    while true {
+        let at = content(mut s, buf)
+        if at == NOPE { break }
+        let l = buf[at..s.end]
+        consume(mut s, buf)
+        if closes(l, mark, f.b.to_u64() - f.a.to_u64()) { break }
+        let k = Scan { i: 0, lo: f.a.to_u64(), hi: f.a.to_u64() }
+        settle(mut k, l, l.len())
+        t.text.push_bytes(if !k.ok { docling.text.trim_start(l) } else if k.virt > 0 { l[l.len() - 1..] } else { l[k.i..] })
+    }
+    add_block(mut t, Block { kind: .Code, text: Piece { a, b: t.text.len().to_u32() }, lang })
+}
+
+/// Whether a line closes a code block that `count` marks have opened.
+priv fn closes(line: [u8], mark: u8, count: u64) -> bool {
+    let from = indent_of(line)
+    let i = from
+    while i < line.len() && line[i] == mark { i += 1 }
+    i - from >= count && docling.text.is_blank(line[i..])
+}
+
+/// Read indented code.
+priv fn indented(mut s: Lines, mut t: Tree, buf: [u8]) -> u32 {
+    // The columns to take off a blank line: upstream takes the marks of the open blocks off twice, which
+    // works out only if all of them are spaces.
+    let wide: u64 = 4
+    for i in 0..s.depth {
+        match s.open[i].kind {
+            .Quote => { wide = NOPE; break },
+            .Item => {
+                if i >= s.fresh { wide = NOPE; break }
+                wide += s.open[i].wide
+            },
+            .List => {},
+        }
+    }
+    let a = t.text.len()
+    let (from, spaces) = code_line(mut s, buf)
+    push_code(mut t, buf[from..s.end], spaces)
+    let keep = t.text.len()
+    consume(mut s, buf)
+    s.anchor = s.pos
+    while s.pos < buf.len() {
+        let at = content(mut s, buf)
+        if at != NOPE && is_blank_line(buf[at..s.end]) {
+            let line = buf[at..s.end]
+            let k = Scan { i: 0, lo: wide, hi: wide }
+            settle(mut k, line, line.len())
+            if wide != NOPE && k.ok && k.virt == 0 && (k.i < line.len() || k.pend > 0) {
+                push_code(mut t, line[k.i..], k.pend)
+            } else {
+                t.text.push_byte('\n')
+            }
+            consume(mut s, buf)
+            continue
+        }
+        let (next, more) = code_line(mut s, buf)
+        if next == NOPE { s.pos = s.anchor; break }
+        push_code(mut t, buf[next..s.end], more)
+        keep = t.text.len()
+        consume(mut s, buf)
+        s.anchor = s.pos
+    }
+    while keep > a && t.text.byte(keep - 1) == '\n' { keep -= 1 }
+    t.text.truncate(keep)
+    t.text.push_byte('\n')
+    add_block(mut t, Block { kind: .Code, text: Piece { a: a.to_u32(), b: t.text.len().to_u32() } })
+}
+
+priv fn push_code(mut t: Tree, s: [u8], spaces: u64) {
+    for _ in 0..spaces { t.text.push_byte(' ') }
+    t.text.push_bytes(s)
+}
+
+priv fn html_block(mut s: Lines, mut t: Tree, buf: [u8], line: [u8]) -> u32 {
+    let kind = html_kind(line)
+    let name = tag_run(line, indent_of(line) + 1)
+    let a = t.text.len().to_u32()
+    while true {
+        let at = content(mut s, buf)
+        if at == NOPE { break }
+        let l = buf[at..s.end]
+        if kind >= 6 {
+            if is_blank_line(l) { break }
+            t.text.push_bytes(l)
+            consume(mut s, buf)
+        } else {
+            t.text.push_bytes(l)
+            consume(mut s, buf)
+            if html_ends(l, kind, name) { break }
+        }
+    }
+    add_block(mut t, Block { kind: .Html, text: Piece { a, b: t.text.len().to_u32() } })
+}
+
+/// Read a list. The current line starts its first item.
+priv fn list(mut s: Lines, mut t: Tree, buf: [u8], at: u64) -> u32 fails { docling.Error } {
+    let m = marker(buf[at..s.end])
+    let mark = buf[at + m.b.to_u64() - 1]
+    let ordered = mark == '.' || mark == ')'
+    let start: u32 = 1
+    if ordered {
+        start = 0
+        let i = at + m.a.to_u64()
+        while i + 1 < at + m.b.to_u64() {
+            start = start * 10 + docling.unicode.decimal_value(docling.text.char_at(buf, i))
+            i += docling.text.char_len(buf, i)
+        }
+    }
+    push_open(mut s, Open { kind: .List, ordered, mark })?
+    s.anchor = s.pos
+    let c = Chain {}
+    while s.pos < buf.len() {
+        let o = item_at(mut s, buf)
+        if o.wide > 0 {
+            let from = s.pos
+            let id = item(mut s, mut t, buf, o)?
+            append(mut t, mut c, id)
+            if s.pos == from { consume(mut s, buf) }
+            s.anchor = s.pos
+            continue
+        }
+        let line_at = content(mut s, buf)
+        if line_at == NOPE || !is_blank_line(buf[line_at..s.end]) { s.pos = s.anchor; break }
+        blanks(mut s, buf)
+    }
+    pop_open(mut s)
+    add_block(mut t, Block { kind: .List, level: if ordered { 1 } else { 0 }, start, first: c.first })
+}
+
+/// The item that starts on this line in the innermost open list. Its `wide` is 0 if there is none.
+priv fn item_at(mut s: Lines, buf: [u8]) -> Open {
+    let none = Open { kind: .Item }
+    let at = content(mut s, buf)
+    if at == NOPE { return none }
+    let line = buf[at..s.end]
+    let m = marker(line)
+    if m.b == 0 { return none }
+    let mark = line[m.b.to_u64() - 1]
+    if mark != s.open[s.depth - 1].mark { return none }
+    if (mark == '-' || mark == '*') && is_rule(line) { return none }
+    let k = scan_at(s, buf, s.depth)
+    let bullet = Piece { a: (at + m.a.to_u64()).to_u32(), b: (at + m.b.to_u64()).to_u32() }
+    let size = docling.text.count_chars(buf[bullet.a.to_u64()..bullet.b.to_u64()])
+    let indent = k.pend + m.a.to_u64()
+    let mid: u64 = 0
+    let i = m.b.to_u64()
+    if !docling.text.is_blank(line[i..]) {
+        let col = k.col + m.a.to_u64() + size
+        while i < line.len() && (line[i] == ' ' || line[i] == '\t') {
+            mid += if line[i] == '\t' { 4 - (col + mid) % 4 } else { 1 }
+            i += 1
+        }
+        if mid > 4 { mid = 1 }
+    }
+    Open { kind: .Item, indent, bullet, mid, wide: size + indent + std.num.max(mid, 1) }
+}
+
+priv fn item(mut s: Lines, mut t: Tree, buf: [u8], o: Open) -> u32 fails { docling.Error } {
+    push_open(mut s, o)?
+    let c = Chain {}
+    let at = content(mut s, buf)
+    let empty = false
+    if at != NOPE && is_blank_line(buf[at..s.end]) {
+        consume(mut s, buf)
+        at = content(mut s, buf)
+        empty = at == NOPE || is_blank_line(buf[at..s.end])
+    }
+    if !empty {
+        c = children(mut s, mut t, buf)?
+        if c.last != NONE && t.blocks[c.last.to_u64()].kind == .Blank {
+            // Blank lines at the end are not part of the item.
+            if c.before == NONE {
+                c.first = NONE
+            } else {
+                t.blocks[c.before.to_u64()].next = NONE
+                s.pos = t.blocks[c.last.to_u64()].start.to_u64()
+            }
+        }
+    }
+    pop_open(mut s)
+    add_block(mut t, Block { kind: .Item, first: c.first })
+}

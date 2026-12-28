@@ -1,0 +1,49 @@
+namespace docling.webvtt
+
+priv fn read(s: [u8]) -> docling.doc.Doc fails { docling.Error } {
+    convert(s, docling.Info { filename: "sample.vtt", dir: "" })?
+}
+
+test "WebVTT stable ordering, headers, identifiers and settings" {
+    let doc = read("\u{feff}WEBVTT  Example  \rKind: captions\r\n\r\nNOTE one\r00:02.000 --> 00:03.250 align:left\rLast\r\rintro\r00:01.000 --> 00:04.000\rFirst\r\r00:01.000 --> 00:02.000\rSecond")?
+    assert doc.nodes[2].label == .Title
+    assert std.bytes.eq(doc.get(doc.nodes[2].text), "Example")
+    assert doc.nodes[3].kind == .Track
+    assert std.bytes.eq(doc.get(doc.nodes[4].text), "First")
+    assert std.bytes.eq(doc.get(doc.nodes[5].text), "Second")
+    assert doc.sources[2].end == 3.25
+    assert std.bytes.eq(doc.get(doc.sources[0].identifier), "intro")
+}
+
+test "WebVTT multiline voice, escaped text and nested formatting" {
+    let doc = read("WEBVTT\n\n00:01.000 --> 00:05.000\n<v A &amp; B>Hello\n<b><i>there</i></b></v> and <FONT>after</FONT><00:01.250>wards&#33;")?
+    assert doc.sources.len() == 3
+    assert doc.nodes[4].label == .Inline
+    assert std.bytes.eq(doc.get(doc.sources[1].voice), "A & B")
+    assert !doc.sources[2].voice.is_some()
+    assert doc.nodes[5].fmt == (docling.doc.PLAIN | docling.doc.BOLD | docling.doc.ITALIC)
+    assert std.bytes.eq(doc.get(doc.nodes[6].text), " and afterwards!")
+}
+
+test "WebVTT ruby readings and mismatched end tags" {
+    let doc = read("WEBVTT\n\n00:00.000 --> 00:01.000\n<ruby>東京<rt>とうきょう</ruby>です。<i>ok</b>!")?
+    assert doc.sources.len() == 4
+    assert std.bytes.eq(doc.get(doc.nodes[4].text), "東京")
+    assert doc.nodes[7].fmt == (docling.doc.PLAIN | docling.doc.ITALIC)
+}
+
+test "WebVTT malformed cues skipped and blank cues retain the track" {
+    assert (try read("WEBVTTx\n")).is_err()
+    assert (try read(b"WEBVTT\n\x81")).is_err()
+    let doc = read("WEBVTT\n\n00:00.999 --> 00:00.999\nbad\n\n00:00.000 --> 00:01.000\nbad&#10;line\n\n01:02:03.456 --> 01:02:04.567")?
+    assert doc.count(.Track) == 1
+    assert doc.count(.Text) == 0
+}
+
+test "WebVTT repeated voice annotations have a bounded serialized size" {
+    let s = "WEBVTT\n\n00:00.000 --> 00:01.000\n<v "
+    s.push("x".repeat(65536))
+    s.push(">")
+    s.push("<b>a</b>".repeat(2050))
+    assert (try read(s)).is_err()
+}

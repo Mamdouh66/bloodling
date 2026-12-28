@@ -1,0 +1,635 @@
+/// Mailboxes of an address header, by the rules of mail-parser's `addresses.py` and Python's `email.utils.getaddresses`.
+///
+/// mail-parser finds the mailboxes itself and drops every one that is not a complete address. It takes the names from
+/// Python's older parser if that one finds the same addresses, or else from the text before the `<`.
+namespace docling.email
+
+priv struct Item {
+    from: u64
+    to: u64
+    /// The item without its comments.
+    text: std.bytes.Bytes
+    /// The first pair of angle brackets in `text`, and how many there are.
+    left: u64
+    right: u64
+    angles: u64
+    bad: bool
+    comments: u64
+}
+
+/// The mailboxes of one header value.
+pub fn parse_addresses(raw: [u8]) -> Vec<Address> {
+    let out: Vec<Address> = []
+    for item in scan(raw) {
+        if item.bad { continue }
+        let source = raw[item.from..item.to]
+        let text = item.text.view_of()
+        let name = std.bytes.Bytes.new()
+        let addr = std.bytes.Bytes.new()
+        if item.angles > 0 {
+            if item.angles != 1 || trim_ascii_ws(text[item.right + 1..]).len() > 0 { continue }
+            let .Some(a) = mailbox(text[item.left + 1..item.right]) else { continue }
+            addr = a
+            name = phrase_name(display_source(text[0..item.left], true).view_of())
+        } else {
+            let .Some(a) = mailbox(text) else { continue }
+            addr = a
+        }
+        if (try std.bytes.validate_utf8(source)) is .Ok(_) {
+            let shown = display_source(if item.comments < 16 { source } else { text }, item.angles > 0)
+            if one_address(shown.view_of()) is .Some(found) && found.addr.view_of() == addr.view_of() {
+                name = make_bytes(found.name.view_of())
+            }
+        }
+        if name.view_of() == addr.view_of() { name = std.bytes.Bytes.new() }
+        out.push(Address { name, addr })
+    }
+    out
+}
+
+/// Split a header at its commas and groups.
+priv fn scan(raw: [u8]) -> Vec<Item> {
+    let items: Vec<Item> = []
+    let cur = Item { from: 0, to: 0, text: std.bytes.Bytes.new(), left: 0, right: 0, angles: 0, bad: false, comments: 0 }
+    let open = false
+    let comment: u64 = 0
+    let quote = false
+    let literal = false
+    let escaped = false
+    let group = false
+    for i in 0..raw.len() {
+        let b = raw[i]
+        if escaped {
+            if comment == 0 { cur.text.push_byte(b) }
+            escaped = false
+            continue
+        }
+        if b == '\\' && (quote || comment > 0 || literal) {
+            escaped = true
+            if comment == 0 { cur.text.push_byte(b) }
+            continue
+        }
+        if comment > 0 {
+            if b == '(' {
+                comment += 1
+                cur.comments = std.num.max(cur.comments, comment)
+            } else if b == ')' {
+                comment -= 1
+            }
+            continue
+        }
+        if quote || literal {
+            cur.text.push_byte(b)
+            if quote && b == '"' { quote = false }
+            if literal && b == ']' { literal = false }
+            continue
+        }
+        match b {
+            '(' => {
+                comment = 1
+                cur.comments = std.num.max(cur.comments, 1)
+                cur.text.push_byte(' ')
+            },
+            '"' => {
+                quote = true
+                cur.text.push_byte(b)
+            },
+            '[' => {
+                literal = true
+                cur.text.push_byte(b)
+            },
+            '<' => {
+                if open { cur.bad = true } else if cur.angles == 0 { cur.left = cur.text.len() }
+                open = true
+                cur.text.push_byte(b)
+            },
+            '>' => {
+                if !open { cur.bad = true } else {
+                    if cur.angles == 0 { cur.right = cur.text.len() }
+                    cur.angles += 1
+                }
+                open = false
+                cur.text.push_byte(b)
+            },
+            ',' if !open => cur = finish(mut items, move cur, raw, i),
+            ':' if !open => {
+                if group || cur.angles > 0 {
+                    cur.bad = true
+                    cur.text.push_byte(b)
+                } else {
+                    group = true
+                    cur.text.clear()
+                    cur.from = i + 1
+                }
+            },
+            ';' if !open => {
+                if !group { cur.bad = true }
+                cur = finish(mut items, move cur, raw, i)
+                group = false
+            },
+            _ => {
+                if b == ')' || b == ']' { cur.bad = true }
+                cur.text.push_byte(b)
+            },
+        }
+    }
+    if quote || comment > 0 || literal || open || escaped || group { cur.bad = true }
+    let _ = finish(mut items, move cur, raw, raw.len())
+    items
+}
+
+priv fn finish(mut items: Vec<Item>, move cur: Item, raw: [u8], end: u64) -> Item {
+    if trim_ascii_ws(cur.text.view_of()).len() > 0 {
+        cur.to = end
+        items.push(move cur)
+    }
+    Item { from: end + 1, to: 0, text: std.bytes.Bytes.new(), left: 0, right: 0, angles: 0, bad: false, comments: 0 }
+}
+
+/// A line break with the white space after it becomes one space.
+priv fn fold_to_space(s: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        let k = if s[i] == '\r' && i + 1 < s.len() { i + 1 } else { i }
+        if s[k] == '\n' && k + 1 < s.len() && (s[k + 1] == ' ' || s[k + 1] == '\t') {
+            k += 1
+            while k < s.len() && (s[k] == ' ' || s[k] == '\t') { k += 1 }
+            out.push_byte(' ')
+            i = k
+            continue
+        }
+        out.push_byte(s[i])
+        i += 1
+    }
+    out
+}
+
+@inline
+priv fn skip_blanks(s: [u8], from: u64) -> u64 {
+    let i = from
+    while i < s.len() && (s[i] == ' ' || s[i] == '\t') { i += 1 }
+    i
+}
+
+/// The end of an atom, or of a quoted string or a literal in brackets. It is `from` if there is none.
+priv fn skip_word(s: [u8], from: u64, close: u8) -> u64 {
+    if from >= s.len() { return from }
+    if close != 0 {
+        let i = from + 1
+        while i < s.len() {
+            if s[i] == close { return i + 1 }
+            if s[i] == '\r' || s[i] == '\n' || (close == ']' && s[i] == '[') { return from }
+            if s[i] == '\\' {
+                i += 1
+                if i >= s.len() || s[i] == '\r' || s[i] == '\n' { return from }
+            }
+            i += 1
+        }
+        return from
+    }
+    let i = from
+    while i < s.len() {
+        let ok = is_alnum(s[i]) || s[i] >= 0x80 || match s[i] {
+            '!' | '#' | '$' | '%' | '&' | '\'' | '*' | '+' | '/' | '=' | '?' | '^' | '_' | '`' | '{' | '|' | '}' | '~' | '-' => true,
+            _ => false,
+        }
+        if !ok { break }
+        i += 1
+    }
+    i
+}
+
+/// Whether all of `s` is `local@domain`.
+priv fn is_addr_spec(s: [u8]) -> bool {
+    let i: u64 = 0
+    while true {
+        let end = skip_word(s, i, if i < s.len() && s[i] == '"' { '"' } else { 0 })
+        if end == i { return false }
+        i = skip_blanks(s, end)
+        if i >= s.len() { return false }
+        if s[i] == '@' { break }
+        if s[i] != '.' { return false }
+        i = skip_blanks(s, i + 1)
+    }
+    i = skip_blanks(s, i + 1)
+    if i < s.len() && s[i] == '[' { return skip_word(s, i, ']') == s.len() }
+    while true {
+        let end = skip_word(s, i, 0)
+        if end == i { return false }
+        if end == s.len() { return true }
+        i = skip_blanks(s, end)
+        if i >= s.len() || s[i] != '.' { return false }
+        i = skip_blanks(s, i + 1)
+    }
+    false
+}
+
+/// The address in `value`, or nothing if it is not exactly one.
+priv fn mailbox(value: [u8]) -> Option<std.bytes.Bytes> {
+    if (try std.bytes.validate_utf8(value)) is .Err(_) { return .None }
+    let flat = fold_to_space(value)
+    let s = trim_ascii_ws(flat.view_of())
+    if s.len() > 0 && (s[0] == '@' || s[0] == ',') {
+        // An old route, `@one,@two:name@host`.
+        let literal = false
+        let escaped = false
+        let start: u64 = 0
+        let ended = false
+        let domains: u64 = 0
+        for i in 0..s.len() {
+            let b = s[i]
+            if escaped { escaped = false } else if b == '\\' && literal { escaped = true } else if b == '[' { literal = true } else if b == ']' {
+                literal = false
+            } else if !literal && (b == ',' || b == ':') {
+                let domain = trim_ascii_ws(s[start..i])
+                if domain.len() > 0 {
+                    let probe = make_bytes("route")
+                    probe.push_bytes(domain)
+                    if domain[0] != '@' || !is_addr_spec(probe.view_of()) { return .None }
+                    domains += 1
+                }
+                start = i + 1
+                if b == ':' {
+                    ended = true
+                    break
+                }
+            }
+        }
+        if !ended || domains == 0 { return .None }
+        s = trim_ascii_ws(s[start..])
+    }
+    if !is_addr_spec(s) { return .None }
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let quoted = false
+    let literal = false
+    let escaped = false
+    for b in s {
+        if escaped { escaped = false } else if b == '\\' && (quoted || literal) { escaped = true } else if b == '"' && !literal { quoted = !quoted } else if b == '[' && !quoted {
+            literal = true
+        } else if b == ']' && literal { literal = false }
+        if (b != ' ' && b != '\t') || quoted || literal { out.push_byte(b) }
+    }
+    .Some(out)
+}
+
+/// The words of a display name without their quotes. Bytes that are no UTF-8 become `\udcXX`.
+priv fn phrase_name(s: [u8]) -> std.bytes.Bytes {
+    let flat = fold_to_space(s)
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let quoted = false
+    let escaped = false
+    for b in trim_ascii_ws(flat.view_of()) {
+        if escaped {
+            out.push_byte(b)
+            escaped = false
+        } else if b == '\\' && quoted { escaped = true } else if b == '"' { quoted = !quoted } else { out.push_byte(b) }
+    }
+    let t = trim_ascii_ws(out.view_of())
+    if (try std.bytes.validate_utf8(t)) is .Ok(_) { return make_bytes(t) }
+    let safe = std.bytes.Bytes.with_capacity(t.len() * 2)
+    let i: u64 = 0
+    while i < t.len() {
+        let size: u64 = if t[i] < 0x80 { 1 } else if t[i] < 0xE0 { 2 } else if t[i] < 0xF0 { 3 } else { 4 }
+        if i + size <= t.len() && (try std.bytes.validate_utf8(t[i..i + size])) is .Ok(_) {
+            safe.push_bytes(t[i..i + size])
+            i += size
+        } else {
+            push_escape(mut safe, t[i])
+            i += 1
+        }
+    }
+    safe
+}
+
+/// The text of the encoded word at `i` of a display name, and where it ends.
+priv fn display_word(s: [u8], i: u64, comment: bool) -> Option<(std.bytes.Bytes, u64)> {
+    let .Some(w) = word_at(s, i) else { return .None }
+    let end = w.end
+    if i > 0 && !is_ascii_ws(s[i - 1]) && !(comment && s[i - 1] == '(') { return .None }
+    if end < s.len() && !is_ascii_ws(s[end]) && !(comment && s[end] == ')') { return .None }
+    let .Some(text) = word_text(w) else { return .None }
+    for b in text.view_of() { if b < 32 && b != '\t' { return .None } }
+    .Some((text, end))
+}
+
+/// Decode the encoded words in names and comments, and quote the result.
+priv fn display_source(value: [u8], phrase: bool) -> std.bytes.Bytes {
+    let flat = fold_to_space(value)
+    let s = flat.view_of()
+    let names = phrase
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let comment: u64 = 0
+    let quoted = false
+    let escaped = false
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s[i]
+        if escaped { escaped = false } else if b == '\\' && (quoted || comment > 0) { escaped = true } else if comment > 0 && b == ')' {
+            comment -= 1
+        } else if !quoted && b == '(' { comment += 1 } else if comment == 0 && b == '"' { quoted = !quoted } else if !quoted && comment == 0 && b == '<' {
+            names = false
+        } else if !quoted && (comment > 0 || names) && b == '=' {
+            if display_word(s, i, comment > 0) is .Some((first, stop)) {
+                let text = make_bytes(first.view_of())
+                let end = stop
+                while end < s.len() {
+                    let next = skip_blanks(s, end)
+                    if next == end { break }
+                    let .Some((more, after)) = display_word(s, next, comment > 0) else { break }
+                    text.push_bytes(more.view_of())
+                    end = after
+                }
+                if comment == 0 { out.push_byte('"') }
+                for c in text.view_of() {
+                    if c == '\\' || (comment > 0 && (c == '(' || c == ')')) || (comment == 0 && c == '"') { out.push_byte('\\') }
+                    out.push_byte(c)
+                }
+                if comment == 0 { out.push_byte('"') }
+                i = end
+                continue
+            }
+        }
+        out.push_byte(b)
+        i += 1
+    }
+    out
+}
+
+// Python's `_parseaddr.AddrlistClass`.
+
+priv struct Reader {
+    pos: u64 = 0
+    comments: std.bytes.Bytes
+    commented: bool = false
+}
+
+priv fn is_atom_end(b: u8) -> bool { b == '.' || is_phrase_end(b) }
+
+priv fn is_phrase_end(b: u8) -> bool {
+    match b {
+        '(' | ')' | '<' | '>' | '@' | ',' | ':' | ';' | '"' | '[' | ']' | ' ' | '\t' | '\r' | '\n' => true,
+        _ => false,
+    }
+}
+
+/// The only address that Python's strict parser finds in `s`. If it finds none or more, it is of no use here.
+priv fn one_address(s: [u8]) -> Option<Address> {
+    let found = strict_addresses(s)
+    if found.len() != 1 || found[0].addr.len() == 0 { return .None }
+    .Some(Address { name: make_bytes(found[0].name.view_of()), addr: make_bytes(found[0].addr.view_of()) })
+}
+
+/// `email.utils.getaddresses` for one header. If something is wrong, the result is one empty address.
+priv fn strict_addresses(s: [u8]) -> Vec<Address> {
+    let nothing: Vec<Address> = [no_address()]
+    let (plain, commas) = without_quotes(s)
+    if !balanced(plain.view_of()) { return nothing }
+    let out: Vec<Address> = []
+    let r = Reader { comments: std.bytes.Bytes.new() }
+    while r.pos < s.len() {
+        let before = out.len()
+        read_address(s, mut r, mut out, 0)
+        if out.len() == before { out.push(no_address()) }
+        if out.len() > commas + 1 { return nothing }
+    }
+    if out.len() != commas + 1 { return nothing }
+    for i in 0..out.len() {
+        let a = out[i].addr.view_of()
+        if a.find_byte(0, a.len(), '[') < a.len() { out[i] = no_address() }
+    }
+    out
+}
+
+priv fn no_address() -> Address { Address { name: std.bytes.Bytes.new(), addr: std.bytes.Bytes.new() } }
+
+/// `s` without its quoted strings, and how many commas it has outside of them.
+priv fn without_quotes(s: [u8]) -> (std.bytes.Bytes, u64) {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let start: u64 = 0
+    let open: Option<u64> = .None
+    let i: u64 = 0
+    while i < s.len() {
+        if s[i] == '\\' {
+            i += 2
+            continue
+        }
+        if s[i] == '"' {
+            match open {
+                .None => open = .Some(i),
+                .Some(at) => {
+                    if start < at { out.push_bytes(s[start..at]) }
+                    start = i + 1
+                    open = .None
+                },
+            }
+        }
+        i += 1
+    }
+    if start < s.len() { out.push_bytes(s[start..]) }
+    let commas = std.bytes.count_byte(out.view_of(), ',')
+    (out, commas)
+}
+
+priv fn balanced(s: [u8]) -> bool {
+    let open: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        if s[i] == '\\' {
+            i += 2
+            continue
+        }
+        if s[i] == '(' { open += 1 }
+        if s[i] == ')' {
+            if open == 0 { return false }
+            open -= 1
+        }
+        i += 1
+    }
+    open == 0
+}
+
+priv fn add_comment(s: [u8], mut r: Reader) {
+    let c = read_delimited(s, mut r, ')')
+    if r.commented { r.comments.push_byte(' ') }
+    r.commented = true
+    r.comments.push_bytes(c.view_of())
+}
+
+/// Read up to `close`. Comments nest, the others don't.
+priv fn read_delimited(s: [u8], mut r: Reader, close: u8) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    let depth: u64 = 1
+    let quote = false
+    r.pos += 1
+    while r.pos < s.len() {
+        let b = s[r.pos]
+        r.pos += 1
+        if quote {
+            out.push_byte(b)
+            quote = false
+        } else if b == close || b == '\r' {
+            depth -= 1
+            if depth == 0 { break }
+        } else if close == ')' && b == '(' { depth += 1 } else if b == '\\' { quote = true } else { out.push_byte(b) }
+    }
+    out
+}
+
+/// Skip white space and comments. Returns the blanks.
+priv fn go_on(s: [u8], mut r: Reader) -> std.bytes.Bytes {
+    let blanks = std.bytes.Bytes.new()
+    while r.pos < s.len() {
+        let b = s[r.pos]
+        if is_ascii_ws(b) {
+            if b == ' ' || b == '\t' { blanks.push_byte(b) }
+            r.pos += 1
+        } else if b == '(' { add_comment(s, mut r) } else { break }
+    }
+    blanks
+}
+
+priv fn read_atom(s: [u8], mut r: Reader, phrase: bool) -> [u8] {
+    let from = r.pos
+    while r.pos < s.len() && !(if phrase { is_phrase_end(s[r.pos]) } else { is_atom_end(s[r.pos]) }) { r.pos += 1 }
+    s[from..r.pos]
+}
+
+/// Read one address, or a group of them.
+priv fn read_address(s: [u8], mut r: Reader, mut out: Vec<Address>, depth: u32) {
+    r.comments = std.bytes.Bytes.new()
+    r.commented = false
+    let _ = go_on(s, mut r)
+    let start = r.pos
+    let words: Vec<std.bytes.Bytes> = []
+    while r.pos < s.len() {
+        let b = s[r.pos]
+        if is_ascii_ws(b) { r.pos += 1 } else if b == '"' { words.push(read_delimited(s, mut r, '"')) } else if b == '(' { add_comment(s, mut r) } else if is_phrase_end(b) { break } else {
+            words.push(make_bytes(read_atom(s, mut r, true)))
+        }
+    }
+    let _ = go_on(s, mut r)
+    if r.pos >= s.len() {
+        if words.len() > 0 { out.push(Address { name: make_bytes(r.comments.view_of()), addr: make_bytes(words[0].view_of()) }) }
+    } else if s[r.pos] == '.' || s[r.pos] == '@' {
+        // Python starts again here and then has the comments before this point twice.
+        r.pos = start
+        let addr = read_addr_spec(s, mut r)
+        out.push(Address { name: make_bytes(r.comments.view_of()), addr })
+    } else if s[r.pos] == '<' {
+        let addr = read_route(s, mut r)
+        let name = std.bytes.Bytes.new()
+        for i in 0..words.len() {
+            if i > 0 { name.push_byte(' ') }
+            name.push_bytes(words[i].view_of())
+        }
+        if r.commented {
+            name.push_str(" (")
+            name.push_bytes(r.comments.view_of())
+            name.push_byte(')')
+        }
+        out.push(Address { name, addr })
+    } else if s[r.pos] == ':' {
+        r.pos += 1
+        if depth > 32 { r.pos = s.len() }
+        while r.pos < s.len() {
+            let _ = go_on(s, mut r)
+            if r.pos < s.len() && s[r.pos] == ';' {
+                r.pos += 1
+                break
+            }
+            read_address(s, mut r, mut out, depth + 1)
+        }
+    } else if words.len() > 0 {
+        out.push(Address { name: make_bytes(r.comments.view_of()), addr: make_bytes(words[0].view_of()) })
+    } else {
+        r.pos += 1
+    }
+    let _ = go_on(s, mut r)
+    if r.pos < s.len() && s[r.pos] == ',' { r.pos += 1 }
+}
+
+priv fn read_route(s: [u8], mut r: Reader) -> std.bytes.Bytes {
+    let route = false
+    r.pos += 1
+    let _ = go_on(s, mut r)
+    while r.pos < s.len() {
+        if route {
+            let _ = read_domain(s, mut r)
+            route = false
+        } else if s[r.pos] == '>' {
+            r.pos += 1
+            break
+        } else if s[r.pos] == '@' {
+            r.pos += 1
+            route = true
+        } else if s[r.pos] == ':' { r.pos += 1 } else {
+            let addr = read_addr_spec(s, mut r)
+            r.pos += 1
+            return addr
+        }
+        let _ = go_on(s, mut r)
+    }
+    std.bytes.Bytes.new()
+}
+
+priv fn read_addr_spec(s: [u8], mut r: Reader) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    // Where the blanks at the end of `out` start.
+    let solid: u64 = 0
+    let _ = go_on(s, mut r)
+    while r.pos < s.len() {
+        let b = s[r.pos]
+        let keep = true
+        if b == '.' {
+            if solid < out.len() { out = make_bytes(out.view_of()[0..solid]) }
+            out.push_byte('.')
+            r.pos += 1
+            keep = false
+        } else if b == '"' {
+            let q = read_delimited(s, mut r, '"')
+            out.push_byte('"')
+            for c in q.view_of() {
+                if c == '\\' || c == '"' { out.push_byte('\\') }
+                out.push_byte(c)
+            }
+            out.push_byte('"')
+        } else if is_atom_end(b) {
+            if solid < out.len() { out = make_bytes(out.view_of()[0..solid]) }
+            break
+        } else {
+            out.push_bytes(read_atom(s, mut r, false))
+        }
+        solid = out.len()
+        let blanks = go_on(s, mut r)
+        if keep { out.push_bytes(blanks.view_of()) }
+    }
+    if r.pos >= s.len() || s[r.pos] != '@' { return out }
+    out.push_byte('@')
+    r.pos += 1
+    let _ = go_on(s, mut r)
+    let domain = read_domain(s, mut r)
+    if domain.len() == 0 { return domain }
+    out.push_bytes(domain.view_of())
+    out
+}
+
+priv fn read_domain(s: [u8], mut r: Reader) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    while r.pos < s.len() {
+        let b = s[r.pos]
+        if b == ' ' || b == '\t' { r.pos += 1 } else if b == '(' { add_comment(s, mut r) } else if b == '[' {
+            let inner = read_delimited(s, mut r, ']')
+            out.push_byte('[')
+            out.push_bytes(inner.view_of())
+            out.push_byte(']')
+        } else if b == '.' {
+            r.pos += 1
+            out.push_byte('.')
+        } else if b == '@' { return std.bytes.Bytes.new() } else if is_atom_end(b) { break } else { out.push_bytes(read_atom(s, mut r, false)) }
+    }
+    out
+}
+
+@inline
+priv fn is_alnum(b: u8) -> bool { (b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') }

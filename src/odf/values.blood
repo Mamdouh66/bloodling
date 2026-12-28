@@ -1,0 +1,201 @@
+/// The text of a typed cell without a paragraph: what Python's `str` gives for the `Decimal`, `datetime` and
+/// `timedelta` that odfdo makes from the attribute. docling fails on a date or duration that Python can't read;
+/// here the attribute stays as it is.
+namespace docling.odf
+
+priv fn push_padded(mut out: std.bytes.Bytes, v: i64) {
+    out.push_byte((48 + (v / 10) % 10).to_u8())
+    out.push_byte((48 + v % 10).to_u8())
+}
+
+priv fn push_zeros(mut out: std.bytes.Bytes, n: u64) {
+    for _ in 0..n { out.push_byte('0') }
+}
+
+/// `str(int(d))` for a whole decimal number, `str(d)` for others. None for text that isn't a number.
+priv fn number_text(raw: [u8]) -> Option<std.bytes.Bytes> {
+    let s = docling.text.strip(raw)
+    let i: u64 = 0
+    let negative = s.len() > 0 && s[0] == '-'
+    if s.len() > 0 && (s[0] == '-' || s[0] == '+') { i = 1 }
+    let name = s[i..]
+    if std.bytes.eq_ignore_ascii_case(s, 0, s.len(), "nan") { return .Some(make_bytes("nan")) }
+    if std.bytes.eq_ignore_ascii_case(name, 0, name.len(), "inf") || std.bytes.eq_ignore_ascii_case(name, 0, name.len(), "infinity") {
+        return .Some(make_bytes(if negative { "-inf" } else { "inf" }))
+    }
+    // The significant digits without the point and leading zeros. The value is digits * 10^exp.
+    let digits = std.bytes.Bytes.with_capacity(s.len())
+    let exp: i64 = 0
+    let point = false
+    let any = false
+    while i < s.len() {
+        let c = s[i]
+        if c >= '0' && c <= '9' {
+            any = true
+            if digits.len() > 0 || c != '0' { digits.push_byte(c) }
+            if point { exp -= 1 }
+        } else if c == '.' && !point { point = true }
+        else if c != '_' { break }
+        i += 1
+    }
+    if !any { return .None }
+    if i < s.len() {
+        if s[i] != 'e' && s[i] != 'E' { return .None }
+        i += 1
+        let minus = i < s.len() && s[i] == '-'
+        if i < s.len() && (s[i] == '-' || s[i] == '+') { i += 1 }
+        let e: i64 = 0
+        let start = i
+        while i < s.len() && s[i] >= '0' && s[i] <= '9' {
+            e = std.num.min(e * 10 + (s[i] - '0').to_i64(), 1_000_000_000)
+            i += 1
+        }
+        if i == start || i < s.len() { return .None }
+        exp += if minus { -e } else { e }
+    }
+    let out = std.bytes.Bytes.new()
+    let n = digits.len()
+    if n == 0 { return .Some(make_bytes("0")) }
+    let zeros: u64 = 0
+    while digits.view_of()[n - 1 - zeros] == '0' { zeros += 1 }
+    if negative { out.push_byte('-') }
+    if exp + zeros.to_i64() >= 0 {
+        // Python refuses to write an integer with more than 4300 digits.
+        if exp > 4300 { return .Some(make_bytes(s)) }
+        if exp >= 0 {
+            out.push_bytes(digits.view_of())
+            push_zeros(mut out, exp.to_u64())
+        } else { out.push_bytes(digits.view_of()[..n - (-exp).to_u64()]) }
+        return .Some(out)
+    }
+    let left = exp + n.to_i64()
+    let scientific = left <= -6
+    let whole: i64 = if scientific { 1 } else { left }
+    if whole <= 0 {
+        out.push_str("0.")
+        push_zeros(mut out, (-whole).to_u64())
+        out.push_bytes(digits.view_of())
+    } else {
+        let w = std.num.min(whole.to_u64(), n)
+        out.push_bytes(digits.view_of()[..w])
+        if w < n {
+            out.push_byte('.')
+            out.push_bytes(digits.view_of()[w..])
+        }
+    }
+    if scientific {
+        out.push_byte('E')
+        out.push_i64(left - 1)
+    }
+    .Some(out)
+}
+
+/// The number of digits at i, at most max.
+priv fn digits_at(s: [u8], i: u64, max: u64) -> u64 {
+    let n: u64 = 0
+    while n < max && i + n < s.len() && s[i + n] >= '0' && s[i + n] <= '9' { n += 1 }
+    n
+}
+
+/// `HH[:MM[:SS]]` at i, written out in full. Returns the position after it, or i when there is no time.
+priv fn clock(s: [u8], i: u64, seconds: bool, mut out: std.bytes.Bytes) -> u64 {
+    if digits_at(s, i, 2) != 2 { return i }
+    out.push_bytes(s[i..i + 2])
+    let at = i + 2
+    let parts: u64 = 1
+    while parts < 3 && at < s.len() && s[at] == ':' && digits_at(s, at + 1, 2) == 2 {
+        out.push_bytes(s[at..at + 3])
+        at += 3
+        parts += 1
+    }
+    while parts < (if seconds { 3u64 } else { 2u64 }) {
+        out.push_str(":00")
+        parts += 1
+    }
+    at
+}
+
+/// `str(datetime.fromisoformat(s))` for a value with a `T`, else the date alone.
+priv fn date_text(raw: [u8]) -> std.bytes.Bytes {
+    let s = docling.text.strip(raw)
+    if s.len() < 11 || digits_at(s, 0, 4) != 4 || s[4] != '-' || digits_at(s, 5, 2) != 2 || s[7] != '-' || digits_at(s, 8, 2) != 2 {
+        return make_bytes(s)
+    }
+    if s[10] == ' ' { return make_bytes(s[..10]) }
+    let out = make_bytes(s[..10])
+    out.push_byte(' ')
+    let i = clock(s, 11, true, mut out)
+    if s[10] != 'T' || i == 11 { return make_bytes(s) }
+    if i < s.len() && (s[i] == '.' || s[i] == ',') {
+        let n = digits_at(s, i + 1, s.len())
+        let zero = true
+        for c in s[i + 1..i + 1 + std.num.min(n, 6)] { if c != '0' { zero = false } }
+        if !zero {
+            out.push_byte('.')
+            out.push_bytes(s[i + 1..i + 1 + std.num.min(n, 6)])
+            push_zeros(mut out, 6 - std.num.min(n, 6))
+        }
+        i += n + 1
+    }
+    if i < s.len() && s[i] == 'Z' {
+        out.push_str("+00:00")
+        i += 1
+    } else if i < s.len() && (s[i] == '+' || s[i] == '-') {
+        out.push_byte(s[i])
+        i = clock(s, i + 1, false, mut out)
+    }
+    if i == s.len() { out } else { make_bytes(s) }
+}
+
+/// `str(Duration.decode(s))`. odfdo skips every sign, point and unit it doesn't know, so `1.5S` is 15 seconds.
+priv fn duration_text(s: [u8]) -> Option<std.bytes.Bytes> {
+    let negative = s.len() > 1 && s[0] == '-' && s[1] == 'P'
+    if !negative && (s.is_empty() || s[0] != 'P') { return .None }
+    let unit = [0i64; 4]
+    let value: i64 = 0
+    let open = false
+    let any = false
+    let done = false
+    for c in s {
+        if c >= '0' && c <= '9' {
+            if done { continue }
+            value = std.num.min(value * 10 + (c - '0').to_i64(), 1_000_000_000_000)
+            open = true
+            any = true
+            continue
+        }
+        let k: u64 = match c { 'D' => 0, 'H' => 1, 'M' => 2, 'S' => 3, '-' | '+' | 'P' | '.' | 'Y' | 'W' | 'T' | ',' => 4, _ => 5 }
+        if k == 5 { return .None }
+        if done { continue }
+        if k < 4 && !open { return .None }
+        if k < 4 {
+            unit[k] = value
+            value = 0
+            open = false
+        }
+        if k == 3 { done = true }
+    }
+    if open || !any { return .None }
+    let total = unit[0] * 86400 + unit[1] * 3600 + unit[2] * 60 + unit[3]
+    if negative { total = -total }
+    // Python keeps the seconds positive and takes them from the days.
+    let days = total / 86400
+    let rest = total % 86400
+    if rest < 0 {
+        days -= 1
+        rest += 86400
+    }
+    // The limits of timedelta.
+    if days > 999_999_999 || days < -999_999_999 { return .None }
+    let out = std.bytes.Bytes.new()
+    if days != 0 {
+        out.push_i64(days)
+        out.push_str(if days == 1 || days == -1 { " day, " } else { " days, " })
+    }
+    out.push_i64(rest / 3600)
+    out.push_byte(':')
+    push_padded(mut out, rest / 60 % 60)
+    out.push_byte(':')
+    push_padded(mut out, rest % 60)
+    .Some(out)
+}

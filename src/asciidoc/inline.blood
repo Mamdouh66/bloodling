@@ -1,0 +1,734 @@
+/// Hand-written O(N) inline formatting and link scanner for AsciiDoc.
+namespace docling.asciidoc
+
+pub struct InlineRun {
+    pub text: std.bytes.Bytes
+    pub bold: bool
+    pub italic: bool
+    pub code: bool
+    pub has_link: bool
+    pub hyperlink: std.bytes.Bytes
+}
+
+priv fn make_bytes(s: [u8]) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    b.push_bytes(s)
+    b
+}
+
+priv fn clone_bytes(b: std.bytes.Bytes) -> std.bytes.Bytes {
+    make_bytes(b.view_of())
+}
+
+priv fn is_url_start_ok(s: [u8], pos: u64) -> bool {
+    if pos == 0 { return true }
+    let st = decode_cp_back(s, 0, pos)
+    let cp = st.cp
+    if docling.text.is_space(cp) { return true }
+    cp == '>' || cp == '(' || cp == ')'
+        || cp == '[' || cp == ']' || cp == ';'
+        || cp == '"' || cp == '\''
+}
+
+/// Match `https://`, `http://`, `file://`, `ftp://`, `irc://` at `pos`.
+/// Returns scheme length (including `://`) or 0.
+priv fn match_url_scheme(s: [u8], pos: u64) -> u64 {
+    let rem = s.len() - pos
+    if rem >= 8 && slice_eq(s[pos..pos + 8], "https://") { return 8 }
+    if rem >= 7 && (slice_eq(s[pos..pos + 7], "http://") || slice_eq(s[pos..pos + 7], "file://")) { return 7 }
+    if rem >= 6 && (slice_eq(s[pos..pos + 6], "ftp://") || slice_eq(s[pos..pos + 6], "irc://")) { return 6 }
+    0
+}
+
+/// Scan `_LINK_ATTRS = (?:[^\[\]\\]|\\.)*` starting at `pos` (after `[`).
+/// Returns the index of the closing `]`, or `s.len()` if unclosed or an unescaped `[` is hit.
+priv fn scan_link_attrs(s: [u8], pos: u64) -> u64 {
+    let i = pos
+    while i < s.len() {
+        let b = s[i]
+        if b == ']' { return i }
+        if b == '[' || b == '\n' { return s.len() }
+        if b == '\\' {
+            if i + 1 >= s.len() || s[i + 1] == '\n' { return s.len() }
+            i += 2
+            continue
+        }
+        i += 1
+    }
+    s.len()
+}
+
+/// Extract link text from the bracket attribute list, matching upstream `_link_text`.
+priv fn extract_link_text(attrs: [u8]) -> Option<std.bytes.Bytes> {
+    // Replace `\[` -> `[` and `\]` -> `]`
+    let unesc = std.bytes.Bytes.with_capacity(attrs.len())
+    let i: u64 = 0
+    while i < attrs.len() {
+        if attrs[i] == '\\' && i + 1 < attrs.len() && (attrs[i + 1] == '[' || attrs[i + 1] == ']') {
+            unesc.push_byte(attrs[i + 1])
+            i += 2
+        } else {
+            unesc.push_byte(attrs[i])
+            i += 1
+        }
+    }
+
+    let tv = unesc.view_of()
+    let text = if std.bytes.find_byte(tv, 0, tv.len(), '=') < tv.len() {
+        // Check `\s*"((?:[^"\\]|\\.)*)"\s*(?:,|$)`
+        let q = ltrim_range(tv, 0, tv.len()).s
+        let matched_quoted = false
+        let quoted_clean = std.bytes.Bytes.new()
+        if q < tv.len() && tv[q] == '"' {
+            let j = q + 1
+            while j < tv.len() && tv[j] != '"' && tv[j] != '\n' {
+                if tv[j] == '\\' && j + 1 < tv.len() && tv[j + 1] != '\n' {
+                    j += 2
+                } else {
+                    j += 1
+                }
+            }
+            if j < tv.len() && tv[j] == '"' {
+                let after = ltrim_range(tv, j + 1, tv.len()).s
+                if after == tv.len() || tv[after] == ',' {
+                    matched_quoted = true
+                    let inner = tv[q + 1..j]
+                    let clean = std.bytes.Bytes.with_capacity(inner.len())
+                    let k: u64 = 0
+                    while k < inner.len() {
+                        if inner[k] == '\\' && k + 1 < inner.len() && inner[k + 1] == '"' {
+                            clean.push_byte('"')
+                            k += 2
+                        } else {
+                            clean.push_byte(inner[k])
+                            k += 1
+                        }
+                    }
+                    quoted_clean = clean
+                }
+            }
+        }
+        if matched_quoted {
+            quoted_clean
+        } else {
+            let comma = std.bytes.find_byte(tv, 0, tv.len(), ',')
+            let tr = trim_range(tv, 0, comma)
+            let left = tv[tr.s..tr.e]
+            // Check `[A-Za-z_][\w-]*\s*=`
+            let is_named = false
+            if left.len() > 0 && (is_ascii_alpha(left[0]) || left[0] == '_') {
+                let k: u64 = 1
+                while k < left.len() {
+                    let st = decode_cp(left, k, left.len())
+                    if docling.unicode.is_word(st.cp) || st.cp == '-' {
+                        k = st.next
+                    } else {
+                        break
+                    }
+                }
+                let k2 = ltrim_range(left, k, left.len()).s
+                if k2 < left.len() && left[k2] == '=' {
+                    is_named = true
+                }
+            }
+            if is_named { std.bytes.Bytes.new() } else { make_bytes(left) }
+        }
+    } else {
+        make_bytes(tv)
+    }
+
+    let fv = text.view_of()
+    let end = fv.len()
+    if end > 0 && fv[end - 1] == '^' {
+        end -= 1
+    }
+    if is_all_space(fv, 0, end) {
+        return .None
+    }
+    .Some(make_bytes(fv[0..end]))
+}
+
+priv fn prev_is_word(s: [u8], pos: u64) -> bool {
+    if pos == 0 { return false }
+    let st = decode_cp_back(s, 0, pos)
+    docling.unicode.is_word(st.cp)
+}
+
+priv fn next_is_word(s: [u8], pos: u64) -> bool {
+    if pos >= s.len() { return false }
+    let st = decode_cp(s, pos, s.len())
+    docling.unicode.is_word(st.cp)
+}
+
+priv fn push_run(
+    mut runs: Vec<InlineRun>,
+    s: [u8],
+    bold: bool,
+    italic: bool,
+    code: bool,
+    has_link: bool,
+    hyperlink: [u8],
+) {
+    runs.push(InlineRun {
+        text: make_bytes(s)
+        bold
+        italic
+        code
+        has_link
+        hyperlink: if has_link { make_bytes(hyperlink) } else { std.bytes.Bytes.new() }
+    })
+}
+
+/// Try matching an unconstrained doubled delimiter (`mark`, `mark`) at `pos` on the current line.
+/// Returns inner end index (before closing `mark mark`), or `s.len()` on no match.
+priv fn try_unconstrained(s: [u8], pos: u64, mark: u8, fail_floor: u64) -> (u64, u64) {
+    if pos + 4 >= s.len() { return (s.len(), fail_floor) }
+    if s[pos] != mark || s[pos + 1] != mark { return (s.len(), fail_floor) }
+    if pos < fail_floor { return (s.len(), fail_floor) }
+    let line_end = std.bytes.find_byte(s, pos + 2, s.len(), '\n')
+    // Must match at least 1 char (`.+?`), so search from `pos + 3`.
+    let i = pos + 3
+    while i + 1 < line_end {
+        if s[i] == mark && s[i + 1] == mark {
+            return (i, fail_floor)
+        }
+        i += 1
+    }
+    // No closing pair anywhere on this line -> skip searching until after `line_end`.
+    (s.len(), line_end)
+}
+
+/// Try matching a constrained single delimiter `(?<!\w)M([^M\s](?:[^M]*?[^M\s])?)M(?!\w)` at `pos`.
+/// Always O(1) amortized because it stops at the VERY NEXT `mark`.
+priv fn try_constrained(s: [u8], pos: u64, mark: u8) -> u64 {
+    if pos + 2 >= s.len() || s[pos] != mark { return s.len() }
+    if prev_is_word(s, pos) { return s.len() }
+    // First char inside cannot be `mark` or Unicode space.
+    let first = decode_cp(s, pos + 1, s.len())
+    if first.cp == mark.to_u32() || docling.text.is_space(first.cp) { return s.len() }
+    // Find the very next `mark` (regex uses `[^M]*?`).
+    let close = std.bytes.find_byte(s, first.next, s.len(), mark)
+    if close >= s.len() { return s.len() }
+    // Char immediately before `close` cannot be Unicode space.
+    let last = decode_cp_back(s, pos + 1, close)
+    if docling.text.is_space(last.cp) { return s.len() }
+    // Char after `close` cannot be Unicode `\w`.
+    if next_is_word(s, close + 1) { return s.len() }
+    close
+}
+
+/// A URL at `pos`, as `url[text]` or bare. Adds the text in front of it and the link, and returns where it ends, or `pos`.
+priv fn url_at(
+    s: [u8],
+    pos: u64,
+    plain_start: u64,
+    bold: bool,
+    italic: bool,
+    has_link: bool,
+    hyperlink: [u8],
+    depth: u32,
+    mut runs: Vec<InlineRun>,
+) -> u64 {
+    let slen = match_url_scheme(s, pos)
+    if slen > 0 && is_url_start_ok(s, pos) {
+        // Alt 1: url[attrs] where url is `scheme + [^\s\[\]]+`
+        let uend = pos + slen
+        while uend < s.len() {
+            let st = decode_cp(s, uend, s.len())
+            if docling.text.is_space(st.cp) || st.cp == '[' || st.cp == ']' {
+                break
+            }
+            uend = st.next
+        }
+        if uend > pos + slen && uend < s.len() && s[uend] == '[' {
+            let close = scan_link_attrs(s, uend + 1)
+            if close < s.len() {
+                if pos > plain_start {
+                    push_run(mut runs, s[plain_start..pos], bold, italic, false, has_link, hyperlink)
+                }
+                let url = s[pos..uend]
+                let attrs = s[uend + 1..close]
+                if has_link {
+                    push_run(mut runs, s[pos..close + 1], bold, italic, false, has_link, hyperlink)
+                } else {
+                    match extract_link_text(attrs) {
+                        .None => {
+                            push_run(mut runs, url, bold, italic, false, true, url)
+                            if attrs.len() > 0 && is_all_space(attrs, 0, attrs.len()) {
+                                push_run(mut runs, attrs, bold, italic, false, false, "")
+                            }
+                        },
+                        .Some(lt) => {
+                            parse_inline_into(lt.view_of(), bold, italic, true, url, depth + 1, mut runs)
+                        },
+                    }
+                }
+                return close + 1
+            }
+        }
+
+        // Alt 3: bare URL `scheme + [^\s\[\]<]*[^\s,.?!\[\]<)]`
+        let bend = pos + slen
+        while bend < s.len() {
+            let st = decode_cp(s, bend, s.len())
+            if docling.text.is_space(st.cp) || st.cp == '[' || st.cp == ']' || st.cp == '<' {
+                break
+            }
+            bend = st.next
+        }
+        while bend > pos + slen {
+            let lb = s[bend - 1]
+            if lb == ',' || lb == '.' || lb == '?' || lb == '!' || lb == ')' {
+                bend -= 1
+            } else {
+                break
+            }
+        }
+        if bend > pos + slen {
+            if pos > plain_start {
+                push_run(mut runs, s[plain_start..pos], bold, italic, false, has_link, hyperlink)
+            }
+            let url = s[pos..bend]
+            if has_link {
+                push_run(mut runs, url, bold, italic, false, has_link, hyperlink)
+            } else {
+                push_run(mut runs, url, bold, italic, false, true, url)
+            }
+            return bend
+        }
+    }
+    pos
+}
+
+/// The same for `<url>`.
+priv fn angle_url_at(
+    s: [u8],
+    pos: u64,
+    plain_start: u64,
+    bold: bool,
+    italic: bool,
+    has_link: bool,
+    hyperlink: [u8],
+    mut runs: Vec<InlineRun>,
+) -> u64 {
+    let slen = match_url_scheme(s, pos + 1)
+    if slen > 0 {
+        let aend = pos + 1 + slen
+        while aend < s.len() {
+            let st = decode_cp(s, aend, s.len())
+            if docling.text.is_space(st.cp) || st.cp == '<' || st.cp == '>' || st.cp == '[' || st.cp == ']' {
+                break
+            }
+            aend = st.next
+        }
+        if aend > pos + 1 + slen && aend < s.len() && s[aend] == '>' {
+            if pos > plain_start {
+                push_run(mut runs, s[plain_start..pos], bold, italic, false, has_link, hyperlink)
+            }
+            let url = s[pos + 1..aend]
+            if has_link {
+                push_run(mut runs, s[pos..aend + 1], bold, italic, false, has_link, hyperlink)
+            } else {
+                push_run(mut runs, url, bold, italic, false, true, url)
+            }
+            return aend + 1
+        }
+    }
+    pos
+}
+
+/// The same for `link:target[text]` and `mailto:target[text]`.
+priv fn link_macro_at(
+    s: [u8],
+    pos: u64,
+    plain_start: u64,
+    bold: bool,
+    italic: bool,
+    has_link: bool,
+    hyperlink: [u8],
+    depth: u32,
+    mut runs: Vec<InlineRun>,
+) -> u64 {
+    let b = s[pos]
+    let is_mailto = b == 'm' && pos + 7 <= s.len() && slice_eq(s[pos..pos + 7], "mailto:")
+    let is_link = b == 'l' && pos + 5 <= s.len() && slice_eq(s[pos..pos + 5], "link:")
+    if (is_mailto || is_link) && (pos == 0 || (s[pos - 1] != '\\' && !prev_is_word(s, pos))) {
+        let tstart = pos + if is_mailto { 7u64 } else { 5u64 }
+        if tstart < s.len() {
+            let first = decode_cp(s, tstart, s.len())
+            if first.cp != ':' && first.cp != '[' && !docling.text.is_space(first.cp) {
+                let tend = first.next
+                while tend < s.len() {
+                    let st = decode_cp(s, tend, s.len())
+                    if st.cp == '[' || docling.text.is_space(st.cp) { break }
+                    tend = st.next
+                }
+                if tend < s.len() && s[tend] == '[' {
+                    let close = scan_link_attrs(s, tend + 1)
+                    if close < s.len() {
+                        if pos > plain_start {
+                            push_run(mut runs, s[plain_start..pos], bold, italic, false, has_link, hyperlink)
+                        }
+                        let macro_target = s[tstart..tend]
+                        let attrs = s[tend + 1..close]
+                        let target_buf = std.bytes.Bytes.with_capacity(macro_target.len() + 7)
+                        if is_mailto { target_buf.push_str("mailto:") }
+                        target_buf.push_bytes(macro_target)
+                        if has_link {
+                            push_run(mut runs, s[pos..close + 1], bold, italic, false, has_link, hyperlink)
+                        } else {
+                            match extract_link_text(attrs) {
+                                .None => {
+                                    push_run(mut runs, macro_target, bold, italic, false, true, target_buf.view_of())
+                                    if attrs.len() > 0 && is_all_space(attrs, 0, attrs.len()) {
+                                        push_run(mut runs, attrs, bold, italic, false, false, "")
+                                    }
+                                },
+                                .Some(lt) => {
+                                    parse_inline_into(lt.view_of(), bold, italic, true, target_buf.view_of(), depth + 1, mut runs)
+                                },
+                            }
+                        }
+                        return close + 1
+                    }
+                }
+            }
+        }
+    }
+    pos
+}
+
+priv fn parse_inline_into(
+    s: [u8],
+    bold: bool,
+    italic: bool,
+    has_link: bool,
+    hyperlink: [u8],
+    depth: u32,
+    mut runs: Vec<InlineRun>,
+) {
+    if s.len() == 0 { return }
+    if depth >= docling.MAX_DEPTH {
+        push_run(mut runs, s, bold, italic, false, has_link, hyperlink)
+        return
+    }
+
+    let plain_start: u64 = 0
+    let pos: u64 = 0
+    let no_umono: u64 = 0
+    let no_ubold: u64 = 0
+    let no_uitalic: u64 = 0
+
+    while pos < s.len() {
+        let b = s[pos]
+
+        // Fast skip for bytes that cannot start any inline construct.
+        let interesting = b == 'h' || b == 'f' || b == 'i' || b == '<'
+            || b == 'l' || b == 'm' || b == '`' || b == '*' || b == '_'
+        if !interesting {
+            pos += 1
+            continue
+        }
+
+        // Alt 1 & Alt 3: URL starting with scheme (http/https/file/ftp/irc)
+        if b == 'h' || b == 'f' || b == 'i' {
+            let next = url_at(s, pos, plain_start, bold, italic, has_link, hyperlink, depth, mut runs)
+            if next > pos { plain_start = next }
+            pos = std.num.max(next, pos + 1)
+            continue
+        }
+
+        // Alt 2: `<angle_url>`
+        if b == '<' {
+            let next = angle_url_at(s, pos, plain_start, bold, italic, has_link, hyperlink, mut runs)
+            if next > pos { plain_start = next }
+            pos = std.num.max(next, pos + 1)
+            continue
+        }
+
+        // Alt 4: `link:target[attrs]` or `mailto:target[attrs]`
+        if b == 'l' || b == 'm' {
+            let next = link_macro_at(s, pos, plain_start, bold, italic, has_link, hyperlink, depth, mut runs)
+            if next > pos { plain_start = next }
+            pos = std.num.max(next, pos + 1)
+            continue
+        }
+
+        // Alt 5 & Alt 8: ``umono`` then `mono`
+        if b == '`' {
+            let (um_end, nf) = try_unconstrained(s, pos, '`', no_umono)
+            no_umono = nf
+            if um_end < s.len() {
+                if pos > plain_start {
+                    push_run(mut runs, s[plain_start..pos], bold, italic, false, has_link, hyperlink)
+                }
+                push_run(mut runs, s[pos + 2..um_end], false, false, true, has_link, hyperlink)
+                pos = um_end + 2
+                plain_start = pos
+                continue
+            }
+            let cm_end = try_constrained(s, pos, '`')
+            if cm_end < s.len() {
+                if pos > plain_start {
+                    push_run(mut runs, s[plain_start..pos], bold, italic, false, has_link, hyperlink)
+                }
+                push_run(mut runs, s[pos + 1..cm_end], false, false, true, has_link, hyperlink)
+                pos = cm_end + 1
+                plain_start = pos
+                continue
+            }
+            pos += 1
+            continue
+        }
+
+        // Alt 6 & Alt 9: **ubold** then *bold*
+        if b == '*' {
+            let (ub_end, nf) = try_unconstrained(s, pos, '*', no_ubold)
+            no_ubold = nf
+            if ub_end < s.len() {
+                if pos > plain_start {
+                    push_run(mut runs, s[plain_start..pos], bold, italic, false, has_link, hyperlink)
+                }
+                parse_inline_into(s[pos + 2..ub_end], true, italic, has_link, hyperlink, depth + 1, mut runs)
+                pos = ub_end + 2
+                plain_start = pos
+                continue
+            }
+            let cb_end = try_constrained(s, pos, '*')
+            if cb_end < s.len() {
+                if pos > plain_start {
+                    push_run(mut runs, s[plain_start..pos], bold, italic, false, has_link, hyperlink)
+                }
+                parse_inline_into(s[pos + 1..cb_end], true, italic, has_link, hyperlink, depth + 1, mut runs)
+                pos = cb_end + 1
+                plain_start = pos
+                continue
+            }
+            pos += 1
+            continue
+        }
+
+        // Alt 7 & Alt 10: __uitalic__ then _italic_
+        if b == '_' {
+            let (ui_end, nf) = try_unconstrained(s, pos, '_', no_uitalic)
+            no_uitalic = nf
+            if ui_end < s.len() {
+                if pos > plain_start {
+                    push_run(mut runs, s[plain_start..pos], bold, italic, false, has_link, hyperlink)
+                }
+                parse_inline_into(s[pos + 2..ui_end], bold, true, has_link, hyperlink, depth + 1, mut runs)
+                pos = ui_end + 2
+                plain_start = pos
+                continue
+            }
+            let ci_end = try_constrained(s, pos, '_')
+            if ci_end < s.len() {
+                if pos > plain_start {
+                    push_run(mut runs, s[plain_start..pos], bold, italic, false, has_link, hyperlink)
+                }
+                parse_inline_into(s[pos + 1..ci_end], bold, true, has_link, hyperlink, depth + 1, mut runs)
+                pos = ci_end + 1
+                plain_start = pos
+                continue
+            }
+            pos += 1
+            continue
+        }
+
+        pos += 1
+    }
+
+    if plain_start < s.len() {
+        push_run(mut runs, s[plain_start..s.len()], bold, italic, false, has_link, hyperlink)
+    }
+}
+
+pub fn parse_inline(s: [u8], bold: bool) -> Vec<InlineRun> {
+    let runs: Vec<InlineRun> = []
+    parse_inline_into(s, bold, false, false, "", 0, mut runs)
+    runs
+}
+
+/// Join paragraph lines with spaces, turning trailing ` +` into a hard line break `\n`.
+pub fn join_lines(lines: Vec<std.bytes.Bytes>) -> std.bytes.Bytes {
+    let cap: u64 = 0
+    for i in 0..lines.len() { cap += lines[i].len() + 1 }
+    let out = std.bytes.Bytes.with_capacity(cap)
+    for i in 0..lines.len() {
+        let v = lines[i].view_of()
+        if i + 1 == lines.len() {
+            out.push_bytes(v)
+        } else if slice_ends_with(v, " +") {
+            let tr = rtrim_range(v, 0, v.len() - 2)
+            out.push_bytes(v[0..tr.e])
+            out.push_byte('\n')
+        } else {
+            out.push_bytes(v)
+            out.push_byte(' ')
+        }
+    }
+    out
+}
+
+/// Build caption text and optional normalized hyperlink from accumulated caption lines.
+pub fn build_caption(mut doc: docling.doc.Doc, caption_lines: Vec<std.bytes.Bytes>) -> u32 {
+    if caption_lines.len() == 0 { return docling.doc.NONE }
+    let joined = std.bytes.Bytes.new()
+    for i in 0..caption_lines.len() {
+        if i > 0 { joined.push_byte(' ') }
+        joined.push_bytes(caption_lines[i].view_of())
+    }
+    let runs = parse_inline(joined.view_of(), false)
+    let raw_text = std.bytes.Bytes.with_capacity(joined.len())
+    let has_target = false
+    let target_ok = true
+    let common_target = std.bytes.Bytes.new()
+
+    for i in 0..runs.len() {
+        let rv = runs[i].text.view_of()
+        raw_text.push_bytes(rv)
+        if !is_all_space(rv, 0, rv.len()) {
+            if !runs[i].has_link {
+                target_ok = false
+            } else if !has_target {
+                has_target = true
+                common_target = clone_bytes(runs[i].hyperlink)
+            } else if !slice_eq(common_target.view_of(), runs[i].hyperlink.view_of()) {
+                target_ok = false
+            }
+        }
+    }
+    let tv = raw_text.view_of()
+    let tr = trim_range(tv, 0, tv.len())
+    // Note: upstream calls `doc.add_text(text=..., label=CAPTION, hyperlink=...)` with parent=None -> BODY.
+    let cap_id = doc.text(.Caption, tv[tr.s..tr.e], docling.doc.BODY)
+    if target_ok && has_target {
+        if normalize_hyperlink(common_target.view_of()) is .Some(h) {
+            doc.set_href(cap_id, h.view_of())
+        }
+    }
+    cap_id
+}
+
+/// Flush accumulated paragraph lines into `doc` under `parent` (matching `_flush_text_data`).
+pub fn flush_text_data(
+    mut doc: docling.doc.Doc,
+    mut text_data: Vec<std.bytes.Bytes>,
+    parent: u32,
+    bold: bool,
+) {
+    if text_data.len() == 0 { return }
+    let text = join_lines(text_data)
+    text_data.clear()
+
+    let runs = parse_inline(text.view_of(), bold)
+    let has_mixed = false
+    for i in 0..runs.len() {
+        if runs[i].bold != bold || runs[i].italic || runs[i].code || runs[i].has_link {
+            has_mixed = true
+            break
+        }
+    }
+
+    if !has_mixed {
+        let out_bytes = if bold {
+            let b = std.bytes.Bytes.with_capacity(text.len())
+            for i in 0..runs.len() { b.push_bytes(runs[i].text.view_of()) }
+            b
+        } else {
+            text
+        }
+        let id = doc.text(.Paragraph, out_bytes.view_of(), parent)
+        if bold { doc.set_fmt(id, docling.doc.BOLD) }
+        return
+    }
+
+    // Move edge whitespace out of code runs into plain runs.
+    let spaced: Vec<InlineRun> = []
+    for i in 0..runs.len() {
+        let rv = runs[i].text.view_of()
+        let tr = trim_range(rv, 0, rv.len())
+        if !runs[i].code || tr.s == tr.e {
+            spaced.push(InlineRun {
+                text: make_bytes(rv)
+                bold: runs[i].bold
+                italic: runs[i].italic
+                code: false
+                has_link: runs[i].has_link
+                hyperlink: clone_bytes(runs[i].hyperlink)
+            })
+        } else {
+            if tr.s > 0 {
+                spaced.push(InlineRun {
+                    text: make_bytes(rv[0..tr.s])
+                    bold: false
+                    italic: false
+                    code: false
+                    has_link: false
+                    hyperlink: std.bytes.Bytes.new()
+                })
+            }
+            spaced.push(InlineRun {
+                text: make_bytes(rv[tr.s..tr.e])
+                bold: runs[i].bold
+                italic: runs[i].italic
+                code: true
+                has_link: runs[i].has_link
+                hyperlink: clone_bytes(runs[i].hyperlink)
+            })
+            if tr.e < rv.len() {
+                spaced.push(InlineRun {
+                    text: make_bytes(rv[tr.e..rv.len()])
+                    bold: false
+                    italic: false
+                    code: false
+                    has_link: false
+                    hyperlink: std.bytes.Bytes.new()
+                })
+            }
+        }
+    }
+
+    // `trim_run_edges`: drop leading/trailing all-space runs, trim outer whitespace of edges.
+    let start: u64 = 0
+    while start < spaced.len() {
+        let v = spaced[start].text.view_of()
+        let lt = ltrim_range(v, 0, v.len())
+        if lt.s < lt.e {
+            spaced[start].text = make_bytes(v[lt.s..lt.e])
+            break
+        }
+        start += 1
+    }
+    let end = spaced.len()
+    while end > start {
+        let v = spaced[end - 1].text.view_of()
+        let rt = rtrim_range(v, 0, v.len())
+        if rt.s < rt.e {
+            spaced[end - 1].text = make_bytes(v[rt.s..rt.e])
+            break
+        }
+        end -= 1
+    }
+
+    let group = doc.group(.Inline, "group", parent)
+    for i in start..end {
+        let v = spaced[i].text.view_of()
+        if v.len() == 0 { continue }
+        let href: Option<std.bytes.Bytes> = if spaced[i].has_link {
+            normalize_hyperlink(spaced[i].hyperlink.view_of())
+        } else {
+            .None
+        }
+        if spaced[i].code {
+            let cid = doc.code(v, "", group)
+            if href is .Some(h) { doc.set_href(cid, h.view_of()) }
+        } else {
+            let tid = doc.text(.Text, v, group)
+            let bits: u8 = (if spaced[i].bold { docling.doc.BOLD } else { 0u8 })
+                | (if spaced[i].italic { docling.doc.ITALIC } else { 0u8 })
+            if bits != 0 { doc.set_fmt(tid, bits) }
+            if href is .Some(h) { doc.set_href(tid, h.view_of()) }
+        }
+    }
+}

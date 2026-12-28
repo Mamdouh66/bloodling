@@ -1,0 +1,93 @@
+namespace docling.xml
+
+priv fn bytes_of(s: [u8]) -> Vec<u8> { s.to_vec() }
+
+priv fn sexp(text: str, drop_blank: bool) -> str {
+    let names = Names.new()
+    let d = try { parse(mut names, bytes_of(text), Options { drop_blank })? } catch { _ => return "error" }
+    let out = std.bytes.Bytes.new()
+    show(d, names, ROOT, mut out)
+    out.into_str() ?? "not text"
+}
+
+priv fn show(d: Dom, names: Names, i: u32, mut out: std.bytes.Bytes) {
+    if d.is_text(i) {
+        out.push_bytes("'")
+        out.push_bytes(d.text(i))
+        out.push_bytes("'")
+        return
+    }
+    out.push_bytes("(")
+    out.push_bytes(names.text(d.name(i)))
+    for a in d.attrs(i) {
+        out.push_bytes(" ")
+        out.push_bytes(names.text(a.name))
+        out.push_bytes("=")
+        out.push_bytes(d.value(a))
+    }
+    let c = d.first(i)
+    while c != NONE {
+        out.push_bytes(" ")
+        show(d, names, c, mut out)
+        c = d.next(c)
+    }
+    out.push_bytes(")")
+}
+
+test "names, attributes and text" {
+    assert sexp("<a b='1' c=\"x &amp; y\"><d/>hi<e>&#65;&#x42;<!-- no -->z</e></a>", false) == "(a b=1 c=x & y (d) 'hi' (e 'AB' 'z'))"
+    assert sexp("<a>x<![CDATA[<&>]]>y\r\nz</a>", false) == "(a 'x<&>y\nz')"
+    assert sexp("<?xml version='1.0'?><!DOCTYPE a [<!ENTITY b 'c>'>]><a>&b;1</a><!-- end -->\n", false) == "(a '1')"
+}
+
+test "prefixes follow the namespace and not the spelling" {
+    let w = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+    assert sexp("<w:p xmlns:w='$w' w:a='1' a='2'/>", false) == "(w:p w:a=1 a=2)"
+    assert sexp("<p xmlns='$w' a='2'><q xmlns=''/><r/></p>", false) == "(w:p a=2 (q) (w:r))"
+    assert sexp("<z:p xmlns:z='$w'><z:p xmlns:z='urn:other'><z:p/></z:p><z:p/></z:p>", false) == "(w:p (*:p (*:p)) (w:p))"
+    assert sexp("<z:p/>", false) == "error"
+    assert sexp("<a><b xmlns:z='$w'><z:p/></b><z:p/></a>", false) == "error"
+}
+
+test "blank text goes by the rules of libxml2" {
+    assert sexp("<a> <b> </b> <c>x <d/> y</c> </a>", true) == "(a (b ' ') (c 'x ' (d) ' y'))"
+    assert sexp("<a>x <b/> <c/></a>", true) == "(a 'x ' (b) ' ' (c))"
+    assert sexp("<a xml:space='preserve'> <b/> </a>", true) == "(a xml:space=preserve ' ' (b) ' ')"
+}
+
+test "broken input is an error" {
+    for t in ["", "<", "<a", "<a>", "<a></b>", "<a b></a>", "<a b=c/>", "<a b='<'/>", "<a/><b/>", "<a>&nbsp;</a>", "<a>&</a>",
+        "<a>\u{1}</a>", "<a b='1' b='2'/>", "<a>&#0;</a>", "<a><!-- </a>", "<a></a", "<a></ab>", "<a>&#xFFFFFFFFFFF;</a>", "<!DOCTYPE a [", "< a/>"] {
+        assert sexp(t, false) == "error"
+    }
+    let deep = std.bytes.Bytes.new()
+    for _ in 0..100_000 { deep.push_bytes("<a>") }
+    assert sexp(deep.into_str()?, false) == "error"
+}
+
+test "other encodings" {
+    let names = Names.new()
+    let raw: Vec<u8> = [0xFF, 0xFE, '<', 0, 'a', 0, '>', 0, 0x3D, 0xD8, 0x00, 0xDE, '<', 0, '/', 0, 'a', 0, '>', 0]
+    let d = parse(mut names, move raw, Options {})?
+    assert std.bytes.eq(d.text(1), "\u{1F600}")
+    let head: [u8] = "<?xml version='1.0' encoding='ISO-8859-1'?><a>"
+    let latin = head.to_vec()
+    latin.push(0xE9)
+    for b in bytes_of("</a>") { latin.push(b) }
+    let e = parse(mut names, move latin, Options {})?
+    assert std.bytes.eq(e.text(1), "é")
+}
+
+test "cut and damaged input never traps" {
+    let text: [u8] = "<?xml version='1.0'?><!DOCTYPE a [<!ENTITY b 'c'>]><a x:y='1&lt;' xmlns:x='u'>\r\n<x:b/>t&amp;<![CDATA[ab]]><!-- c --><?p i?><c>  </c></a> "
+    for n in 0..text.len() {
+        let names = Names.new()
+        let _ = try { parse(mut names, text[0..n].to_vec(), Options { drop_blank: true })?.len() } catch { _ => 0u32 }
+        let odd: [u8; 9] = ['<', '>', '&', '\'', 0, ']', ':', '/', ' ']
+        for c in odd {
+            let copy = bytes_of(text)
+            copy[n] = c
+            let _ = try { parse(mut names, move copy, Options {})?.len() } catch { _ => 0u32 }
+        }
+    }
+}

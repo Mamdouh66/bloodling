@@ -1,0 +1,144 @@
+// SPDX-FileCopyrightText: The Docling Contributors
+// SPDX-License-Identifier: MIT
+namespace docling.xlsx
+
+priv fn address(s: [u8], fallback: Point) -> Point fails { docling.Error } {
+    if s.len() == 0 || s.len() > 14 { fail bad() }
+    let i: u64 = 0
+    if s[i] == '$' { i += 1 }
+    let col: u32 = 0
+    while i < s.len() {
+        let c = s[i] | 32
+        if c < 'a' || c > 'z' { break }
+        col = col * 26 + (c - 'a').to_u32() + 1
+        if col > 16384 { fail bad() }
+        i += 1
+    }
+    if i < s.len() && s[i] == '$' { i += 1 }
+    let row = if i < s.len() { unsigned(s[i..])? } else { fallback.row + 1 }
+    if row == 0 || row > 1048576 { fail bad() }
+    Point { row: row - 1, col: if col == 0 { fallback.col } else { col - 1 } }
+}
+
+priv fn resolve(sheets: [Sheet], active: u32, formula: [u8], limit: u64) -> Vec<docling.doc.Span> {
+    let index = active.to_u64()
+    let start: u64 = 0
+    if std.bytes.rfind_byte(formula, '!') is .Some(bang) {
+        let part = docling.text.strip(formula[..bang])
+        let name = if part.len() >= 2 && part[0] == '\'' && part[part.len()-1] == '\'' {
+            as_text(part[1..part.len()-1]).replace("''", "'")
+        } else { as_text(part) }
+        index = 0
+        while index < sheets.len() && sheets[index].name != name { index += 1 }
+        start = bang + 1
+    }
+    if index >= sheets.len() || sheets[index].chart || limit == 0 { return [] }
+    let cells = sheets[index].cells.view_of()
+    if cells.len() == 0 { return [] }
+    let end = formula.find_byte(start, formula.len(), ':')
+    let .Ok(a) = try address(formula[start..end], Point {}) else { return [] }
+    let b = a
+    if end < formula.len() {
+        let fallback = Point { row: cells[cells.len()-1].point.row, col: sheets[index].last_col }
+        let .Ok(last) = try address(formula[end+1..], fallback) else { return [] }
+        b = last
+    }
+    if a.row > b.row || a.col > b.col { return [] }
+    let values: Vec<docling.doc.Span> = []
+    let pos = lower(cells, a)
+    for y in a.row.to_u64()..=b.row.to_u64() {
+        if y > cells[cells.len()-1].point.row.to_u64() && (b.row - a.row + 1).to_u64() > limit { break }
+        for x in a.col.to_u64()..=b.col.to_u64() {
+            if values.len() == limit { return values }
+            let p = Point { row: y.to_u32(), col: x.to_u32() }
+            if pos < cells.len() && before(cells[pos].point, p) { pos = lower(cells, p) }
+            let value = if pos < cells.len() && cells[pos].point == p { cells[pos].value.raw } else { docling.doc.EMPTY }
+            values.push(value)
+        }
+    }
+    values
+}
+
+priv fn formula(x: docling.office.Part, source: u32) -> [u8] {
+    let ref = x.child(source, "c:numRef")
+    if ref == NONE { ref = x.child(source, "c:strRef") }
+    x.text(x.child(ref, "c:f"))
+}
+
+priv fn series_data(mut doc: docling.doc.Doc, x: docling.office.Part, plots: [u32], sheets: [Sheet],
+    active: u32) -> u32 fails { docling.Error } {
+    let count: u64 = 0
+    for plot in plots {
+        let ser = x.child(plot, "c:ser")
+        while ser != NONE {
+            count += 1
+            ser = x.same(ser)
+        }
+    }
+    if count == 0 { return NONE }
+    if count > 16384 { fail .TooLarge { what: "chart series" } }
+    let limit = docling.office.MAX_CELLS / (count + 1)
+    let columns: Vec<docling.office.Column> = []
+    for plot in plots {
+        let ser = x.child(plot, "c:ser")
+        while ser != NONE {
+            let cat = x.child(ser, "c:cat")
+            columns = docling.office.levels(mut doc, x, cat, limit)
+            if columns.is_empty() {
+                let f = formula(x, cat)
+                if f.len() == 0 { f = formula(x, x.child(ser, "c:xVal")) }
+                if f.len() != 0 {
+                    columns.push(docling.office.Column { values: resolve(sheets, active, f, limit) })
+                }
+            }
+            if !columns.is_empty() {
+                let axis = docling.office.axis(x, plot, true)
+                columns[0].name = docling.office.title(mut doc, x, axis, "")
+                break
+            }
+            ser = x.same(ser)
+        }
+        if !columns.is_empty() { break }
+    }
+    if columns.is_empty() { columns.push(docling.office.Column {}) }
+    let categories = columns.len()
+    for plot in plots {
+        let ser = x.child(plot, "c:ser")
+        while ser != NONE {
+            let tx = x.child(ser, "c:tx")
+            let name_ref = formula(x, tx)
+            let name = if name_ref.len() > 0 {
+                let labels = resolve(sheets, active, name_ref, 1)
+                if labels.is_empty() { docling.doc.EMPTY } else { labels[0] }
+            } else { doc.put(x.text(x.child(tx, "c:v"))) }
+            let f = formula(x, x.child(ser, "c:val"))
+            if f.len() == 0 { f = formula(x, x.child(ser, "c:yVal")) }
+            columns.push(docling.office.Column { name, values: resolve(sheets, active, f, limit) })
+            ser = x.same(ser)
+        }
+    }
+    docling.office.chart_table(mut doc, columns, categories)?
+}
+
+priv fn chart(mut doc: docling.doc.Doc, x: docling.office.Part, page: Page, bbox: docling.doc.Prov,
+    sheets: [Sheet], active: u32) fails { docling.Error } {
+    let plots = docling.office.plots(x)
+    let title = docling.office.title(mut doc, x, x.child(0, "c:chart"), "")
+    let table = series_data(mut doc, x, plots, sheets, active)?
+    let caption = NONE
+    if title.len > 0 {
+        caption = doc.add(docling.doc.Node {
+            kind: .Text, label: .Caption, layer: page.layer, text: title, orig: title
+        }, page.parent)
+        let length = docling.text.count_chars(doc.get(title)).to_u32()
+        doc.add_prov(caption, docling.doc.Prov { to: length, ..bbox })
+    }
+    let picture = doc.picture(page.parent)
+    doc.set_layer(picture, page.layer)
+    doc.add_prov(picture, bbox)
+    if caption != NONE { doc.add_caption(picture, caption) }
+    if plots.is_empty() { docling.office.classify(mut doc, picture, "") }
+    for plot in plots { docling.office.classify(mut doc, picture, x.local(plot)) }
+    let meta = doc.meta(picture)
+    doc.metas[meta].chart = table
+}

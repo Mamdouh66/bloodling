@@ -1,0 +1,259 @@
+// Adapted from semchunk 3.2.5, copyright (c) 2024-2025 Isaacus Pty Ltd
+// and Umar Butler. MIT license, see docs/licenses/semchunk.txt.
+namespace docling.chunk
+
+/// Byte positions in the original input. Even a segment made by joining
+/// several splits is a slice because they retain the original delimiter.
+@derive(Copy)
+struct Segment { start: u64, end: u64 }
+
+@derive(Copy)
+priv struct Delimiter {
+    start: u64 = 0
+    end: u64 = 0
+    preceding: u32 = 0
+    space: bool = true
+}
+
+priv const MARKS: [u32; 25] = [
+    46, 63, 33, 42, 59, 44, 40, 41, 91, 93, 0x201C, 0x201D, 0x2018, 0x2019, 39, 34, 96, 58,
+    0x2014, 0x2026, 47, 92, 0x2013, 38, 45,
+]
+
+priv fn rank(c: u32) -> u64 {
+    if (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (c >= 48 && c <= 57) { return MARKS.len() }
+    for i in 0..MARKS.len() { if c == MARKS[i] { return i } }
+    MARKS.len()
+}
+
+priv fn whitespace(c: u32) -> u32 {
+    if c == 10 || c == 13 { return 3 }
+    if c == 9 { return 2 }
+    if docling.text.is_space(c) { return 1 }
+    0
+}
+
+/// Longest newline run, then tabs, other whitespace, punctuation, finally
+/// scalars. For single spaces prefer those following a sentence boundary.
+priv fn delimiter(s: [u8]) -> Delimiter {
+    let best = Delimiter {}
+    let priority: u32 = 0
+    let longest: u64 = 0
+    let mark = MARKS.len()
+    let before = MARKS.len()
+    let special = Delimiter {}
+    let previous: u32 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        let a = i
+        let c = docling.text.char_at(s, i)
+        i += docling.text.char_len(s, i)
+        let k = whitespace(c)
+        if k == 0 {
+            if priority == 0 {
+                let r = rank(c)
+                if r < mark { mark = r; best = Delimiter { start: a, end: i, space: false } }
+            }
+            previous = c
+            continue
+        }
+        let width: u64 = 1
+        while i < s.len() && whitespace(docling.text.char_at(s, i)) == k {
+            width += 1
+            i += docling.text.char_len(s, i)
+        }
+        if k > priority || (k == priority && width > longest) {
+            best = Delimiter { start: a, end: i }
+            priority = k
+            longest = width
+        }
+        if k == 1 && width == 1 && priority == 1 {
+            let r = rank(previous)
+            if r < before {
+                before = r
+                special = Delimiter { start: a, end: i, preceding: previous }
+            }
+        }
+        previous = 0
+    }
+    if priority == 1 && longest == 1 && before < MARKS.len() { return special }
+    best
+}
+
+@derive(Copy)
+priv struct Cut { at: u32, chars: u32 }
+
+/// The extra cut at the end stores the total length excluding delimiters.
+/// Use counts of Unicode scalars for semchunk's search, bytes for slicing.
+priv fn cuts(s: [u8], d: Delimiter) -> Vec<Cut> fails { docling.Error } {
+    let indexes: Vec<Cut> = [Cut { at: 0, chars: 0 }]
+    let sep = s[d.start..d.end]
+    let i: u64 = 0
+    let chars: u32 = 0
+    let prev: u32 = 0
+    let run = if d.space && sep.len() > 4 { whitespace(docling.text.char_at(sep, 0)) } else { 0 }
+    while i < s.len() {
+        if indexes.len() > 4_000_000 { fail docling.Error.TooLarge { what: "chunk split count" } }
+        // A long separator is a maximal whitespace run. Compare it only
+        // once per run, including when the next run is shorter by one.
+        if run > 0 && whitespace(docling.text.char_at(s, i)) == run {
+            let first = i
+            let before = chars
+            while i < s.len() && whitespace(docling.text.char_at(s, i)) == run {
+                chars += 1
+                i += docling.text.char_len(s, i)
+            }
+            if std.bytes.eq(s[first..i], sep) {
+                chars = before
+                indexes.push(Cut { at: i.to_u32(), chars })
+            }
+            continue
+        }
+        if sep.len() > 0 && (d.preceding == 0 || d.preceding == prev) && std.bytes.starts_with(s[i..], sep) {
+            i += sep.len()
+            prev = 0
+            indexes.push(Cut { at: i.to_u32(), chars })
+            continue
+        }
+        prev = docling.text.char_at(s, i)
+        chars += 1
+        i += docling.text.char_len(s, i)
+        if sep.len() == 0 { indexes.push(Cut { at: i.to_u32(), chars }) }
+    }
+    if sep.len() > 0 { indexes.push(Cut { at: (s.len()+sep.len()).to_u32(), chars }) }
+    indexes
+}
+
+priv fn sem_count(t: Tokenizer, s: [u8], limit: u64) -> u64 {
+    // semchunk tries a short prefix first. WordPiece can make a long word
+    // unknown, so the outcome need not be monotone as text grows.
+    let cap = limit * 6 + t.max_token_chars - 1
+    if s.len() > cap {
+        let i = docling.text.char_offset(s, cap)
+        if i < s.len() && t.count_up_to(s[..i], limit) > limit { return limit+1 }
+    }
+    t.count_tokens(s)
+}
+
+/// semchunk.merge_splits probes a predicted character position, then
+/// refines its prediction using the actual tokens in that window.
+priv fn merge_splits(t: Tokenizer, s: [u8], ix: [Cut], start: u64, sep: u64, limit: u64) -> u64 {
+    let lo = start+1
+    let hi = ix.len()
+    let off = ix[start].chars.to_f64()
+    let target = off + limit.to_f64()*0.2
+    while lo < hi {
+        let a = lo
+        let b = hi
+        while a < b {
+            let m = (a+b)/2
+            if ix[m].chars.to_f64() < target { a = m+1 } else { b = m }
+        }
+        let mid = if a < hi { a } else { hi-1 }
+        // A repeated punctuation mark yields only empty splits. There
+        // is no length estimate in that case, so halve the search range.
+        if ix[mid].chars == ix[lo].chars && mid > lo + 1 { mid = (mid+lo)/2 }
+        let part = s[ix[start].at.to_u64()..ix[mid].at.to_u64()-sep]
+        let n = sem_count(t, part, limit)
+        let chars = ix[mid].chars.to_f64() - off
+        if chars > 0.0 && n > 0 { target = off + limit.to_f64()*(chars/n.to_f64()) }
+        if n > limit { hi = mid } else { lo = mid+1 }
+    }
+    if lo == start+1 { return lo }
+    lo-1
+}
+
+/// At a BERT whitespace boundary adjacent spans have independent costs.
+/// Pack the same maximal windows as merge_splits, counting each split once
+/// and reusing one word buffer. Keep semchunk's long-prefix test because a
+/// partial word can have more tokens than the complete word.
+priv fn pack_words(t: Tokenizer, s: [u8], ix: [Cut], sep: u64, limit: u64,
+    base: u64, depth: u64, mut out: Vec<Segment>) fails { docling.Error } {
+    let word = Word {}
+    let cap = limit*6 + t.max_token_chars-1
+    let right = ix[1].at.to_u64()
+    let width = docling.text.count_chars(s[right-sep..right])
+    let first: u64 = 0
+    let total: u64 = 0
+    let tested = false
+    for i in 0..ix.len()-1 {
+        let a = ix[i].at.to_u64()
+        let b = ix[i+1].at.to_u64()-sep
+        let part = s[a..b]
+        let n = if part.len() > cap { sem_count(t, part, limit) } else { measure(mut word, t, part, limit) }
+        let over = total+n > limit
+        let chars = (ix[i+1].chars-ix[first].chars).to_u64() + width*(i-first)
+        if !over && !tested && chars > cap {
+            let candidate = s[ix[first].at.to_u64()..b]
+            let end = docling.text.char_offset(candidate, cap)
+            tested = true
+            over = measure(mut word, t, candidate[..end], limit) > limit
+        }
+        if over && i > first {
+            out.push(Segment { start: base+ix[first].at.to_u64(), end: base+a-sep })
+            first = i
+            total = 0
+            tested = false
+        }
+        if n > limit {
+            subdivide(t, part, limit, base+a, depth+1, mut out)?
+            first = i+1
+        } else { total += n }
+        if out.len() > 2_000_000 { fail docling.Error.TooLarge { what: "too many chunks" } }
+    }
+    if first+1 < ix.len() {
+        out.push(Segment { start: base+ix[first].at.to_u64(), end: base+s.len() })
+    }
+}
+
+priv fn subdivide(t: Tokenizer, s: [u8], limit: u64, base: u64, depth: u64, mut out: Vec<Segment>) fails { docling.Error } {
+    if depth >= 96 { fail docling.Error.TooLarge { what: "chunk split depth" } }
+    let d = delimiter(s)
+    let sep = d.end-d.start
+    let ix = cuts(s, d)?
+    if d.space && sep > 0 && t.bpe is .None {
+        let byte = s[d.start]
+        if byte == 32 || byte == 9 || byte == 10 || byte == 13 {
+            pack_words(t, s, ix, sep, limit, base, depth, mut out)?
+            return
+        }
+    }
+    let i: u64 = 0
+    while i+1 < ix.len() {
+        let a = ix[i].at.to_u64()
+        let b = ix[i+1].at.to_u64()-sep
+        let part = s[a..b]
+        if sem_count(t, part, limit) > limit {
+            if part.len() == s.len() { fail docling.Error.TooLarge { what: "one character exceeds the token budget" } }
+            subdivide(t, part, limit, base+a, depth+1, mut out)?
+            i += 1
+        } else {
+            i = merge_splits(t, s, ix, i, sep, limit)
+            out.push(Segment { start: base+a, end: base+ix[i].at.to_u64()-sep })
+        }
+        if !d.space && i+1 < ix.len() {
+            let j = out.len()-1
+            let last = out[j]
+            if sem_count(t, s[last.start-base..last.end-base+sep], limit) <= limit {
+                out[j].end += sep
+            } else { out.push(Segment { start: last.end, end: last.end+sep }) }
+        }
+        if out.len() > 2_000_000 { fail docling.Error.TooLarge { what: "too many chunks" } }
+    }
+}
+
+fn semantic(t: Tokenizer, s: [u8], limit: u64) -> Vec<Segment> fails { docling.Error } {
+    if s.len() > 1_073_741_824 { fail docling.Error.TooLarge { what: "chunk input" } }
+    let out: Vec<Segment> = []
+    subdivide(t, s, limit, 0, 0, mut out)?
+    let keep: u64 = 0
+    for i in 0..out.len() {
+        let p = out[i]
+        if docling.text.strip(s[p.start..p.end]).len() > 0 {
+            out[keep] = p
+            keep += 1
+        }
+    }
+    out.truncate(keep)
+    out
+}

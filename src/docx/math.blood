@@ -1,0 +1,126 @@
+/// Paragraphs with equations.
+namespace docling.docx
+
+/// Write the text of `node` with its equations as `<eq>...</eq>` into `w.math`. If the text around the
+/// equations is not the text that `w` already has, `w.eqs` stays empty and the equations are ignored, as
+/// upstream does.
+fn Conv.read_equations(mut c: Conv, mut w: Para, d: docling.xml.Dom, node: u32) {
+    let end = d.end(node)
+    let plain = std.bytes.Bytes.new()
+    let hidden_checked = c.hides
+    // If the equations are direct children, text inside them does not count twice.
+    let direct = d.child(node, c.t.math) != docling.xml.NONE
+    let paragraph_vanish = UNSET
+    let i = node + 1
+    while i < end {
+        let n = d.name(i)
+        if n == c.t.p || i == node + 1 {
+            let p = if d.name(node) == c.t.p { node } else { i }
+            let style = c.style_of(d, p)
+            paragraph_vanish = if style == NONE { UNSET } else { c.styles.items[style.to_u64()].vanish }
+        }
+        if n == c.t.r && !(hidden_checked && run_hidden(d, c.t, c.styles, i, paragraph_vanish)) {
+            let from = w.math.len()
+            push_run(mut w.math, d, c.t, i, true)
+            plain.push_bytes(w.math.view_range(from, w.math.len()))
+        } else if n == c.t.math && (!direct || d.parent(i) == node) {
+            let latex = std.bytes.Bytes.new()
+            docling.omml.push_latex(mut latex, d, c.names, c.math_tags, i)
+            let text = docling.text.strip(latex)
+            if text.len() > 0 {
+                w.eqs.push(w.math.len().to_u32())
+                w.math.push_str("<eq>")
+                w.math.push_bytes(text)
+                w.math.push_str("</eq>")
+                w.eqs.push(w.math.len().to_u32())
+            }
+            if direct {
+                i = d.end(i)
+                continue
+            }
+        }
+        i += 1
+    }
+    if w.eqs.len() > 0 && !same_without_space(plain, w.buf.view_range(0, w.len)) { w.eqs.clear() }
+}
+
+priv fn same_without_space(a: [u8], b: [u8]) -> bool {
+    let i: u64 = 0
+    let k: u64 = 0
+    while true {
+        while docling.text.space_len(a, i) > 0 { i += docling.text.space_len(a, i) }
+        while docling.text.space_len(b, k) > 0 { k += docling.text.space_len(b, k) }
+        if i >= a.len() || k >= b.len() { return i >= a.len() && k >= b.len() }
+        if a[i] != b[k] { return false }
+        i += 1
+        k += 1
+    }
+    false
+}
+
+/// Append a text without its `<eq>` and `</eq>` marks.
+priv fn push_unmarked(mut out: std.bytes.Bytes, s: [u8]) {
+    let i: u64 = 0
+    while i < s.len() {
+        if s[i] == '<' {
+            if s[i..].starts_with("<eq>") { i += 4; continue }
+            if s[i..].starts_with("</eq>") { i += 5; continue }
+        }
+        out.push_byte(s[i])
+        i += 1
+    }
+}
+
+priv fn Para.equation(w: Para, k: u64) -> [u8] { w.math.view_range(w.eqs[k * 2].to_u64(), w.eqs[k * 2 + 1].to_u64()) }
+
+/// A body paragraph with equations.
+fn Conv.add_formulas(mut c: Conv, w: Para, mut refs: Vec<u32>) {
+    let parent = c.lists.parent(c.lists.level() - 1)
+    let text = docling.text.strip(w.text())
+    let count = w.eqs.len() / 2
+    if docling.text.strip_start(w.buf.view_range(0, w.len)) < w.len {
+        let inline = c.add_group(.Inline, "group", parent)
+        refs.push(inline)
+        c.add_equations(w, text, inline, mut refs)
+        return
+    }
+    let out = std.bytes.Bytes.new()
+    if count == 1 {
+        push_unmarked(mut out, text)
+        refs.push(c.add_text(.Formula, out, parent))
+        return
+    }
+    for k in 0..count {
+        out.clear()
+        push_unmarked(mut out, w.equation(k))
+        let eq = docling.text.strip(out)
+        if eq.len() > 0 { refs.push(c.add_text(.Formula, eq, parent)) }
+    }
+}
+
+/// Split `text` at the equations and add the pieces to an inline group.
+fn Conv.add_equations(mut c: Conv, w: Para, text: [u8], parent: u32, mut refs: Vec<u32>) {
+    let left = text
+    let first = true
+    let out = std.bytes.Bytes.new()
+    for k in 0..w.eqs.len() / 2 {
+        if left.len() == 0 { break }
+        let eq = docling.text.strip(w.equation(k))
+        let at = docling.text.find(left, 0, eq)
+        let before = left[0..at]
+        left = if at < left.len() { left[at + eq.len()..] } else { left[left.len()..] }
+        if before.len() > 0 {
+            let piece = if first { before[docling.text.strip_start(before)..] } else { before }
+            if piece.len() > 0 { refs.push(c.add_text(.Text, piece, parent)) }
+        }
+        first = false
+        out.clear()
+        push_unmarked(mut out, w.equation(k))
+        refs.push(c.add_text(.Formula, out, parent))
+    }
+    if left.len() > 0 {
+        let from = if first { docling.text.strip_start(left) } else { 0u64 }
+        let to = docling.text.strip_end(left)
+        if to > from { refs.push(c.add_text(.Text, left[from..to], parent)) }
+    }
+}

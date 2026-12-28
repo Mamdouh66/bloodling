@@ -1,0 +1,55 @@
+/// Replay length-prefixed mutated documents from tests/compat/fuzz_office.py.
+/// Rejecting a mutation is normal. Successful conversions must yield a
+/// well-formed document and survive all three compatibility exporters.
+namespace docling.tools.office_fuzz
+
+priv fn check(d: docling.doc.Doc) -> bool fails { docling.Error } {
+    if !std.bytes.is_valid_utf8(d.pool) { return false }
+    for i in 0..d.nodes.len() {
+        let n = d.nodes[i]
+        if n.parent != docling.doc.NONE && n.parent.to_u64() >= d.nodes.len() { return false }
+        if n.next != docling.doc.NONE && d.nodes[n.next.to_u64()].prev != i.to_u32() { return false }
+        if n.prev != docling.doc.NONE && d.nodes[n.prev.to_u64()].next != i.to_u32() { return false }
+    }
+    let expanded: u64 = 0
+    for t in d.tables {
+        expanded += t.rows.to_u64() * t.cols.to_u64()
+        if t.start.to_u64() + t.count.to_u64() > d.cells.len() { return false }
+    }
+    // Keep the fuzzer's output work bounded when a tiny change creates a
+    // sparse table spanning a whole sheet.
+    if expanded > 200000 || d.pool.len() > 8388608 { return true }
+    let md = docling.markdown.write(d, docling.markdown.Options { compact_tables: true })?
+    if !std.bytes.is_valid_utf8(md) { return false }
+    let tree = docling.itxt.write(d, docling.itxt.Options { max_text: 70 })
+    if !std.bytes.is_valid_utf8(tree) { return false }
+    let json = docling.json.write(d, docling.json.Options { round: true })?
+    std.bytes.is_valid_utf8(json)
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() != 2 { return 2 }
+        let format = docling.Format.from_name(args[0])
+        let records = std.sys.Fs.read(args[1]) catch { std.sys.IoError { .. } => { return 3 } }
+        let data = records.view_of()
+        let i: u64 = 0
+        let accepted: u64 = 0
+        while i < data.len() {
+            if i + 4 > data.len() { return 4 }
+            let n: u64 = 0
+            for j in 0..4 { n = n * 256 + data[i+j].to_u64() }
+            i += 4
+            if i + n > data.len() { return 4 }
+            let converted = try docling.convert(data[i..i+n], "input.file", format)
+            if converted is .Ok(d) {
+                if !(check(d) ?? true) { return 5 }
+                accepted += 1
+            }
+            i += n
+        }
+        std.sys.Stdio.write_out("$accepted") catch { std.sys.IoError { .. } => { return 6 } }
+        0
+    }
+}

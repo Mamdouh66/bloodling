@@ -1,0 +1,54 @@
+namespace docling.latex
+
+test "pylatexenc groups optional arguments, preserves paragraph breaks and disambiguates specials" {
+    let t = parse("\\section*[Short]{Long}\\foo  abc% ignored\n  text -- and ---\\word\n\nother",[])?
+    assert t.nodes[1].k == .Macro && name(t,1) == "section"
+    assert raw(t,arg(t,1,0)) == "*" && inner(t,arg(t,1,1)) == "Short"
+    assert inner(t,t.nodes[1].last) == "Long"
+    let i = t.nodes[1].end
+    assert raw(t,i) == "\\foo  " && raw(t,i+1) == "abc"
+    assert t.nodes[i+2].k == .Comment && raw(t,i+3) == "text "
+    assert raw(t,i+4) == "--" && raw(t,i+6) == "---"
+    assert raw(t,i+7) == "\\word" && raw(t,i+8) == "\n\nother"
+}
+
+test "LaTeX masks macros before tokenization and expands environment aliases" {
+    let defs = Definitions {}
+    let cmd: Vec<SourceCommand> = []
+    let s = preprocess(mut defs,mut cmd,"\\def\\be{\\begin{equation}}\\def\\ee{\\end{equation}}\\be x \\ee")?
+    assert cmd.len() == 2 && defs.items.len() == 2
+    let t = parse(s,[])?
+    assert t.nodes[2].k == .Environment && raw(t,2) == "\\begin{equation} x \\end{equation}"
+}
+
+test "LaTeX accepts incomplete environments and bounds recursion" {
+    let t = parse("\\begin{figure}open",[])?
+    assert t.nodes[1].end == t.nodes.len() && name(t,1) == "figure"
+    assert (try parse("{".repeat(2000),[])).is_err()
+}
+
+test "nested definitions that run to the end of the file are read once each" {
+    let s = ""
+    for i in 1..41 {
+        let x = "a".repeat(i)
+        s.push("\\newenvironment{$x}{\\begin{X$x}}{\\end{X$x}}\n")
+    }
+    s.push("text")
+    let size = s.len()
+    let t = parse(s,[])?
+    // The bare control words are followed by their arguments as groups.
+    assert name(t,1) == "newenvironment" && raw(t,1) == "\\newenvironment"
+    assert inner(t,2) == "a" && t.nodes[t.nodes[2].end].k == .Group
+    // 41 scans of the rest at most, not 2^40.
+    assert 134217728-t.recovery <= 41*size
+}
+
+test "the include finder reads the source once and keeps names inside definitions" {
+    let r = references("\\newcommand{\\thm}{\\begin{theorem}}\\newcommand{\\fig}{\\includegraphics[width=1cm, a={]}] % size\n {figs/a\\_b.png}}\n% \\input{no}\n\\\\input{no} \\input{one}\\input two \\include{../up}\\include {d/e.tex}\\inputx{no}\\input")?
+    assert r.len() == 4
+    assert r[0].path == "figs/a_b.png" && !r[0].tex
+    assert r[1].path == "one.tex" && r[1].tex && r[2].path == "t.tex" && r[3].path == "d/e.tex"
+    assert references("\\input[".repeat(1000))?.is_empty()
+    // Each argument that doesn't close costs 8 kB, and all together have a limit.
+    assert (try references("\\input[".repeat(20000))).is_err()
+}

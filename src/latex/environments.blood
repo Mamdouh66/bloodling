@@ -1,0 +1,167 @@
+// SPDX-FileCopyrightText: The Docling Contributors
+// SPDX-FileCopyrightText: 2015-2019 Philippe Faist (pylatexenc)
+// SPDX-License-Identifier: MIT
+namespace docling.latex
+
+priv fn option(opts: str, key: str) -> str {
+    let start: u64 = 0
+    let value = ""
+    while start < opts.len() {
+        let end = separator(opts,start)
+        let part = opts[start..end]
+        if (try part.find("=")) is .Ok(eq) && part[..eq].trim_view() == key {
+            value = part[eq+1..].trim()
+            if value.starts_with("{") && value.ends_with("}") { value = value[1..value.len()-1].trim() }
+        }
+        start = end+1
+    }
+    value
+}
+
+priv fn code(mut d: docling.doc.Doc, t: Walker, i: u64, parent: u32) {
+    let n = t.nodes[i]
+    let key = name(t,i).to_owned()
+    let end = "\\end{$key}"
+    let a = n.hi+1
+    let lang = ""
+    if a < n.stop && t.s.byte(a) == '[' {
+        let r = balanced(t.s,a,'[',']')
+        if r <= n.stop {
+            if key == "lstlisting" {
+                lang = option(ungroup(t.s,a,r,']'),"language")
+                if lang.starts_with("[") && (try lang.find("]")) is .Ok(p) {
+                    let dialect = lang[1..p].trim().lower()
+                    let base = lang[p+1..].trim().lower()
+                    lang = if base == "c" && dialect == "sharp" { "c#" }
+                        else if base == "c" && dialect == "objective" { "objective-c" }
+                        else if base == "basic" && dialect == "visual" { "vb" } else { base }
+                }
+            }
+            a = r
+        }
+    }
+    // Without its language, docling keeps the \begin and \end of minted in the text.
+    let whole = key == "minted"
+    if whole && a < n.stop && t.s.byte(a) == '{' {
+        let r = balanced(t.s,a,'{','}')
+        if r <= n.stop { lang = ungroup(t.s,a,r,'}').trim(); a = r; whole = false }
+    }
+    let src = raw(t,i)
+    if !whole && src.ends_with(end) && a+end.len() <= n.stop {
+        let b = n.stop-end.len()
+        let start = a
+        while a < b && space(t.s,a) {
+            if t.s.byte(a) == 10 { start = a+1 }
+            a += docling.text.char_len(t.s,a)
+        }
+        src = t.s[start..start+docling.text.strip_end(t.s[start..b])]
+    }
+    let hint = if lang.is_empty() { "" } else { docling.language.detect(src,lang) }
+    let _ = d.code(src,hint,parent)
+}
+
+priv fn attach_captions(mut d: docling.doc.Doc, start: u64, kind: docling.doc.Kind) {
+    let target = NONE
+    for j in start..d.nodes.len() {
+        if d.nodes[j].kind == kind { target = j.to_u32(); break }
+    }
+    if target == NONE { return }
+    for j in start..d.nodes.len() {
+        if d.nodes[j].label == .Caption { d.add_caption(target,j.to_u32()) }
+    }
+}
+
+priv fn bibliography(mut c: Conv, t: Walker, n: Node, parent: u32) fails { docling.Error } {
+    let _ = c.d.heading("References",1,parent)
+    let group = c.d.group(.List,"bibliography",parent)
+    let key = ""
+    let start = n.body
+    let j = start
+    while j <= n.end {
+        if j == n.end || (t.nodes[j].k == .Macro && name(t,j) == "bibitem") {
+            let value = plain(mut c,t,start,j,false)?
+            if !value.is_empty() {
+                if !key.is_empty() { value = "[$key] $value" }
+                let _ = c.d.list_item(normalize(value,false),false,"",group)
+            }
+            if j == n.end { break }
+            key = argument(mut c,t,t.nodes[j].last)?
+            start = t.nodes[j].end
+        }
+        j = t.nodes[j].end
+    }
+}
+
+priv fn environment(mut c: Conv, t: Walker, i: u64, f: Frame) fails { docling.Error } {
+    let n = t.nodes[i]
+    let key = name(t,i).to_owned()
+    let base = key.replace("*","")
+    let parent = f.parent
+    if is_env_math(base) {
+        let text = clean_math(mut c,t,i)?
+        display(mut c,f,text)
+        return
+    }
+    if is_env_theorem(base) || key == "proof" {
+        let title = base[..1].upper()
+        title.push(base[1..])
+        title.push(".")
+        let id = c.d.text(.Text,title,parent)
+        c.d.set_fmt(id,if key == "proof" { docling.doc.ITALIC } else { docling.doc.BOLD })
+        process(mut c,t,n.body,n.end,f)?
+        if key == "proof" && !raw(t,i).contains("\\qed") { let _ = c.d.text(.Text,"◻",parent) }
+        return
+    }
+    match key {
+        "abstract" => {
+            let _ = c.d.heading("Abstract",1,parent)
+            process(mut c,t,n.body,n.end,f)?
+        },
+        "figure" | "figure*" => {
+            let group = c.d.group(.Section,"figure",parent)
+            let start = c.d.nodes.len()
+            let previous = c.in_figure
+            c.in_figure = true
+            let child = f
+            child.parent = group
+            process(mut c,t,n.body,n.end,child)?
+            c.in_figure = previous
+            attach_captions(mut c.d,start,.Picture)
+        },
+        "table" | "table*" => {
+            let start = c.d.nodes.len()
+            process(mut c,t,n.body,n.end,f)?
+            attach_captions(mut c.d,start,.Table)
+        },
+        "tabular" | "tabular*" | "tabularx" | "longtable" => table(mut c,t,i,f)?,
+        "itemize" | "enumerate" | "description" => list(mut c,t,i,f)?,
+        "verbatim" | "minted" | "lstlisting" => code(mut c.d,t,i,parent),
+        "thebibliography" => bibliography(mut c,t,n,parent)?,
+        "filecontents" | "filecontents*" => {},
+        "tikzpicture" => {
+            if tikz_end(raw(t,i)) {
+                let pic = c.d.picture(parent)
+                let meta = c.d.meta(pic)
+                let src = c.d.put(raw(t,i))
+                let lang = c.d.put("Tikz")
+                c.d.metas[meta].code = src
+                c.d.metas[meta].code_language = lang
+            } else { process(mut c,t,n.body,n.end,f)? }
+        },
+        _ => process(mut c,t,n.body,n.end,f)?,
+    }
+}
+
+priv fn tikz_end(s: str) -> bool {
+    let i: u64 = 0
+    while i < s.len() {
+        let j = docling.text.find(s,i,"\\end")
+        if j == s.len() { return false }
+        i = skip(s,j+4)
+        if i < s.len() && s.byte(i) == '{' {
+            let end = env_end(s,i+1)
+            if s[i+1..end].trim_view() == "tikzpicture" { return true }
+        }
+    }
+    false
+}

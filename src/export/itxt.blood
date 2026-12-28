@@ -1,0 +1,84 @@
+/// Writes the tree as indented text, one line per item. Upstream has the same export for its tests
+/// (`_export_to_indented_text`), and its ground truth files use it.
+namespace docling.itxt
+
+pub struct Options {
+    /// Longer texts are cut in the middle to about this many characters; 0 keeps them whole.
+    pub max_text: u64 = 0
+}
+
+priv fn push_clipped(mut out: std.bytes.Bytes, s: [u8], max: u64) {
+    if max == 0 || s.len() < max + 5 {
+        out.push_bytes(s)
+        return
+    }
+    let n = docling.text.count_chars(s)
+    if n < max + 5 {
+        out.push_bytes(s)
+        return
+    }
+    let head = (max - 5) / 2
+    let tail = max - head
+    out.push_bytes(s[0..docling.text.char_offset(s, head)])
+    out.push_str(" ... ")
+    out.push_bytes(s[docling.text.char_offset(s, n - tail)..])
+}
+
+priv fn push_head(mut out: std.bytes.Bytes, indent: u64, level: u64, index: u64, label: view str) {
+    if out.len() > 0 { out.push_byte('\n') }
+    for _ in 0..indent { out.push_str("  ") }
+    out.push_str("item-")
+    out.push_u64(index)
+    out.push_str(" at level ")
+    out.push_u64(level)
+    out.push_str(": ")
+    out.push_str(label)
+}
+
+/// The document tree as indented text, body layer only.
+pub fn write(d: docling.doc.Doc, opts: Options) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(d.nodes.len() * 64)
+    let walk = docling.doc.Walk.new(docling.doc.BODY, docling.doc.BODY_ONLY, false)
+    let index: u64 = 0
+    while walk.next(d) is .Some(step) {
+        let n = d.nodes[step.node.to_u64()]
+        let level = step.level.to_u64()
+        let is_plain = match n.kind {
+            .Body | .Furniture | .Group | .Text | .Table | .Picture => true,
+            _ => false,
+        }
+        push_head(mut out, if is_plain { level } else { level + 1 }, level, index, n.label.name())
+        match n.kind {
+            .Body | .Furniture | .Group => {
+                out.push_str(": group ")
+                out.push_bytes(d.get(n.text))
+            },
+            .Text => {
+                out.push_str(": ")
+                push_clipped(mut out, d.get(n.text), opts.max_text)
+            },
+            .Table | .Picture => {
+                if n.kind is .Table {
+                    let t = d.tables[n.table.to_u64()]
+                    out.push_str(" with [")
+                    out.push_u64(t.rows.to_u64())
+                    out.push_byte('x')
+                    out.push_u64(t.cols.to_u64())
+                    out.push_byte(']')
+                }
+                let i = n.captions
+                while i != docling.doc.NONE {
+                    let l = d.links[i.to_u64()]
+                    let c = d.nodes[l.node.to_u64()]
+                    push_head(mut out, level + 1, level + 1, index, c.label.name())
+                    out.push_str(": ")
+                    out.push_bytes(d.get(c.text))
+                    i = l.next
+                }
+            },
+            _ => out.push_str(": ignored"),
+        }
+        index += 1
+    }
+    out
+}

@@ -1,0 +1,177 @@
+/// OOXML package parts and relationships used by Excel and PowerPoint.
+/// Search ids in a sorted index. Converters do no I/O or random seeding.
+namespace docling.office
+
+pub const NONE: u32 = docling.xml.NONE
+
+pub struct Part {
+    pub tree: docling.xml.Dom
+    pub names: docling.xml.Names
+}
+
+pub fn parse(move data: Vec<u8>) -> Part fails { docling.Error } {
+    let names = docling.xml.Names.new()
+    let tree = docling.xml.parse(mut names, data, docling.xml.Options {})?
+    Part { tree, names }
+}
+
+pub fn read(mut zip: docling.zip.Zip, path: str) -> Part fails { docling.Error } {
+    let .Some(data) = zip.read(path)? else { fail .Malformed { what: "missing Office part: $path" } }
+    parse(data)?
+}
+
+pub fn Part.name(p: Part, id: u32) -> [u8] {
+    if id == NONE { return p.names.text(0) }
+    p.names.text(p.tree.name(id))
+}
+
+pub fn Part.local(p: Part, id: u32) -> [u8] {
+    if id == NONE { return p.names.text(0) }
+    p.names.local(p.tree.name(id))
+}
+
+pub fn Part.child(p: Part, id: u32, tag: [u8]) -> u32 {
+    let name = p.names.find(tag)
+    if id == NONE || name == 0 { return NONE }
+    p.tree.child(id, name)
+}
+
+pub fn Part.find(p: Part, id: u32, tag: [u8]) -> u32 {
+    let name = p.names.find(tag)
+    if id == NONE || name == 0 { return NONE }
+    p.tree.find(id, name)
+}
+
+pub fn Part.first(p: Part, id: u32) -> u32 {
+    if id == NONE { return NONE }
+    let i = p.tree.first(id)
+    while i != NONE && p.tree.is_text(i) { i = p.tree.next(i) }
+    i
+}
+
+pub fn Part.next(p: Part, id: u32) -> u32 {
+    if id == NONE { return NONE }
+    let i = p.tree.next(id)
+    while i != NONE && p.tree.is_text(i) { i = p.tree.next(i) }
+    i
+}
+
+pub fn Part.same(p: Part, id: u32) -> u32 {
+    if id == NONE { return NONE }
+    p.tree.next_named(id, p.tree.name(id))
+}
+
+pub fn Part.attr(p: Part, id: u32, key: [u8]) -> [u8] {
+    if id == NONE { return p.names.text(0) }
+    if p.tree.attr(id, p.names.find(key)) is .Some(v) { return v }
+    p.names.text(0)
+}
+
+pub fn Part.text(p: Part, id: u32) -> [u8] {
+    if id == NONE { return p.names.text(0) }
+    p.tree.head_text(id)
+}
+
+pub fn Part.number(p: Part, id: u32, key: [u8], fallback: u32) -> u32 {
+    let s = p.attr(id, key)
+    let i: u64 = 0
+    let n = std.bytes.parse_u64(s, 10, mut i) ?? 0x1_0000_0000
+    if i != s.len() || n > 0xffff_ffff { return fallback }
+    n.to_u32()
+}
+
+pub fn Part.string(p: Part, id: u32, key: [u8]) -> str {
+    std.text.from_utf8_slice(p.attr(id, key)) ?? ""
+}
+
+pub fn truth(s: [u8]) -> bool {
+    std.bytes.eq(s, "1") || std.bytes.eq(s, "true") || std.bytes.eq(s, "on")
+}
+
+pub struct Rel {
+    pub id: str
+    pub kind: str
+    pub target: str
+    pub external: bool
+}
+
+pub struct Rels {
+    pub items: Vec<Rel> = []
+    priv order: Vec<u32> = []
+}
+
+priv fn folder(path: str) -> view str {
+    if std.bytes.rfind_byte(path, '/') is .Some(i) { return path[..i+1] }
+    path[..0]
+}
+
+priv fn resolve(path: str, target: str) -> str {
+    if target.is_empty() { return "" }
+    let root = if target.starts_with("/") { "" } else { folder(path).to_owned() }
+    root.push(target)
+    let cleaned = std.path.normalize(root)
+    if cleaned.starts_with("../") || cleaned == ".." { return "" }
+    if cleaned.starts_with("/") { return cleaned[1..].clone() }
+    cleaned
+}
+
+pub fn relations(mut zip: docling.zip.Zip, path: str) -> Rels fails { docling.Error } {
+    let dir = folder(path)
+    let relpath = dir.to_owned()
+    relpath.push("_rels/")
+    relpath.push(path[dir.len()..])
+    relpath.push(".rels")
+    let .Some(data) = zip.read(relpath)? else { return Rels {} }
+    let part = parse(data)?
+    let items: Vec<Rel> = []
+    let order: Vec<u32> = []
+    let i = part.first(0)
+    let expanded: u64 = 0
+    while i != NONE {
+        if std.bytes.eq(part.local(i), "Relationship") {
+            let target = part.string(i, "Target")
+            let external = std.bytes.eq(part.attr(i, "TargetMode"), "External")
+            let kind = part.string(i, "Type")
+            let id = part.string(i, "Id")
+            expanded += dir.len() + target.len()
+            if items.len() >= 100000 || expanded > 33554432 { fail .TooLarge { what: "Office relationships" } }
+            let off = folder(kind).len()
+            let suffix = kind[off..].clone()
+            let name = if external { target.clone() } else { resolve(path, target) }
+            order.push(items.len().to_u32())
+            items.push(Rel { id, kind: suffix, target: name, external })
+        }
+        i = part.next(i)
+    }
+    order.sort_by { a, b => std.text.cmp(items[a.to_u64()].id, items[b.to_u64()].id) }
+    Rels { items, order }
+}
+
+pub fn Rels.index(r: Rels, id: [u8]) -> u32 {
+    let lo: u64 = 0
+    let hi = r.order.len()
+    if id.len() == 0 { return NONE }
+    while lo < hi {
+        let mid = (hi + lo) / 2
+        let i = r.order[mid]
+        match std.bytes.cmp(r.items[i.to_u64()].id, id) {
+            .Less => { lo = mid + 1 },
+            .Greater => { hi = mid },
+            .Equal => { return i },
+        }
+    }
+    NONE
+}
+
+pub fn Rels.target(r: Rels, id: [u8]) -> view str {
+    let i = r.index(id)
+    if i == NONE || r.items[i.to_u64()].external { return "" }
+    r.items[i.to_u64()].target
+}
+
+pub fn Rels.by_type(r: Rels, kind: str) -> view str {
+    for rel in r.items {
+        if !rel.external && rel.kind == kind { return rel.target }
+    }
+    ""
+}

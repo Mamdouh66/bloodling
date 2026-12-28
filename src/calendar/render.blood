@@ -1,0 +1,893 @@
+/// iCalendar rendering to `DoclingDocument`, porting `docling/backend/calendar/render.py`
+/// and `docling/backend/calendar_backend.py`.
+namespace docling.calendar
+
+priv fn is_rendered_entry(name: [u8]) -> bool {
+    name == b"VEVENT" || name == b"VTODO" || name == b"VJOURNAL" || name == b"VFREEBUSY"
+}
+
+priv fn untitled_for(name: [u8]) -> view str {
+    if name == b"VEVENT" { return "Untitled event" }
+    if name == b"VTODO" { return "Untitled task" }
+    if name == b"VJOURNAL" { return "Untitled journal entry" }
+    "Free/busy"
+}
+
+/// Collapse runs of Unicode whitespace to single ASCII space (`" ".join(text.split())`).
+pub fn one_line(s: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let n = s.len()
+    let i: u64 = 0
+    let need_sp = false
+    while i < n {
+        let cp = docling.text.char_at(s, i)
+        let clen = docling.text.char_len(s, i)
+        if docling.text.is_space(cp) {
+            if out.len() > 0 { need_sp = true }
+        } else {
+            if need_sp { out.push_byte(' '); need_sp = false }
+            out.push_bytes(s[i..std.num.min(i + clen, n)])
+        }
+        i += clen
+    }
+    out
+}
+
+/// Split `text` on `\n\s*\n+` into trimmed non-empty paragraphs (`_paragraphs`).
+pub fn split_paragraphs(raw: [u8]) -> Vec<std.bytes.Bytes> {
+    let out: Vec<std.bytes.Bytes> = []
+    let tr = docling.text.strip(raw)
+    if tr.len() == 0 { return out }
+    let cur = std.bytes.Bytes.new()
+    let i: u64 = 0
+    let n = tr.len()
+    while i < n {
+        if tr[i] == '\n' {
+            // Check for `\n\s*\n+`
+            let j = i + 1
+            let saw_nl = false
+            while j < n {
+                if tr[j] == '\n' {
+                    saw_nl = true
+                    j += 1
+                } else {
+                    let cp = docling.text.char_at(tr, j)
+                    if docling.text.is_space(cp) {
+                        j += docling.text.char_len(tr, j)
+                    } else {
+                        break
+                    }
+                }
+            }
+            if saw_nl {
+                // Consume trailing `\n`s after the whitespace run too (re `\n\s*\n+` is greedy on `\s*` then `\n+`).
+                // Since `j` already consumed all contiguous spaces and `\n`s, rewind any spaces after the last `\n`.
+                let k = j
+                while k > i + 1 && tr[k - 1] != '\n' { k -= 1 }
+                let p = docling.text.strip(cur.view_of())
+                if p.len() > 0 { out.push(make_bytes(p)) }
+                cur.clear()
+                i = k
+                continue
+            }
+        }
+        cur.push_byte(tr[i])
+        i += 1
+    }
+    let p = docling.text.strip(cur.view_of())
+    if p.len() > 0 { out.push(make_bytes(p)) }
+    out
+}
+
+/// `value.replace("-", " ").capitalize()` (ASCII capitalize: first upper, rest lower).
+priv fn words_cap(s: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let c = s[i]
+        let ch = if c == '-' { ' ' } else { c }
+        if i == 0 {
+            out.push_byte(if ch >= 'a' && ch <= 'z' { ch - 32 } else { ch })
+        } else {
+            out.push_byte(if ch >= 'A' && ch <= 'Z' { ch + 32 } else { ch })
+        }
+    }
+    out
+}
+
+priv fn words_lower(s: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let c = s[i]
+        let ch = if c == '-' { ' ' } else { c }
+        out.push_byte(if ch >= 'A' && ch <= 'Z' { ch + 32 } else { ch })
+    }
+    out
+}
+
+priv fn method_label(m: [u8]) -> std.bytes.Bytes {
+    if m == b"REQUEST" { return make_bytes("Invitation") }
+    if m == b"CANCEL" { return make_bytes("Cancellation") }
+    if m == b"REPLY" { return make_bytes("Reply") }
+    if m == b"ADD" { return make_bytes("Added occurrences") }
+    if m == b"REFRESH" { return make_bytes("Refresh request") }
+    if m == b"COUNTER" { return make_bytes("Counter-proposal") }
+    if m == b"DECLINECOUNTER" { return make_bytes("Declined counter-proposal") }
+    words_cap(m)
+}
+
+pub fn quote_display_name(name: [u8]) -> std.bytes.Bytes {
+    let need_quote = false
+    for i in 0..name.len() {
+        let c = name[i]
+        if c == '[' || c == ']' || c == '(' || c == ')' || c == '<' || c == '>'
+            || c == '@' || c == ',' || c == ':' || c == ';' || c == '"' || c == '\\' {
+            need_quote = true
+            break
+        }
+    }
+    if !need_quote { return make_bytes(name) }
+    let out = std.bytes.Bytes.with_capacity(name.len() + 4)
+    out.push_byte('"')
+    for i in 0..name.len() {
+        let c = name[i]
+        if c == '\\' || c == '"' { out.push_byte('\\') }
+        out.push_byte(c)
+    }
+    out.push_byte('"')
+    out
+}
+
+priv fn strip_mailto(s: [u8]) -> [u8] from { s } {
+    if s.len() >= 7 && eq_ci(s[0..7], "mailto:") { s[7..s.len()] } else { s }
+}
+
+priv fn format_address(prop: Property) -> std.bytes.Bytes {
+    let addr = strip_mailto(docling.text.strip(prop.value_view()))
+    let cn_raw: [u8] = prop.param("CN") ?? b""
+    let name = one_line(cn_raw)
+    let nv = name.view_of()
+    if nv.len() > 0 && addr.len() > 0 && !eq_ci(nv, addr) {
+        let q = quote_display_name(nv)
+        let out = std.bytes.Bytes.with_capacity(q.len() + addr.len() + 3)
+        out.push_bytes(q.view_of())
+        out.push_str(" <")
+        out.push_bytes(addr)
+        out.push_byte('>')
+        return out
+    }
+    if nv.len() > 0 { name } else { make_bytes(addr) }
+}
+
+priv fn format_attendee(prop: Property) -> std.bytes.Bytes {
+    let details: Vec<std.bytes.Bytes> = []
+    if prop.param("CUTYPE") is .Some(ct) {
+        let u = ascii_upper(ct)
+        let uv = u.view_of()
+        if uv == b"GROUP" { details.push(make_bytes("group")) }
+        else if uv == b"RESOURCE" { details.push(make_bytes("resource")) }
+        else if uv == b"ROOM" { details.push(make_bytes("room")) }
+    }
+    if prop.param("ROLE") is .Some(rl) && rl.len() > 0 {
+        let u = ascii_upper(rl)
+        let uv = u.view_of()
+        if uv == b"CHAIR" { details.push(make_bytes("chair")) }
+        else if uv == b"REQ-PARTICIPANT" { details.push(make_bytes("required")) }
+        else if uv == b"OPT-PARTICIPANT" { details.push(make_bytes("optional")) }
+        else if uv == b"NON-PARTICIPANT" { details.push(make_bytes("for information")) }
+        else { details.push(words_lower(uv)) }
+    }
+    if prop.param("PARTSTAT") is .Some(ps) && ps.len() > 0 {
+        let u = ascii_upper(ps)
+        let uv = u.view_of()
+        if uv == b"NEEDS-ACTION" { details.push(make_bytes("awaiting response")) }
+        else { details.push(words_lower(uv)) }
+    }
+    let text = format_address(prop)
+    if details.len() == 0 { return text }
+    let out = std.bytes.Bytes.with_capacity(text.len() + 32)
+    out.push_bytes(text.view_of())
+    out.push_str(" (")
+    for i in 0..details.len() {
+        if i > 0 { out.push_str(", ") }
+        out.push_bytes(details[i].view_of())
+    }
+    out.push_byte(')')
+    out
+}
+
+priv fn format_period(val: [u8], tzid: [u8]) -> std.bytes.Bytes {
+    let sl = std.bytes.find_byte(val, 0, val.len(), '/')
+    if sl >= val.len() { return make_bytes(val) }
+    let s_raw = val[0..sl]
+    let e_raw = val[sl + 1..val.len()]
+    let start = match parse_time(s_raw, tzid) {
+        .Some(t) => t,
+        .None => return make_bytes(val),
+    }
+    let fs = format_time(start)
+    if parse_time(e_raw, tzid) is .Some(end_t) {
+        let fe = format_time(end_t)
+        let out = std.bytes.Bytes.with_capacity(fs.len() + fe.len() + 4)
+        out.push_bytes(fs.view_of())
+        out.push_str(" to ")
+        out.push_bytes(fe.view_of())
+        return out
+    }
+    if parse_duration(e_raw) is .Some(dur) && dur != 0 {
+        let fd = format_duration(dur)
+        let out = std.bytes.Bytes.with_capacity(fs.len() + fd.len() + 5)
+        out.push_bytes(fs.view_of())
+        out.push_str(" for ")
+        out.push_bytes(fd.view_of())
+        return out
+    }
+    make_bytes(val)
+}
+
+priv fn format_list_time(val: [u8], prop: Property) -> std.bytes.Bytes {
+    let tz: [u8] = prop.param("TZID") ?? b""
+    let is_period = (match prop.param("VALUE") {
+        .Some(v) => eq_ci(v, "PERIOD"),
+        .None => false,
+    }) || std.bytes.find_byte(val, 0, val.len(), '/') < val.len()
+    if is_period { return format_period(val, tz) }
+    match parse_time(val, tz) {
+        .Some(t) => format_time(t),
+        .None => make_bytes(val),
+    }
+}
+
+priv fn format_trigger(trigger: Property, owner: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    match parse_duration(trigger.value_view()) {
+        .None => {
+            let ft = format_property_time(trigger)
+            out.push_str("at ")
+            out.push_bytes(ft.view_of())
+        },
+        .Some(offset) => {
+            let rel_end = match trigger.param("RELATED") {
+                .Some(v) => eq_ci(v, "END"),
+                .None => false,
+            }
+            let anchor: view str = if rel_end {
+                if owner == b"VTODO" { "due" } else { "end" }
+            } else {
+                "start"
+            }
+            if offset == 0 {
+                out.push_str("at ")
+                out.push_str(anchor)
+            } else {
+                let fd = format_duration(offset)
+                out.push_bytes(fd.view_of())
+                out.push_str(if offset < 0 { " before " } else { " after " })
+                out.push_str(anchor)
+            }
+        },
+    }
+    out
+}
+
+priv fn format_alarm(alarm: Component, owner: [u8]) -> Option<std.bytes.Bytes> {
+    let act_u = ascii_upper(docling.text.strip(alarm.text("ACTION")))
+    let av = act_u.view_of()
+    if av == b"NONE" { return .None }
+    let trig_idx = alarm.get_idx("TRIGGER")
+    if trig_idx is .Some(ti) {
+        if docling.text.strip(alarm.properties[ti].value_view()) == b"19760401T005545Z" {
+            return .None
+        }
+    }
+    let out = std.bytes.Bytes.new()
+    if av == b"AUDIO" { out.push_str("Sound") }
+    else if av == b"DISPLAY" { out.push_str("Display") }
+    else if av == b"EMAIL" { out.push_str("Email") }
+    else if av == b"PROCEDURE" { out.push_str("Procedure") }
+    else if av.len() > 0 { let w = words_cap(av); out.push_bytes(w.view_of()) }
+    else { out.push_str("Reminder") }
+
+    if trig_idx is .Some(ti) {
+        let tr = format_trigger(alarm.properties[ti], owner)
+        out.push_str(", ")
+        out.push_bytes(tr.view_of())
+    }
+    let repeat_raw = docling.text.strip(alarm.text("REPEAT"))
+    let repeat: i64 = 0
+    if repeat_raw.len() > 0 {
+        let ok = true
+        let acc: i64 = 0
+        for i in 0..repeat_raw.len() {
+            if repeat_raw[i] < '0' || repeat_raw[i] > '9' { ok = false; break }
+            if acc < 1_000_000 { acc = acc * 10 + (repeat_raw[i] - '0').to_i64() }
+        }
+        if ok { repeat = acc }
+    }
+    if repeat > 0 {
+        if parse_duration(alarm.text("DURATION")) is .Some(dur) && dur != 0 {
+            let fd = format_duration(dur)
+            out.push_str(", repeated ")
+            if repeat == 1 {
+                out.push_str("once")
+            } else {
+                out.push_i64(repeat)
+                out.push_str(" times")
+            }
+            out.push_str(" every ")
+            out.push_bytes(fd.view_of())
+        }
+    }
+    .Some(out)
+}
+
+priv fn format_attachment(prop: Property) -> std.bytes.Bytes {
+    let fname = std.bytes.Bytes.new()
+    let fkeys: [view str; 4] = ["FILENAME", "X-FILENAME", "X-APPLE-FILENAME", "X-ORACLE-FILENAME"]
+    for fi in 0..4 {
+        if prop.param(fkeys[fi]) is .Some(fv) && fv.len() > 0 {
+            fname = one_line(fv)
+            break
+        }
+    }
+    let mtype = docling.text.strip(prop.param("FMTTYPE") ?? b"")
+    let is_inline = (match prop.param("VALUE") {
+        .Some(v) => eq_ci(v, "BINARY"),
+        .None => false,
+    }) || (match prop.param("ENCODING") {
+        .Some(v) => eq_ci(v, "BASE64"),
+        .None => false,
+    })
+    let name = if fname.len() > 0 { fname } else if is_inline { make_bytes("Embedded attachment") } else { std.bytes.Bytes.new() }
+    let label = std.bytes.Bytes.new()
+    if name.len() > 0 && mtype.len() > 0 {
+        label.push_bytes(name.view_of())
+        label.push_str(" (")
+        label.push_bytes(mtype)
+        label.push_byte(')')
+    } else if name.len() > 0 {
+        label.push_bytes(name.view_of())
+    }
+    if is_inline { return label }
+    let uri = docling.text.strip(prop.value_view())
+    if name.len() == 0 {
+        if mtype.len() > 0 {
+            let out = std.bytes.Bytes.with_capacity(uri.len() + mtype.len() + 3)
+            out.push_bytes(uri)
+            out.push_str(" (")
+            out.push_bytes(mtype)
+            out.push_byte(')')
+            return out
+        }
+        return make_bytes(uri)
+    }
+    let out = std.bytes.Bytes.with_capacity(label.len() + uri.len() + 2)
+    out.push_bytes(label.view_of())
+    out.push_str(": ")
+    out.push_bytes(uri)
+    out
+}
+
+priv fn time_fields(entry: Component) -> Vec<std.bytes.Bytes> {
+    let fields: Vec<std.bytes.Bytes> = []
+    let start_idx = entry.get_idx("DTSTART")
+    let end_idx = entry.get_idx("DTEND")
+    let dur_opt = parse_duration(entry.text("DURATION"))
+    let start_label: view str = if entry.name.view_of() == b"VJOURNAL" { "Date" } else { "Start" }
+
+    match start_idx {
+        .None => {
+            if end_idx is .Some(ei) {
+                let fe = format_property_time(entry.properties[ei])
+                let b = std.bytes.Bytes.with_capacity(5 + fe.len())
+                b.push_str("End: ")
+                b.push_bytes(fe.view_of())
+                fields.push(b)
+            }
+        },
+        .Some(si) => {
+            match property_time(entry.properties[si]) {
+                .None => {
+                    let b = std.bytes.Bytes.new()
+                    b.push_str(start_label)
+                    b.push_str(": ")
+                    b.push_bytes(entry.properties[si].value_view())
+                    fields.push(b)
+                    if end_idx is .Some(ei) {
+                        let fe = format_property_time(entry.properties[ei])
+                        let b2 = std.bytes.Bytes.with_capacity(5 + fe.len())
+                        b2.push_str("End: ")
+                        b2.push_bytes(fe.view_of())
+                        fields.push(b2)
+                    }
+                },
+                .Some(start) => {
+                    if !start.has_time && entry.name.view_of() == b"VEVENT" {
+                        let end_opt: Option<CalendarTime> = match end_idx {
+                            .Some(ei) => property_time(entry.properties[ei]),
+                            .None => .None,
+                        }
+                        let start_days = civil_to_days(start.year, start.month, start.day)
+                        let has_last_day = false
+                        let last_days: i64 = 0
+                        let end_has_time = false
+                        if end_opt is .Some(ref_end) {
+                            if !ref_end.has_time {
+                                has_last_day = true
+                                last_days = civil_to_days(ref_end.year, ref_end.month, ref_end.day) - 1
+                            } else {
+                                end_has_time = true
+                            }
+                        } else if dur_opt is .Some(d) && d >= 86400 {
+                            has_last_day = true
+                            last_days = start_days + (d / 86400) - 1
+                        }
+
+                        if end_has_time {
+                            if end_opt is .Some(end_t) {
+                                let fs = format_time(start)
+                                let bs = std.bytes.Bytes.new()
+                                bs.push_str("Start: ")
+                                bs.push_bytes(fs.view_of())
+                                fields.push(bs)
+                                let fe = format_time(end_t)
+                                let be = std.bytes.Bytes.new()
+                                be.push_str("End: ")
+                                be.push_bytes(fe.view_of())
+                                fields.push(be)
+                            }
+                        } else if has_last_day && last_days > start_days {
+                            let fs = format_time(start)
+                            let bs = std.bytes.Bytes.new()
+                            bs.push_str("Start: ")
+                            bs.push_bytes(fs.view_of())
+                            bs.push_str(" (all day)")
+                            fields.push(bs)
+                            let (ly, lm, ld) = days_to_civil(last_days)
+                            let fl = format_date_ymd(ly, lm, ld)
+                            let be = std.bytes.Bytes.new()
+                            be.push_str("End: ")
+                            be.push_bytes(fl.view_of())
+                            be.push_str(" (all day)")
+                            fields.push(be)
+                        } else {
+                            let fs = format_time(start)
+                            let bd = std.bytes.Bytes.new()
+                            bd.push_str("Date: ")
+                            bd.push_bytes(fs.view_of())
+                            bd.push_str(" (all day)")
+                            fields.push(bd)
+                            if end_idx is .Some(ei) && end_opt.is_none() {
+                                let fe = format_property_time(entry.properties[ei])
+                                let be = std.bytes.Bytes.new()
+                                be.push_str("End: ")
+                                be.push_bytes(fe.view_of())
+                                fields.push(be)
+                            }
+                        }
+                    } else {
+                        let fs = format_time(start)
+                        let bs = std.bytes.Bytes.new()
+                        bs.push_str(start_label)
+                        bs.push_str(": ")
+                        bs.push_bytes(fs.view_of())
+                        fields.push(bs)
+                        if end_idx is .Some(ei) {
+                            let fe = format_property_time(entry.properties[ei])
+                            let be = std.bytes.Bytes.new()
+                            be.push_str("End: ")
+                            be.push_bytes(fe.view_of())
+                            fields.push(be)
+                        } else if dur_opt is .Some(d) && d != 0 {
+                            let fd = format_duration(d)
+                            let bd = std.bytes.Bytes.new()
+                            bd.push_str("Duration: ")
+                            bd.push_bytes(fd.view_of())
+                            fields.push(bd)
+                        }
+                    }
+                },
+            }
+        },
+    }
+    if entry.get_idx("DUE") is .Some(di) {
+        let fd = format_property_time(entry.properties[di])
+        let b = std.bytes.Bytes.new()
+        b.push_str("Due: ")
+        b.push_bytes(fd.view_of())
+        fields.push(b)
+    }
+    fields
+}
+
+priv fn entry_fields(entry: Component) -> Vec<std.bytes.Bytes> {
+    let fields = time_fields(entry)
+    recurrence_fields(entry, mut fields)
+    completion_fields(entry, mut fields)
+    location_and_organizer(entry, mut fields)
+    status_fields(entry, mut fields)
+    category_fields(entry, mut fields)
+    contact_fields(entry, mut fields)
+    fields
+}
+
+priv fn recurrence_fields(entry: Component, mut fields: Vec<std.bytes.Bytes>) {
+    // RRULE
+    for i in 0..entry.properties.len() {
+        if entry.properties[i].name.view_of() == b"RRULE" {
+            let rv = entry.properties[i].value_view()
+            let b = std.bytes.Bytes.new()
+            b.push_str("Repeats: ")
+            match describe_rrule(rv) {
+                .Some(desc) => b.push_bytes(desc.view_of()),
+                .None => b.push_bytes(rv),
+            }
+            fields.push(b)
+        }
+    }
+    // EXDATE
+    let exs: Vec<std.bytes.Bytes> = []
+    for i in 0..entry.properties.len() {
+        if entry.properties[i].name.view_of() == b"EXDATE" {
+            for vi in 0..entry.properties[i].values.len() {
+                exs.push(format_list_time(entry.properties[i].values[vi].view_of(), entry.properties[i]))
+            }
+        }
+    }
+    if exs.len() > 0 {
+        let b = std.bytes.Bytes.new()
+        b.push_str("Except: ")
+        for k in 0..exs.len() { if k > 0 { b.push_str(", ") }; b.push_bytes(exs[k].view_of()) }
+        fields.push(b)
+    }
+    // RDATE
+    let rds: Vec<std.bytes.Bytes> = []
+    for i in 0..entry.properties.len() {
+        if entry.properties[i].name.view_of() == b"RDATE" {
+            for vi in 0..entry.properties[i].values.len() {
+                rds.push(format_list_time(entry.properties[i].values[vi].view_of(), entry.properties[i]))
+            }
+        }
+    }
+    if rds.len() > 0 {
+        let b = std.bytes.Bytes.new()
+        b.push_str("Also on: ")
+        for k in 0..rds.len() { if k > 0 { b.push_str(", ") }; b.push_bytes(rds[k].view_of()) }
+        fields.push(b)
+    }
+    // RECURRENCE-ID
+    if entry.get_idx("RECURRENCE-ID") is .Some(ri) {
+        let is_future = match entry.properties[ri].param("RANGE") {
+            .Some(v) => eq_ci(v, "THISANDFUTURE"),
+            .None => false,
+        }
+        let ft = format_property_time(entry.properties[ri])
+        let b = std.bytes.Bytes.new()
+        b.push_str(if is_future { "Changes occurrences from: " } else { "Changes occurrence: " })
+        b.push_bytes(ft.view_of())
+        fields.push(b)
+    }
+}
+
+priv fn completion_fields(entry: Component, mut fields: Vec<std.bytes.Bytes>) {
+    // COMPLETED
+    if entry.get_idx("COMPLETED") is .Some(ci) {
+        let ft = format_property_time(entry.properties[ci])
+        let b = std.bytes.Bytes.new()
+        b.push_str("Completed: ")
+        b.push_bytes(ft.view_of())
+        fields.push(b)
+    }
+    // PERCENT-COMPLETE
+    let pct = docling.text.strip(entry.text("PERCENT-COMPLETE"))
+    if pct.len() > 0 {
+        let b = std.bytes.Bytes.new()
+        b.push_str("Progress: ")
+        b.push_bytes(pct)
+        b.push_byte('%')
+        fields.push(b)
+    }
+}
+
+priv fn location_and_organizer(entry: Component, mut fields: Vec<std.bytes.Bytes>) {
+    // LOCATION (join non-empty stripped lines with ", ")
+    let loc = entry.text("LOCATION")
+    if loc.len() > 0 {
+        let lbuf = std.bytes.Bytes.new()
+        let first_l = true
+        let at: u64 = 0
+        while at < loc.len() {
+            let s = at
+            let e = std.bytes.next_line(loc, mut at)
+            let tr = docling.text.strip(loc[s..e])
+            if tr.len() > 0 {
+                if !first_l { lbuf.push_str(", ") }
+                first_l = false
+                lbuf.push_bytes(tr)
+            }
+        }
+        let b = std.bytes.Bytes.with_capacity(10 + lbuf.len())
+        b.push_str("Location: ")
+        b.push_bytes(lbuf.view_of())
+        fields.push(b)
+    }
+    // ORGANIZER
+    if entry.get_idx("ORGANIZER") is .Some(oi) {
+        let a = format_address(entry.properties[oi])
+        let b = std.bytes.Bytes.with_capacity(11 + a.len())
+        b.push_str("Organizer: ")
+        b.push_bytes(a.view_of())
+        fields.push(b)
+    }
+}
+
+priv fn status_fields(entry: Component, mut fields: Vec<std.bytes.Bytes>) {
+    // STATUS
+    let status = docling.text.strip(entry.text("STATUS"))
+    if status.len() > 0 {
+        let w = words_cap(status)
+        let b = std.bytes.Bytes.with_capacity(8 + w.len())
+        b.push_str("Status: ")
+        b.push_bytes(w.view_of())
+        fields.push(b)
+    }
+    // CLASS (Visibility)
+    let vis = docling.text.strip(entry.text("CLASS"))
+    if vis.len() > 0 && !eq_ci(vis, "PUBLIC") {
+        let w = words_cap(vis)
+        let b = std.bytes.Bytes.with_capacity(12 + w.len())
+        b.push_str("Visibility: ")
+        b.push_bytes(w.view_of())
+        fields.push(b)
+    }
+    // PRIORITY
+    let prio_s = docling.text.strip(entry.text("PRIORITY"))
+    if prio_s.len() > 0 {
+        let pv = try { std.text.parse_u64(std.text.from_utf8_slice(prio_s)?)? } catch { _ => 0u64 }
+        let plbl: view str = if pv >= 1 && pv <= 4 { "High" } else if pv == 5 { "Medium" } else if pv >= 6 && pv <= 9 { "Low" } else { "" }
+        if plbl.len() > 0 {
+            let b = std.bytes.Bytes.new()
+            b.push_str("Priority: ")
+            b.push_str(plbl)
+            fields.push(b)
+        }
+    }
+}
+
+priv fn category_fields(entry: Component, mut fields: Vec<std.bytes.Bytes>) {
+    // CATEGORIES, RESOURCES
+    let list_specs: [(view str, view str); 2] = [("CATEGORIES", "Categories: "), ("RESOURCES", "Resources: ")]
+    for si in 0..2 {
+        let (pname, plbl) = list_specs[si]
+        let pbytes: [u8] = pname
+        let vals: Vec<std.bytes.Bytes> = []
+        for i in 0..entry.properties.len() {
+            if entry.properties[i].name.view_of() == pbytes {
+                for vi in 0..entry.properties[i].values.len() {
+                    let vv = entry.properties[i].values[vi].view_of()
+                    if vv.len() > 0 { vals.push(make_bytes(vv)) }
+                }
+            }
+        }
+        if vals.len() > 0 {
+            let b = std.bytes.Bytes.new()
+            b.push_str(plbl)
+            for k in 0..vals.len() { if k > 0 { b.push_str(", ") }; b.push_bytes(vals[k].view_of()) }
+            fields.push(b)
+        }
+    }
+}
+
+priv fn contact_fields(entry: Component, mut fields: Vec<std.bytes.Bytes>) {
+    // URL
+    let url = docling.text.strip(entry.text("URL"))
+    if url.len() > 0 {
+        let b = std.bytes.Bytes.with_capacity(5 + url.len())
+        b.push_str("URL: ")
+        b.push_bytes(url)
+        fields.push(b)
+    }
+    // CONFERENCE (first matching property name among the 3)
+    let conf_keys: [view str; 3] = ["CONFERENCE", "X-GOOGLE-CONFERENCE", "X-MICROSOFT-SKYPETEAMSMEETINGURL"]
+    for ci in 0..3 {
+        let ckey: [u8] = conf_keys[ci]
+        let confs: Vec<std.bytes.Bytes> = []
+        for i in 0..entry.properties.len() {
+            if entry.properties[i].name.view_of() == ckey {
+                let uri = docling.text.strip(entry.properties[i].value_view())
+                let lbl = one_line(entry.properties[i].param("LABEL") ?? b"")
+                let t = std.bytes.Bytes.new()
+                if lbl.len() > 0 && uri.len() > 0 {
+                    t.push_bytes(uri)
+                    t.push_str(" (")
+                    t.push_bytes(lbl.view_of())
+                    t.push_byte(')')
+                } else if uri.len() > 0 {
+                    t.push_bytes(uri)
+                } else if lbl.len() > 0 {
+                    t.push_bytes(lbl.view_of())
+                }
+                if t.len() > 0 {
+                    let dup = false
+                    for k in 0..confs.len() { if confs[k].view_of() == t.view_of() { dup = true; break } }
+                    if !dup { confs.push(t) }
+                }
+            }
+        }
+        if confs.len() > 0 {
+            for k in 0..confs.len() {
+                let b = std.bytes.Bytes.with_capacity(12 + confs[k].len())
+                b.push_str("Conference: ")
+                b.push_bytes(confs[k].view_of())
+                fields.push(b)
+            }
+            break
+        }
+    }
+    // CONTACT, COMMENT
+    for i in 0..entry.properties.len() {
+        if entry.properties[i].name.view_of() == b"CONTACT" {
+            let v = one_line(entry.properties[i].value_view())
+            let b = std.bytes.Bytes.with_capacity(9 + v.len())
+            b.push_str("Contact: ")
+            b.push_bytes(v.view_of())
+            fields.push(b)
+        }
+    }
+    for i in 0..entry.properties.len() {
+        if entry.properties[i].name.view_of() == b"COMMENT" {
+            let v = one_line(entry.properties[i].value_view())
+            let b = std.bytes.Bytes.with_capacity(9 + v.len())
+            b.push_str("Comment: ")
+            b.push_bytes(v.view_of())
+            fields.push(b)
+        }
+    }
+}
+
+priv fn add_list_section(
+    mut doc: docling.doc.Doc,
+    parent: u32,
+    level: u32,
+    heading: view str,
+    group_name: view str,
+    items: [std.bytes.Bytes],
+) {
+    if items.len() == 0 { return }
+    let _ = doc.heading(heading, level, parent)
+    let grp = doc.group(.List, group_name, parent)
+    for i in 0..items.len() {
+        let _ = doc.list_item(items[i].view_of(), false, "", grp)
+    }
+}
+
+priv fn add_entry(mut doc: docling.doc.Doc, entry: Component, parent: u32, level: u32) {
+    let sum = one_line(entry.text("SUMMARY"))
+    if sum.len() > 0 {
+        let _ = doc.heading(sum.view_of(), level, parent)
+    } else {
+        let _ = doc.heading(untitled_for(entry.name.view_of()), level, parent)
+    }
+    let fields = entry_fields(entry)
+    for i in 0..fields.len() {
+        let _ = doc.text(.Text, fields[i].view_of(), parent)
+    }
+    for i in 0..entry.properties.len() {
+        if entry.properties[i].name.view_of() == b"DESCRIPTION" {
+            let paras = split_paragraphs(entry.properties[i].value_view())
+            for pi in 0..paras.len() {
+                let _ = doc.text(.Text, paras[pi].view_of(), parent)
+            }
+        }
+    }
+    if entry.name.view_of() == b"VFREEBUSY" {
+        let periods: Vec<std.bytes.Bytes> = []
+        for i in 0..entry.properties.len() {
+            if entry.properties[i].name.view_of() == b"FREEBUSY" {
+                let fb_u = ascii_upper(entry.properties[i].param("FBTYPE") ?? b"BUSY")
+                let fv = fb_u.view_of()
+                let flbl = if fv == b"FREE" { make_bytes("Free") }
+                    else if fv == b"BUSY" { make_bytes("Busy") }
+                    else if fv == b"BUSY-UNAVAILABLE" { make_bytes("Unavailable") }
+                    else if fv == b"BUSY-TENTATIVE" { make_bytes("Tentative") }
+                    else { words_cap(fv) }
+                for vi in 0..entry.properties[i].values.len() {
+                    let fp = format_period(entry.properties[i].values[vi].view_of(), b"")
+                    let b = std.bytes.Bytes.with_capacity(flbl.len() + fp.len() + 2)
+                    b.push_bytes(flbl.view_of())
+                    b.push_str(": ")
+                    b.push_bytes(fp.view_of())
+                    periods.push(b)
+                }
+            }
+        }
+        add_list_section(mut doc, parent, level + 1, "Free/busy periods", "free/busy periods", periods.view_of())
+    }
+    let attendees: Vec<std.bytes.Bytes> = []
+    for i in 0..entry.properties.len() {
+        if entry.properties[i].name.view_of() == b"ATTENDEE" {
+            attendees.push(format_attendee(entry.properties[i]))
+        }
+    }
+    add_list_section(mut doc, parent, level + 1, "Attendees", "attendees", attendees.view_of())
+
+    let reminders: Vec<std.bytes.Bytes> = []
+    for i in 0..entry.components.len() {
+        if entry.components[i].name.view_of() == b"VALARM" {
+            if format_alarm(entry.components[i], entry.name.view_of()) is .Some(r) {
+                reminders.push(r)
+            }
+        }
+    }
+    add_list_section(mut doc, parent, level + 1, "Reminders", "reminders", reminders.view_of())
+
+    let attachments: Vec<std.bytes.Bytes> = []
+    for i in 0..entry.properties.len() {
+        if entry.properties[i].name.view_of() == b"ATTACH" {
+            attachments.push(format_attachment(entry.properties[i]))
+        }
+    }
+    add_list_section(mut doc, parent, level + 1, "Attachments", "attachments", attachments.view_of())
+}
+
+/// Add parsed iCalendar components to `doc` (`add_calendar_components`).
+pub fn add_calendar_components(
+    mut doc: docling.doc.Doc,
+    components: [Component],
+    parent: u32,
+    base_level: u32,
+    name_as_title: bool,
+) {
+    for i in 0..components.len() {
+        let nm = components[i].name.view_of()
+        if nm == b"VCALENDAR" {
+            let raw_name = components[i].text("X-WR-CALNAME")
+            let name = if raw_name.len() > 0 { one_line(raw_name) } else { one_line(components[i].text("NAME")) }
+            if name.len() > 0 && name_as_title {
+                let _ = doc.text(.Title, name.view_of(), parent)
+            } else if name.len() > 0 {
+                let b = std.bytes.Bytes.with_capacity(15 + name.len())
+                b.push_str("Calendar name: ")
+                b.push_bytes(name.view_of())
+                let _ = doc.text(.Text, b.view_of(), parent)
+            }
+            let raw_desc = components[i].text("X-WR-CALDESC")
+            let desc = if raw_desc.len() > 0 { raw_desc } else { components[i].text("DESCRIPTION") }
+            let paras = split_paragraphs(desc)
+            for pi in 0..paras.len() {
+                let _ = doc.text(.Text, paras[pi].view_of(), parent)
+            }
+            let method_u = ascii_upper(docling.text.strip(components[i].text("METHOD")))
+            let mv = method_u.view_of()
+            if mv.len() > 0 && mv != b"PUBLISH" {
+                let ml = method_label(mv)
+                let b = std.bytes.Bytes.with_capacity(14 + ml.len())
+                b.push_str("Message type: ")
+                b.push_bytes(ml.view_of())
+                let _ = doc.text(.Text, b.view_of(), parent)
+            }
+            for ci in 0..components[i].components.len() {
+                if is_rendered_entry(components[i].components[ci].name.view_of()) {
+                    add_entry(mut doc, components[i].components[ci], parent, base_level)
+                }
+            }
+        } else if is_rendered_entry(nm) {
+            add_entry(mut doc, components[i], parent, base_level)
+        }
+    }
+}
+
+/// Convert an iCalendar (`.ics`) file into a `DoclingDocument`.
+pub fn convert(data: [u8], info: docling.Info) -> docling.doc.Doc fails { docling.Error } {
+    let text = read_calendar_text(data, b"")?
+    let components = parse_components(text.view_of())
+    if !holds_calendar(components.view_of()) {
+        fail docling.Error.Malformed { what: "no calendar component (VCALENDAR/VEVENT/VTODO/VJOURNAL/VFREEBUSY)" }
+    }
+    let stem = info.stem()
+    let doc_name = if stem.len() > 0 { stem } else { "file" }
+    let fname = if info.filename.len() > 0 { info.filename.clone() } else { "file.ics" }
+    let doc = docling.doc.Doc.new(doc_name)
+    doc.origin = .Some(docling.doc.Origin { mime: "text/calendar", hash: 0, filename: fname })
+    add_calendar_components(mut doc, components.view_of(), docling.doc.BODY, 1, true)
+    doc
+}

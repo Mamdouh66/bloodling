@@ -1,0 +1,503 @@
+/// USPTO XML entity pre-expander and CALS table parser (`XmlTable` in `uspto_backend.py`).
+namespace docling.uspto
+
+priv fn push_xml_escaped(mut out: std.bytes.Bytes, s: [u8]) {
+    for i in 0..s.len() {
+        let c = s[i]
+        if c == '&' { out.push_str("&amp;") }
+        else if c == '<' { out.push_str("&lt;") }
+        else if c == '>' { out.push_str("&gt;") }
+        else if c == '"' { out.push_str("&quot;") }
+        else if c == '\'' { out.push_str("&apos;") }
+        else { out.push_byte(c) }
+    }
+}
+
+priv fn is_xml_builtin(name: [u8]) -> bool {
+    eq_bytes(name, "amp") || eq_bytes(name, "lt") || eq_bytes(name, "gt")
+        || eq_bytes(name, "quot") || eq_bytes(name, "apos")
+}
+
+priv fn starts_at(s: [u8], pos: u64, needle: [u8]) -> bool {
+    pos + needle.len() <= s.len() && eq_bytes(s[pos..pos + needle.len()], needle)
+}
+
+/// Single-pass O(N) expansion of ISO 8879 / HTML5 named entities outside comments, CDATA, PIs, and DOCTYPE.
+/// XML built-in entities and numeric character references are left intact for `docling.xml`.
+/// Uses SIMD `find_byte` to skip straight to `&` / `<!` / `<?` and copies lazily only on actual expansions.
+pub fn expand_uspto_entities(data: [u8]) -> Vec<u8> {
+    let n = data.len()
+    let first_amp = std.bytes.find_byte(data, 0, n, '&')
+    if first_amp >= n { return data.to_vec() }
+
+    let out = std.bytes.Bytes.new()
+    let copied: u64 = 0
+    let has_expanded = false
+    let i: u64 = 0
+    let next_amp = first_amp
+    while i < n {
+        if i > next_amp {
+            next_amp = std.bytes.find_byte(data, i, n, '&')
+            if next_amp >= n { break }
+        }
+        let next_lt = std.bytes.find_byte(data, i, next_amp, '<')
+        if next_lt < next_amp {
+            i = next_lt
+            if i + 1 < n && (data[i + 1] == '!' || data[i + 1] == '?') {
+                if starts_at(data, i, "<!--") {
+                    let end = std.bytes.find(data, i + 4, n, "-->")
+                    i = if end < n { end + 3 } else { n }
+                    continue
+                }
+                if starts_at(data, i, "<![CDATA[") {
+                    let end = std.bytes.find(data, i + 9, n, "]]>")
+                    i = if end < n { end + 3 } else { n }
+                    continue
+                }
+                if starts_at(data, i, "<?") {
+                    let end = std.bytes.find(data, i + 2, n, "?>")
+                    i = if end < n { end + 2 } else { n }
+                    continue
+                }
+                if starts_at(data, i, "<!DOCTYPE") {
+                    let j = i + 9
+                    let inner = false
+                    while j < n {
+                        let c = data[j]
+                        if c == '"' || c == '\'' {
+                            j = std.bytes.find_byte(data, j + 1, n, c)
+                            if j < n { j += 1 }
+                        } else if c == '[' {
+                            inner = true
+                            j += 1
+                        } else if c == ']' {
+                            inner = false
+                            j += 1
+                        } else if c == '>' && !inner {
+                            j += 1
+                            break
+                        } else {
+                            j += 1
+                        }
+                    }
+                    i = j
+                    continue
+                }
+            }
+            i += 1
+            continue
+        }
+        // Handle '&' at next_amp.
+        i = next_amp
+        let max_scan = std.num.min(i + 35, n)
+        let semi = std.bytes.find_byte(data, i + 1, max_scan, ';')
+        if semi < max_scan && semi > i + 1 {
+            let name = data[i + 1..semi]
+            if name[0] != '#' && !is_xml_builtin(name) {
+                let rep = lookup_entity(name)
+                if rep.len() > 0 {
+                    if !has_expanded {
+                        out = std.bytes.Bytes.with_capacity(n + n / 16)
+                        has_expanded = true
+                    }
+                    out.push_bytes(data[copied..i])
+                    push_xml_escaped(mut out, rep)
+                    copied = semi + 1
+                    i = semi + 1
+                    continue
+                }
+            }
+        }
+        i += 1
+    }
+    if !has_expanded { return data.to_vec() }
+    if copied < n { out.push_bytes(data[copied..n]) }
+    out.into_vec()
+}
+
+// =========================================================================
+// CALS XML Table Parser (`XmlTable`)
+// =========================================================================
+
+priv struct ScriptRun {
+    pub text: std.bytes.Bytes
+    pub script: u8 // 0 = baseline, docling.doc.SUPER, docling.doc.SUB
+}
+
+priv struct ParsedCell {
+    pub col_header: bool
+    pub text: std.bytes.Bytes
+    pub row: u32
+    pub col_start: u32
+    pub col_end: u32
+    pub col_span: u32
+}
+
+priv struct RichEntry {
+    pub cell_idx: u64
+    pub runs: Vec<ScriptRun>
+}
+
+pub struct ParsedUsptoTable {
+    pub num_rows: u32
+    pub num_cols: u32
+    pub cells: Vec<ParsedCell>
+    pub rich: Vec<RichEntry>
+}
+
+priv fn make_bytes(s: [u8]) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    b.push_bytes(s)
+    b
+}
+
+priv fn parse_pos_int(s: [u8]) -> Option<u64> {
+    if s.len() == 0 { return .None }
+    let acc: u64 = 0
+    for i in 0..s.len() {
+        if s[i] < '0' || s[i] > '9' { return .None }
+        if acc > 1_000_000_000 { return .Some(1_000_000_000) }
+        acc = acc * 10 + (s[i] - '0').to_u64()
+    }
+    .Some(acc)
+}
+
+priv struct TableNames {
+    pub table: u32
+    pub tgroup: u32
+    pub colspec: u32
+    pub colwidth: u32
+    pub thead: u32
+    pub row: u32
+    pub tr: u32
+    pub entry: u32
+    pub td: u32
+    pub namest: u32
+    pub nameend: u32
+    pub sup: u32
+    pub superscript: u32
+    pub sp: u32
+    pub sub: u32
+    pub subscript: u32
+    pub sb: u32
+}
+
+priv fn intern_table_names(mut n: docling.xml.Names) -> TableNames {
+    TableNames {
+        table: n.id("table")
+        tgroup: n.id("tgroup")
+        colspec: n.id("colspec")
+        colwidth: n.id("colwidth")
+        thead: n.id("thead")
+        row: n.id("row")
+        tr: n.id("tr")
+        entry: n.id("entry")
+        td: n.id("td")
+        namest: n.id("namest")
+        nameend: n.id("nameend")
+        sup: n.id("sup")
+        superscript: n.id("superscript")
+        sp: n.id("SP")
+        sub: n.id("sub")
+        subscript: n.id("subscript")
+        sb: n.id("SB")
+    }
+}
+
+priv fn collect_script_runs(dom: docling.xml.Dom, tn: TableNames, entry: u32) -> Vec<ScriptRun> {
+    let runs: Vec<ScriptRun> = []
+    let end = dom.end(entry)
+    for k in entry + 1..end {
+        if !dom.is_text(k) { continue }
+        let script: u8 = 0
+        let p = dom.parent(k)
+        while p != docling.xml.NONE && p != entry {
+            let nm = dom.name(p)
+            if nm == tn.sup || nm == tn.superscript || nm == tn.sp {
+                script = docling.doc.SUPER
+                break
+            }
+            if nm == tn.sub || nm == tn.subscript || nm == tn.sb {
+                script = docling.doc.SUB
+                break
+            }
+            p = dom.parent(p)
+        }
+        let tv = dom.text(k)
+        if runs.len() > 0 && runs[runs.len() - 1].script == script {
+            runs[runs.len() - 1].text.push_bytes(tv)
+        } else {
+            runs.push(ScriptRun { text: make_bytes(tv), script })
+        }
+    }
+
+    // Strip leading/trailing whitespace-only runs.
+    let start: u64 = 0
+    while start < runs.len() && docling.text.strip(runs[start].text.view_of()).len() == 0 {
+        start += 1
+    }
+    let stop = runs.len()
+    while stop > start && docling.text.strip(runs[stop - 1].text.view_of()).len() == 0 {
+        stop -= 1
+    }
+    if start >= stop { return [] }
+
+    let has_script = false
+    for i in start..stop {
+        if runs[i].script != 0 { has_script = true; break }
+    }
+    if !has_script { return [] }
+
+    // lstrip first, rstrip last
+    let out: Vec<ScriptRun> = []
+    let idx: u64 = 0
+    for r in move runs {
+        if idx >= start && idx < stop {
+            let v = r.text.view_of()
+            let a = if idx == start { docling.text.strip_start(v) } else { 0u64 }
+            let b = if idx + 1 == stop { docling.text.strip_end(v) } else { v.len() }
+            let slice = if a <= b { v[a..b] } else { v[0..0] }
+            out.push(ScriptRun { text: make_bytes(slice), script: r.script })
+        }
+        idx += 1
+    }
+    out
+}
+
+/// Parse one raw `<table>...</table>` XML snippet into `ParsedUsptoTable`.
+/// Matches upstream `XmlTable` (`BeautifulSoup(table, features="xml")`): unknown named entities
+/// inside `<table>...</table>` are dropped (via `has_dtd` from `<!DOCTYPE table>`), not expanded.
+/// `budget` is what is left of `MAX_COPIED`.
+pub fn parse_cals_table(raw_table: [u8], mut budget: u64) -> Option<ParsedUsptoTable> fails { docling.Error } {
+    let wrapped = std.bytes.Bytes.with_capacity(raw_table.len() + 32)
+    wrapped.push_str("<!DOCTYPE table>\n")
+    wrapped.push_bytes(raw_table)
+
+    let names = docling.xml.Names.new()
+    let tn = intern_table_names(mut names)
+    let dom = match try docling.xml.parse(mut names, wrapped.into_vec(), docling.xml.Options {}) {
+        .Ok(d) => d,
+        .Err(_) => return .None,
+    }
+
+    let tbl = if dom.name(docling.xml.ROOT) == tn.table {
+        docling.xml.ROOT
+    } else {
+        dom.find(docling.xml.ROOT, tn.table)
+    }
+    if tbl == docling.xml.NONE { return .None }
+
+    // Collect `<tgroup>` nodes and their `<colspec colwidth=...>` lists.
+    let tg_nodes: Vec<u32> = []
+    let tg_widths: Vec<Vec<f64>> = []
+    let tbl_end = dom.end(tbl)
+    let tg = dom.find_from(tbl + 1, tbl_end, tn.tgroup)
+    while tg != docling.xml.NONE {
+        tg_nodes.push(tg)
+        let widths: Vec<f64> = []
+        let tg_end = dom.end(tg)
+        let cs = dom.find_from(tg + 1, tg_end, tn.colspec)
+        while cs != docling.xml.NONE {
+            match dom.attr(cs, tn.colwidth) {
+                .Some(cw) => {
+                    match parse_colwidth(cw) {
+                        .Some(w) => widths.push(w),
+                        .None => return .None,
+                    }
+                },
+                .None => return .None,
+            }
+            cs = dom.find_from(cs + 1, tg_end, tn.colspec)
+        }
+        tg_widths.push(move widths)
+        tg = dom.find_from(tg + 1, tbl_end, tn.tgroup)
+    }
+
+    let tgs_range = create_tg_ranges(tg_widths)
+    if tgs_range.len() == 0 {
+        return .Some(ParsedUsptoTable { num_rows: 0, num_cols: 0, cells: [], rich: [] })
+    }
+    let ncols_max = max_ncols(tgs_range)
+
+    let table_cells: Vec<ParsedCell> = []
+    let table_rich: Vec<RichEntry> = []
+    let i_row_global: u32 = 0
+
+    for itg in 0..tg_nodes.len() {
+        let tg_node = tg_nodes[itg]
+        let tg_end = dom.end(tg_node)
+        let offsts = tgs_range[itg].cell_offst.view_of()
+
+        // Iterate `<row>` / `<tr>` descendants in document order.
+        for k in tg_node + 1..tg_end {
+            let knm = dom.name(k)
+            if knm != tn.row && knm != tn.tr { continue }
+            let rp = dom.parent(k)
+            let is_header = rp != docling.xml.NONE && dom.name(rp) == tn.thead
+
+            let row_end = dom.end(k)
+            let entries: Vec<u32> = []
+            for e in k + 1..row_end {
+                let enm = dom.name(e)
+                if enm == tn.entry || enm == tn.td { entries.push(e) }
+            }
+
+            let ncols: u64 = 0
+            let local_row: Vec<ParsedCell> = []
+            let local_rich: Vec<RichEntry> = []
+            let is_row_empty = true
+
+            if entries.len() > 0 {
+                let wrong_nbr_cols = false
+                for ie in 0..entries.len() {
+                    let ent = entries[ie]
+                    let raw_txt = std.bytes.Bytes.new()
+                    dom.push_text(ent, mut raw_txt)
+                    let txt = docling.text.strip(raw_txt.view_of())
+                    let runs = collect_script_runs(dom, tn, ent)
+
+                    let start: u64 = match dom.attr(ent, tn.namest) {
+                        .Some(ns) => parse_pos_int(ns) ?? (ie + 1),
+                        .None => ie + 1,
+                    }
+                    let end: u64 = 0
+                    let shift: u64 = 0
+                    let has_nameend = false
+                    if dom.attr(ent, tn.nameend) is .Some(ne) {
+                        if parse_pos_int(ne) is .Some(v) {
+                            end = v
+                            shift = 0
+                            has_nameend = true
+                        }
+                    }
+                    if !has_nameend {
+                        end = ie + 2
+                        shift = 1
+                    }
+
+                    let n_offst = offsts.len()
+                    if start < 1 || start > n_offst || end < 1 || end > n_offst {
+                        wrong_nbr_cols = true
+                        break
+                    }
+                    let r0 = offsts[start - 1]
+                    let r1_raw = offsts[end - 1]
+                    let r1 = if r1_raw >= shift { r1_raw - shift } else { 0u64 }
+
+                    if txt.len() > 0 { is_row_empty = false }
+                    if r1 >= r0 {
+                        let span = (r1 - r0 + 1).to_u32()
+                        let cost = span.to_u64() * (txt.len() + 64)
+                        if cost > budget { fail docling.Error.TooLarge { what: "USPTO table cells" } }
+                        budget -= cost
+                        for _ in r0..=r1 {
+                            ncols += 1
+                            local_row.push(ParsedCell {
+                                col_header: is_header
+                                text: make_bytes(txt)
+                                row: i_row_global
+                                col_start: r0.to_u32()
+                                col_end: (r1 + 1).to_u32()
+                                col_span: span
+                            })
+                        }
+                    }
+                    if runs.len() > 0 && local_row.len() > 0 {
+                        local_rich.push(RichEntry {
+                            cell_idx: local_row.len() - 1
+                            runs
+                        })
+                    }
+                }
+
+                if wrong_nbr_cols {
+                    local_row.clear()
+                    local_rich.clear()
+                    ncols = 0
+                }
+
+                let pad = ncols
+                while pad < ncols_max {
+                    local_row.push(ParsedCell {
+                        col_header: is_header
+                        text: std.bytes.Bytes.new()
+                        row: i_row_global
+                        col_start: pad.to_u32()
+                        col_end: (pad + 1).to_u32()
+                        col_span: 1
+                    })
+                    pad += 1
+                }
+            }
+
+            if !is_row_empty {
+                let base_idx = table_cells.len()
+                for lr in move local_rich {
+                    table_rich.push(RichEntry {
+                        cell_idx: base_idx + lr.cell_idx
+                        runs: lr.runs
+                    })
+                }
+                for lc in move local_row { table_cells.push(move lc) }
+                i_row_global += 1
+            }
+        }
+    }
+
+    .Some(ParsedUsptoTable {
+        num_rows: i_row_global
+        num_cols: ncols_max.to_u32()
+        cells: table_cells
+        rich: table_rich
+    })
+}
+
+/// Upstream stores an entry once for each column it covers. All copies together may take this many bytes.
+priv const MAX_COPIED: u64 = 268_435_456
+
+/// Parse all line-leading raw tables in `raw_xml` and populate the placeholder `table_ids` in `doc`.
+pub fn populate_uspto_tables(mut doc: docling.doc.Doc, raw_xml: [u8], table_ids: Vec<u32>) fails { docling.Error } {
+    let budget = MAX_COPIED
+    let raw_ranges = extract_raw_tables(raw_xml)
+    let parsed: Vec<ParsedUsptoTable> = []
+    for i in 0..raw_ranges.len() {
+        let (s, e) = raw_ranges[i]
+        if parse_cals_table(raw_xml[s..e], mut budget)? is .Some(t) {
+            parsed.push(move t)
+        }
+    }
+    if parsed.len() != table_ids.len() { return }
+
+    let ti: u64 = 0
+    for pt in move parsed {
+        let tid = table_ids[ti]
+        let cells: Vec<docling.doc.Cell> = []
+        for c in move pt.cells {
+            let tspan = doc.put(c.text.view_of())
+            cells.push(docling.doc.Cell {
+                row: c.row
+                row_end: c.row + 1
+                col: c.col_start
+                col_end: c.col_end
+                row_span: 1
+                col_span: c.col_span
+                text: tspan
+                flags: if c.col_header { docling.doc.COL_HEADER } else { 0u8 }
+            })
+        }
+        // Attach rich cells (`add_rich_cells`): creates InlineGroup under table with Formatting(script=...).
+        for re in move pt.rich {
+            if re.cell_idx < cells.len() {
+                let grp = doc.group(.Inline, "group", tid)
+                for run in move re.runs {
+                    let id = doc.text(.Text, run.text.view_of(), grp)
+                    // Upstream always sets `Formatting(script=script)` even for BASELINE!
+                    doc.set_fmt(id, run.script)
+                }
+                cells[re.cell_idx].rich = grp
+            }
+        }
+        doc.fill_table(tid, cells.view_of(), pt.num_rows, pt.num_cols)
+        ti += 1
+    }
+}

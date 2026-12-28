@@ -1,0 +1,239 @@
+/// Labels, layers and code languages of the DoclingDocument schema, with their JSON names.
+namespace docling.doc
+
+/// Which list of the document a node lives in.
+@derive(Copy, Eq)
+pub enum Kind {
+    Body
+    Furniture
+    Group
+    Text
+    Picture
+    Table
+    KeyValue
+    Form
+    FieldRegion
+    FieldItem
+    Track
+}
+
+/// The JSON list name of a kind, as used in `#/texts/3`.
+pub fn Kind.list(k: Kind) -> view str {
+    match k {
+        .Body => "body",
+        .Furniture => "furniture",
+        .Group => "groups",
+        .Text => "texts",
+        .Picture => "pictures",
+        .Table => "tables",
+        .KeyValue => "key_value_items",
+        .Form => "form_items",
+        .FieldRegion => "field_regions",
+        .FieldItem => "field_items",
+        .Track => "tracks",
+    }
+}
+
+/// Labels of groups and of document items. Upstream has two enums, `GroupLabel` and `DocItemLabel`.
+@derive(Copy, Eq)
+pub enum Label {
+    // Groups
+    Unspecified
+    List
+    OrderedList
+    Chapter
+    Section
+    Sheet
+    Slide
+    FormArea
+    KeyValueArea
+    CommentSection
+    Inline
+    PictureArea
+    // Document items
+    Caption
+    Chart
+    Footnote
+    Formula
+    ListItem
+    PageFooter
+    PageHeader
+    Picture
+    SectionHeader
+    Table
+    Text
+    Title
+    DocumentIndex
+    Code
+    CheckboxSelected
+    CheckboxUnselected
+    Form
+    KeyValueRegion
+    GradingScale
+    HandwrittenText
+    EmptyValue
+    Paragraph
+    Reference
+    FieldRegion
+    FieldHeading
+    FieldItem
+    FieldKey
+    FieldValue
+    FieldHint
+    Marker
+    Track
+}
+
+/// The JSON value of a label.
+pub fn Label.name(l: Label) -> view str {
+    match l {
+        .Unspecified => "unspecified",
+        .List => "list",
+        .OrderedList => "ordered_list",
+        .Chapter => "chapter",
+        .Section => "section",
+        .Sheet => "sheet",
+        .Slide => "slide",
+        .FormArea => "form_area",
+        .KeyValueArea => "key_value_area",
+        .CommentSection => "comment_section",
+        .Inline => "inline",
+        .PictureArea => "picture_area",
+        .Caption => "caption",
+        .Chart => "chart",
+        .Footnote => "footnote",
+        .Formula => "formula",
+        .ListItem => "list_item",
+        .PageFooter => "page_footer",
+        .PageHeader => "page_header",
+        .Picture => "picture",
+        .SectionHeader => "section_header",
+        .Table => "table",
+        .Text => "text",
+        .Title => "title",
+        .DocumentIndex => "document_index",
+        .Code => "code",
+        .CheckboxSelected => "checkbox_selected",
+        .CheckboxUnselected => "checkbox_unselected",
+        .Form => "form",
+        .KeyValueRegion => "key_value_region",
+        .GradingScale => "grading_scale",
+        .HandwrittenText => "handwritten_text",
+        .EmptyValue => "empty_value",
+        .Paragraph => "paragraph",
+        .Reference => "reference",
+        .FieldRegion => "field_region",
+        .FieldHeading => "field_heading",
+        .FieldItem => "field_item",
+        .FieldKey => "field_key",
+        .FieldValue => "field_value",
+        .FieldHint => "field_hint",
+        .Marker => "marker",
+        .Track => "track",
+    }
+}
+
+/// Parse a JSON label name back into `Label`.
+pub fn Label.from_name(s: [u8]) -> Option<Label> {
+    match std.text.from_utf8_slice(s) ?? "" {
+        "unspecified" => .Some(.Unspecified),
+        "list" => .Some(.List),
+        "ordered_list" => .Some(.OrderedList),
+        "chapter" => .Some(.Chapter),
+        "section" => .Some(.Section),
+        "sheet" => .Some(.Sheet),
+        "slide" => .Some(.Slide),
+        "form_area" => .Some(.FormArea),
+        "key_value_area" => .Some(.KeyValueArea),
+        "comment_section" => .Some(.CommentSection),
+        "inline" => .Some(.Inline),
+        "picture_area" => .Some(.PictureArea),
+        "caption" => .Some(.Caption),
+        "chart" => .Some(.Chart),
+        "footnote" => .Some(.Footnote),
+        "formula" => .Some(.Formula),
+        "list_item" => .Some(.ListItem),
+        "page_footer" => .Some(.PageFooter),
+        "page_header" => .Some(.PageHeader),
+        "picture" => .Some(.Picture),
+        "section_header" => .Some(.SectionHeader),
+        "table" => .Some(.Table),
+        "text" => .Some(.Text),
+        "title" => .Some(.Title),
+        "document_index" => .Some(.DocumentIndex),
+        "code" => .Some(.Code),
+        "checkbox_selected" => .Some(.CheckboxSelected),
+        "checkbox_unselected" => .Some(.CheckboxUnselected),
+        "form" => .Some(.Form),
+        "key_value_region" => .Some(.KeyValueRegion),
+        "grading_scale" => .Some(.GradingScale),
+        "handwritten_text" => .Some(.HandwrittenText),
+        "empty_value" => .Some(.EmptyValue),
+        "paragraph" => .Some(.Paragraph),
+        "reference" => .Some(.Reference),
+        "field_region" => .Some(.FieldRegion),
+        "field_heading" => .Some(.FieldHeading),
+        "field_item" => .Some(.FieldItem),
+        "field_key" => .Some(.FieldKey),
+        "field_value" => .Some(.FieldValue),
+        "field_hint" => .Some(.FieldHint),
+        "marker" => .Some(.Marker),
+        "track" => .Some(.Track),
+        _ => .None,
+    }
+}
+
+/// Whether the default exports include items with this label. Groups always pass.
+pub fn Label.exported(l: Label) -> bool {
+    match l {
+        .Chart | .GradingScale => false,
+        _ => true,
+    }
+}
+
+/// The content layer of a node. Exports include only `Body` unless told otherwise.
+@derive(Copy, Eq)
+pub enum Layer {
+    Body
+    Furniture
+    Background
+    Invisible
+    Notes
+}
+
+pub fn Layer.name(l: Layer) -> view str {
+    match l {
+        .Body => "body",
+        .Furniture => "furniture",
+        .Background => "background",
+        .Invisible => "invisible",
+        .Notes => "notes",
+    }
+}
+
+pub fn Layer.from_name(s: [u8]) -> Option<Layer> {
+    match std.text.from_utf8_slice(s) ?? "" {
+        "body" => .Some(.Body),
+        "furniture" => .Some(.Furniture),
+        "background" => .Some(.Background),
+        "invisible" => .Some(.Invisible),
+        "notes" => .Some(.Notes),
+        _ => .None,
+    }
+}
+
+/// The bit of a layer in a layer set.
+pub fn Layer.bit(l: Layer) -> u8 {
+    match l {
+        .Body => 1,
+        .Furniture => 2,
+        .Background => 4,
+        .Invisible => 8,
+        .Notes => 16,
+    }
+}
+
+/// The layer set of default exports.
+pub const BODY_ONLY: u8 = 1
+/// Every layer.
+pub const ALL_LAYERS: u8 = 31

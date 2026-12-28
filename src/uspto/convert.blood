@@ -1,0 +1,84 @@
+/// USPTO patent converter (`docling.uspto`), supporting ICE v4 XML, Grant v2.5 XML,
+/// Application v1.x XML, and APS (`pftaps`) text formats.
+namespace docling.uspto
+
+/// Extract raw `<table>...</table>` slices starting at line-leading `<table `.
+/// Runs in O(N) time: stops immediately once no closing `</table>` remains.
+pub fn extract_raw_tables(data: [u8]) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let pos: u64 = 0
+    while pos < data.len() {
+        let start = if pos == 0 && data.len() >= 7 && eq_bytes(data[0..7], "<table ") {
+            0u64
+        } else {
+            let found = std.bytes.find(data, pos, data.len(), "\n<table ")
+            if found >= data.len() { break }
+            found + 1
+        }
+        let end = std.bytes.find(data, start + 7, data.len(), "</table>")
+        if end >= data.len() { break }
+        let after = end + 8
+        out.push((start, after))
+        pos = after
+    }
+    out
+}
+
+/// Detect the USPTO patent format from the file content.
+priv enum UsptoKind {
+    Aps
+    Ice
+    GrantV2
+    AppV1
+    Unknown
+}
+
+priv fn ascii_lower_bytes(s: [u8]) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let c = s[i]
+        b.push_byte(if c >= 'A' && c <= 'Z' { c + 32 } else { c })
+    }
+    b
+}
+
+priv fn detect_kind(data: [u8]) -> UsptoKind {
+    let kind: UsptoKind = .Unknown
+    let at: u64 = 0
+    while at < data.len() {
+        let start = at
+        let end = std.bytes.next_line(data, mut at)
+        let line = data[start..end]
+        if eq_bytes(line, "PATN") {
+            kind = .Aps
+        } else if line.len() >= 9 && eq_bytes(line[0..9], "<!DOCTYPE") {
+            let low = ascii_lower_bytes(line)
+            let lv = low.view_of()
+            if std.bytes.find(lv, 0, lv.len(), "us-patent-application-v4") < lv.len()
+                || std.bytes.find(lv, 0, lv.len(), "us-patent-grant-v4") < lv.len() {
+                kind = .Ice
+            } else if std.bytes.find(lv, 0, lv.len(), "us-grant-025") < lv.len() {
+                kind = .GrantV2
+            } else if std.bytes.find(lv, 0, lv.len(), "patent-application-publication") < lv.len()
+                && std.bytes.find(lv, 0, lv.len(), "pap-v1") < lv.len() {
+                kind = .AppV1
+            } else {
+                kind = .Unknown
+            }
+        }
+    }
+    kind
+}
+
+pub fn convert(data: [u8], info: docling.Info) -> docling.doc.Doc fails { docling.Error } {
+    if data.len() == 0 {
+        fail .Malformed { what: "empty USPTO input" }
+    }
+    match detect_kind(data) {
+        .Aps => parse_aps(data, info)?,
+        .Ice => parse_ice(data, info)?,
+        .GrantV2 => parse_grant_v2(data, info)?,
+        .AppV1 => parse_app_v1(data, info)?,
+        .Unknown => fail .Malformed { what: "unrecognized USPTO patent format" },
+    }
+}

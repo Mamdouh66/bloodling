@@ -1,0 +1,189 @@
+/// Splits a document into chunks for search and retrieval, the way docling-core's `HierarchicalChunker` does:
+/// one chunk for each paragraph, list or table, with the headings above it.
+namespace docling.chunk
+
+const NONE: u32 = docling.doc.NONE
+
+/// A piece of `Chunks.pool`.
+@derive(Copy)
+pub struct Piece { pub at: u32, pub len: u32 }
+
+@derive(Copy)
+pub struct Chunk {
+    pub text: Piece
+    /// Its document items: `items` places in `Chunks.items` from `first_item` on.
+    pub first_item: u32
+    pub items: u32
+    /// The headings above it, outermost first: places in `Chunks.headings`.
+    pub first_heading: u32
+    pub headings: u32
+    /// Content and headings combined, when a tokenizer was supplied.
+    pub num_tokens: Option<u64> = .None
+}
+
+/// The chunks of a document. Texts are pieces of one pool.
+pub struct Chunks {
+    pub list: Vec<Chunk>
+    /// Nodes of the document.
+    pub items: Vec<u32>
+    pub headings: Vec<Piece>
+    priv pool: std.bytes.Bytes
+    priv max_bytes: u64
+}
+
+/// The text of a piece.
+pub fn Chunks.get(c: Chunks, p: Piece) -> [u8] { c.pool.view_range(p.at.to_u64(), p.at.to_u64() + p.len.to_u64()) }
+
+/// The text of chunk `i` under its headings, one per line: what upstream's `contextualize` returns, and what to embed.
+pub fn Chunks.context(c: Chunks, i: u64) -> std.bytes.Bytes {
+    let x = c.list[i]
+    let out = std.bytes.Bytes.new()
+    for k in x.first_heading..x.first_heading + x.headings {
+        out.push_bytes(c.get(c.headings[k.to_u64()]))
+        out.push_byte('\n')
+    }
+    out.push_bytes(c.get(x.text))
+    out
+}
+
+/// One JSON object per line, in the format of docling-core's `DocChunk`.
+pub fn Chunks.to_json_lines(c: Chunks, d: docling.doc.Doc) -> std.bytes.Bytes fails { docling.Error } {
+    let out = std.bytes.Bytes.new()
+    for i in 0..c.list.len() {
+        docling.json.push_chunk(mut out, d, c, i)
+        out.push_byte('\n')
+        if out.len() > c.max_bytes { fail docling.too_long() }
+    }
+    out
+}
+
+/// One JSON object per line, as `docling --to chunks` writes them. `name` is the name of the file without its extension.
+pub fn Chunks.to_records(c: Chunks, d: docling.doc.Doc, name: [u8]) -> std.bytes.Bytes fails { docling.Error } {
+    let out = std.bytes.Bytes.new()
+    let pages: Vec<u32> = []
+    for i in 0..c.list.len() {
+        let x = c.list[i]
+        // The text comes twice, with and without its headings.
+        if out.len() + 2 * x.text.len.to_u64() > c.max_bytes { fail docling.too_long() }
+        out.push_str("{\"filename\": ")
+        docling.json.push_string(mut out, name)
+        out.push_str(", \"chunk_index\": ")
+        out.push_u64(i)
+        out.push_str(", \"text\": ")
+        docling.json.push_string(mut out, c.context(i))
+        out.push_str(", \"raw_text\": ")
+        docling.json.push_string(mut out, c.get(x.text))
+        out.push_str(", \"num_tokens\": ")
+        if x.num_tokens is .Some(n) { out.push_u64(n) } else { out.push_str("null") }
+        out.push_str(", \"headings\": ")
+        if x.headings == 0 { out.push_str("null") } else { out.push_byte('[') }
+        for k in 0..x.headings {
+            if k > 0 { out.push_str(", ") }
+            docling.json.push_string(mut out, c.get(c.headings[(x.first_heading + k).to_u64()]))
+        }
+        if x.headings > 0 { out.push_byte(']') }
+        out.push_str(", \"captions\": null, \"doc_items\": [")
+        pages.clear()
+        for k in 0..x.items {
+            if k > 0 { out.push_str(", ") }
+            let id = c.items[(x.first_item + k).to_u64()]
+            out.push_byte('"')
+            docling.json.push_ref(mut out, d, id)
+            out.push_byte('"')
+            let p = d.nodes[id.to_u64()].prov
+            while p != NONE {
+                let v = d.provs[p.to_u64()]
+                if !pages.contains(v.page) { pages.push(v.page) }
+                p = v.next
+            }
+        }
+        out.push_str("], \"page_numbers\": [")
+        pages.sort()
+        for k in 0..pages.len() {
+            if k > 0 { out.push_str(", ") }
+            out.push_u64(pages[k].to_u64())
+        }
+        out.push_str("], \"metadata\": {")
+        if d.origin is .Some(o) {
+            out.push_str("\"origin\": {\"mimetype\": ")
+            docling.json.push_string(mut out, o.mime)
+            out.push_str(", \"binary_hash\": ")
+            out.push_u64(o.hash)
+            out.push_str(", \"filename\": ")
+            docling.json.push_string(mut out, o.filename)
+            out.push_str(", \"uri\": null}")
+        }
+        out.push_str("}}\n")
+        // Every chunk repeats its headings, so this can be much longer than the document.
+        if out.len() > c.max_bytes { fail docling.too_long() }
+    }
+    out
+}
+
+fn Chunks.put(mut c: Chunks, s: [u8]) -> Piece {
+    let at = c.pool.len().to_u32()
+    c.pool.push_bytes(s)
+    Piece { at, len: s.len().to_u32() }
+}
+
+@derive(Copy)
+priv struct Heading { level: u32, text: Piece }
+
+/// Split a document into chunks.
+pub fn split(d: docling.doc.Doc) -> Chunks fails { docling.Error } { split_within(d, docling.MAX_OUTPUT)? }
+
+/// Split a document into chunks. It is an error if their JSON is longer than `max_bytes`. Records have each text twice,
+/// so more than half of that is an error already here, before it takes memory.
+pub fn split_within(d: docling.doc.Doc, max_bytes: u64) -> Chunks fails { docling.Error } {
+    let c = Chunks { list: [], items: [], headings: [], pool: std.bytes.Bytes.with_capacity(d.pool.len()), max_bytes }
+    let most = max_bytes / 2
+    let opts = docling.markdown.Options { chunk: true, max_bytes: most }
+    let m = docling.markdown.Md.new(d, opts, 4096)
+    // The headings in scope, by rising level.
+    let above: Vec<Heading> = []
+    // For each heading in scope, its place in `c.headings`, as long as nothing changed.
+    let first_heading: u32 = 0
+    // The chunk that last listed each item: an item counts once per chunk.
+    let seen: Vec<u32> = Vec.filled(d.nodes.len(), 0)
+    let walk = docling.doc.Walk.new(docling.doc.BODY, opts.layers, false)
+    while walk.next(d) is .Some(s) {
+        let id = s.node
+        if m.has(id, docling.doc.EXCLUDED | docling.doc.SATELLITE) { continue }
+        let n = d.nodes[id.to_u64()]
+        if n.kind is .Text && (n.label is .Title || n.label is .SectionHeader) {
+            let level = if n.label is .Title { 0 } else { n.level }
+            while above.len() > 0 && above[above.len() - 1].level >= level { above.truncate(above.len() - 1) }
+            let text = c.put(d.get(n.text))
+            if n.text.len == 0 {
+                let content = docling.markdown.heading_content(d, n)
+                if content != NONE {
+                    m.start()
+                    let _ = m.node(d, content, docling.markdown.Ctx { inline: true })
+                    if m.full() { fail docling.too_long() }
+                    text = c.put(m.out)
+                }
+            }
+            if c.pool.len() > most { fail docling.too_long() }
+            above.push(Heading { level, text })
+            first_heading = c.headings.len().to_u32()
+            for h in above { c.headings.push(h.text) }
+            continue
+        }
+        let part = !(n.kind is .Group | .Body | .Furniture) || (n.kind is .Group && (n.label is .List || n.label is .Inline))
+        if !part || m.has(id, docling.doc.VISITED) { continue }
+        m.start()
+        let _ = m.node(d, id, docling.markdown.Ctx {})
+        if m.full() || c.pool.len() + m.out.len() > most { fail docling.too_long() }
+        if m.out.len() == 0 || m.spans.len() == 0 { continue }
+        let first_item = c.items.len().to_u32()
+        let stamp = c.list.len().to_u32() + 1
+        for x in m.spans {
+            if seen[x.to_u64()] == stamp { continue }
+            seen[x.to_u64()] = stamp
+            c.items.push(x)
+        }
+        let text = c.put(m.out)
+        c.list.push(Chunk { text, first_item, items: c.items.len().to_u32() - first_item, first_heading, headings: above.len().to_u32() })
+    }
+    c
+}

@@ -1,0 +1,167 @@
+/// Run a batch in one child. After a crash, isolate the files it had started.
+namespace docling.cli
+
+/// Nobody reads our standard output any more, as in `bloodling folder --output - | head`.
+priv const NO_READER: u8 = 3
+
+priv enum Progress {
+    Pending
+    Started
+    Finished
+}
+
+/// Take over the complete records at the start of `bytes`, and return how long they are together.
+priv fn read_reports(bytes: [u8], batch: [u64], mut progress: Vec<Progress>, mut results: Vec<Outcome>) -> u64 {
+    let r = std.bytes.Reader.new(bytes)
+    let used: u64 = 0
+    while r.remaining() > 0 {
+        let tag = r.u64_le() ?? return used
+        let length = r.u64_le() ?? return used
+        let payload = r.take(length) ?? return used
+        if tag / 3 >= batch.len() { return used }
+        used = bytes.len() - r.remaining()
+        let i = batch[tag / 3]
+        if tag % 3 == 0 {
+            progress[i] = .Started
+            continue
+        }
+        if tag % 3 == 2 { results[i].error = std.text.from_utf8_lossy(payload) }
+        else if length > 0 { results[i].printed.push(std.bytes.Bytes.from_vec(payload.to_vec())) }
+        progress[i] = .Finished
+    }
+    used
+}
+
+/// Print the outputs that are next in line and drop them, so that they don't pile up. Returns false if that fails.
+priv fn print_ready(order: [u64], progress: [Progress], mut next: u64, mut results: Vec<Outcome>) -> bool needs { std.sys.Stdio } {
+    while next < order.len() && progress[order[next]] is .Finished {
+        for out in results[order[next]].printed {
+            if (try std.sys.Stdio.write_out(out.view_of())) is .Err(_) { return false }
+        }
+        results[order[next]].printed = []
+        next += 1
+    }
+    true
+}
+
+/// Whether this is the temporary name of an output of this job: `.`, the name of the output, the mark and a number.
+priv fn temporary(entry: str, name: str, targets: [Target], mark: str) -> bool {
+    for t in targets {
+        let start = ".$name.${extension(t)}$mark"
+        if !entry.starts_with(start) || entry.len() == start.len() { continue }
+        let digits = true
+        for i in start.len()..entry.len() { if !std.text.is_ascii_digit(entry.byte(i)) { digits = false } }
+        if digits { return true }
+    }
+    false
+}
+
+/// A worker that is stopped leaves the files it was writing under their temporary names, `.<name>.blood-tmp-<pid>-<n>`.
+/// Remove those that belong to its unfinished jobs.
+priv fn sweep(output: str, targets: [Target], jobs: [Job], batch: [u64], progress: [Progress], pid: u32) needs { std.sys.Fs } {
+    if output == "-" { return }
+    let mark = ".blood-tmp-$pid-"
+    let entries = std.sys.Fs.list(output) ?? return
+    for e in entries {
+        if !e.name.starts_with(".") || !e.name.contains(mark) || e.kind is .Dir { continue }
+        for i in batch {
+            if progress[i] is .Finished || !temporary(e.name, jobs[i].name, targets, mark) { continue }
+            let _ = try std.sys.Fs.remove("${output_base(output, "")}${e.name}")
+            break
+        }
+    }
+    // Pictures go to a folder for each document.
+    for i in batch {
+        if !(progress[i] is .Started) { continue }
+        let folder = "${output_base(output, jobs[i].name)}_artifacts"
+        for e in std.sys.Fs.list(folder) ?? continue {
+            if e.name.starts_with(".image_") && e.name.contains(".png$mark") { let _ = try std.sys.Fs.remove("$folder/${e.name}") }
+        }
+    }
+}
+
+priv fn launch(cmd: std.sys.Command, request: std.bytes.Bytes, signals: std.sys.SignalWatcher, order: [u64], batch: [u64],
+    mut next: u64, mut progress: Vec<Progress>, mut results: Vec<Outcome>, mut pid: u32) -> u8 needs { std.sys.Process, std.sys.Signals, std.sys.Stdio } {
+    let reply = std.bytes.Bytes.new()
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Pipe, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true
+    }) ?? return 2
+    pid = child.pid()
+    if (try child.write_all(request)) is .Err(_) {
+        (move child).abort()
+        return 2
+    }
+    child.close_stdin()
+    while true {
+        if (try std.sys.Signals.try_recv(signals)) is .Ok(signal) && signal is .Some(s) {
+            (move child).abort()
+            return if s is .Int { 130 } else { 143 }
+        }
+        match try child.read_stdout_within(mut reply, 50_000_000) {
+            .Ok(n) => {
+                if n == 0 { break }
+                let used = read_reports(reply, batch, mut progress, mut results)
+                if used > 0 {
+                    reply = std.bytes.Bytes.from_vec(reply.view_range(used, reply.len()).to_vec())
+                    if !print_ready(order, progress, mut next, mut results) {
+                        (move child).abort()
+                        return NO_READER
+                    }
+                }
+            },
+            .Err(e) => if !(e.kind is .TimedOut) {
+                (move child).abort()
+                return 2
+            },
+        }
+    }
+    let status = (move child).wait() ?? return 2
+    if status is .Code { code } { return code }
+    101
+}
+
+priv fn supervise(a: Args, args: [str], jobs: [Job], order: [u64], mut results: Vec<Outcome>) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Stdio } {
+    let signals = std.sys.Signals.open([.Int, .Term]) ?? return 2
+    defer { let _ = try (move signals).close() }
+    let cmd = std.sys.command(std.sys.Process.self_path() ?? return 2)
+    cmd.args.push(WORKER.clone())
+    for arg in args { cmd.args.push(arg.clone()) }
+    let progress: Vec<Progress> = []
+    for _ in jobs { progress.push(.Pending) }
+    let pending = order.to_vec()
+    let retry: Vec<u64> = []
+    let next: u64 = 0
+    while !pending.is_empty() || !retry.is_empty() {
+        let resumed = retry.is_empty()
+        let batch: Vec<u64> = if resumed { pending.clone() } else { [retry.pop() ?? return 2] }
+        let pid: u32 = 0
+        let code = launch(cmd, send_jobs(jobs, batch), signals, order, batch, mut next, mut progress, mut results, mut pid)
+        if code != 0 && pid != 0 { sweep(a.output, targets_of(a), jobs, batch, progress, pid) }
+        if code == NO_READER { return 1 }
+        if code == 130 || code == 143 || code == 2 { return code }
+        if resumed { pending.clear() }
+        let advanced = false
+        let failed = false
+        for i in batch {
+            if progress[i] is .Finished {
+                advanced = true
+                if !results[i].error.is_empty() { failed = true }
+            } else if progress[i] is .Started {
+                advanced = true
+                if batch.len() == 1 {
+                    results[i].error = "the converter crashed on this file, please report it"
+                    progress[i] = .Finished
+                    failed = true
+                } else { retry.push(i) }
+            } else { pending.push(i) }
+        }
+        if !advanced { return 2 }
+        if a.abort && failed {
+            for i in order {
+                if !(progress[i] is .Finished) { results[i].error = "skipped" }
+            }
+            break
+        }
+    }
+    0
+}

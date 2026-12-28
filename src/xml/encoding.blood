@@ -1,0 +1,95 @@
+/// Turning XML bytes into UTF-8.
+namespace docling.xml
+
+/// The document as UTF-8 without a byte order mark.
+fn to_utf8(move data: Vec<u8>) -> Vec<u8> fails { docling.Error } {
+    let n = data.len()
+    if n >= 2 && ((data[0] == 0xFF && data[1] == 0xFE) || (data[0] == 0xFE && data[1] == 0xFF)) {
+        return from_utf16(data.view_of()[2..], data[0] == 0xFE)?
+    }
+    if n >= 4 && data[0] == '<' && data[1] == 0 { return from_utf16(data, false)? }
+    if n >= 4 && data[0] == 0 && data[1] == '<' { return from_utf16(data, true)? }
+    if n >= 3 && data[0] == 0xEF && data[1] == 0xBB && data[2] == 0xBF { return check(data.view_of()[3..].to_vec())? }
+    let name = declared(data)
+    if name.len() == 0 || same(name, "utf-8") || same(name, "utf8") || same(name, "us-ascii") || same(name, "ascii") {
+        return check(move data)?
+    }
+    if same(name, "iso-8859-1") || same(name, "latin1") || same(name, "latin-1") { return from_table(data, false) }
+    if same(name, "windows-1252") || same(name, "cp1252") { return from_table(data, true) }
+    fail docling.Error.Unsupported { what: "the character encoding of an XML part" }
+}
+
+priv fn check(move data: Vec<u8>) -> Vec<u8> fails { docling.Error } {
+    std.bytes.validate_utf8(data) ?? fail docling.Error.Malformed { what: "XML: not valid UTF-8" }
+    data
+}
+
+/// The encoding that `<?xml ... encoding="..."?>` names, or nothing.
+priv fn declared(d: [u8]) -> [u8] {
+    let none = d[0..0]
+    if d.len() < 6 || !std.bytes.eq(d[0..5], "<?xml") { return none }
+    let i: u64 = 5
+    let stop = std.num.min(d.len(), 200)
+    while i + 10 < stop && d[i] != '>' {
+        if std.bytes.eq(d[i..i + 8], "encoding") {
+            i += 8
+            while i < stop && (is_blank(d[i]) || d[i] == '=') { i += 1 }
+            if i >= stop || (d[i] != '"' && d[i] != '\'') { return none }
+            let from = i + 1
+            i = from
+            while i < stop && d[i] != d[from - 1] { i += 1 }
+            return d[from..i]
+        }
+        i += 1
+    }
+    none
+}
+
+/// Compare with a lowercase ASCII name, ignoring case.
+priv fn same(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        let c = a[i]
+        if (if c >= 'A' && c <= 'Z' { c + 32 } else { c }) != b[i] { return false }
+    }
+    true
+}
+
+priv fn from_utf16(d: [u8], big: bool) -> Vec<u8> fails { docling.Error } {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i + 1 < d.len() {
+        let u = unit(d, i, big)
+        i += 2
+        if u >= 0xD800 && u < 0xE000 {
+            if u >= 0xDC00 || i + 1 >= d.len() { fail docling.Error.Malformed { what: "XML: not valid UTF-16" } }
+            let v = unit(d, i, big)
+            if v < 0xDC00 || v >= 0xE000 { fail docling.Error.Malformed { what: "XML: not valid UTF-16" } }
+            u = 0x1_0000 + ((u - 0xD800) << 10) + (v - 0xDC00)
+            i += 2
+        }
+        let _ = out.push_scalar(u)
+    }
+    out.into_vec()
+}
+
+@inline
+priv fn unit(d: [u8], i: u64, big: bool) -> u32 {
+    if big { (d[i].to_u32() << 8) | d[i + 1].to_u32() } else { (d[i + 1].to_u32() << 8) | d[i].to_u32() }
+}
+
+/// Windows-1252 for 0x80..0x9F.
+priv const CP1252: [u16; 32] = [
+    0x20AC, 0x81, 0x201A, 0x0192, 0x201E, 0x2026, 0x2020, 0x2021, 0x02C6, 0x2030, 0x0160, 0x2039, 0x0152, 0x8D, 0x017D, 0x8F,
+    0x90, 0x2018, 0x2019, 0x201C, 0x201D, 0x2022, 0x2013, 0x2014, 0x02DC, 0x2122, 0x0161, 0x203A, 0x0153, 0x9D, 0x017E, 0x0178,
+]
+
+priv fn from_table(d: [u8], windows: bool) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    for i in 0..d.len() {
+        let c = d[i].to_u32()
+        if windows && c >= 0x80 && c < 0xA0 { c = CP1252[(c - 0x80).to_u64()].to_u32() }
+        let _ = out.push_scalar(c)
+    }
+    out.into_vec()
+}

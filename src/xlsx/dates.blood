@@ -1,0 +1,244 @@
+// SPDX-FileCopyrightText: The Docling Contributors
+// SPDX-FileCopyrightText: 2010-2024 openpyxl
+// SPDX-License-Identifier: MIT
+namespace docling.xlsx
+
+priv fn date_style(code: [u8]) -> Style {
+    let end = code.find_byte(0, code.len(), ';')
+    let i: u64 = 0
+    let date = false
+    let elapsed = false
+    while i < end {
+        let b = code[i] | 32
+        if code[i] == '"' {
+            let close = code.find_byte(i+1, end, '"')
+            if close < end {
+                i = close + 1
+                continue
+            }
+        } else if code[i] == '[' {
+            let close = code.find_byte(i+1, end, ']')
+            if close < end {
+                let unit = code[i+1] | 32
+                if (unit == 'h' || unit == 'm' || unit == 's') &&
+                    (close == i+2 || (close == i+3 && (code[i+2] | 32) == unit)) {
+                    elapsed = true
+                    date = true
+                }
+                i = close + 1
+                continue
+            }
+        } else if (b == 'y' || b == 'm' || b == 'd' || b == 'h' || b == 's') &&
+            (i == 0 || (code[i-1] != '\\' && code[i-1] != '_')) {
+            date = true
+        }
+        i += 1
+    }
+    if !date { return Style {} }
+    Style { date, elapsed, format: as_text(code) }
+}
+
+@derive(Copy)
+priv struct Calendar {
+    priv year: u64 = 1900
+    priv month: u64 = 1
+    priv day: u64 = 1
+    priv weekday: u64 = 0
+    priv ms: u64 = 0
+    priv time_only: bool = false
+    priv date_only: bool = false
+}
+
+priv fn serial(value: f64, mac: bool) -> Option<Calendar> {
+    if !std.f64.is_finite(value) || value > 3000000.0 || value < -700000.0 { return .None }
+    let integer = std.f64.floor(value)
+    let ms = std.f64.round_ties_even((value - integer) * 86400.0 * 1000.0).to_u64()
+    if value >= 0.0 && value < 1.0 && ms < 86400000 {
+        return .Some(Calendar { time_only: true, ms })
+    }
+    let days = integer.to_i64() - (if mac { 24107i64 } else { 25569i64 }) + (ms / 86400000).to_i64()
+    // Excel's fictitious 1900-02-29 maps to the same date as serial 59.
+    if !mac && value > 0.0 && value < 60.0 { days += 1 }
+    if days < -719162 || days > 2932896 { return .None }
+    let d = std.time.civil_from_days(days)
+    .Some(Calendar { year: d.year.to_u64(), month: d.month.to_u64(), day: d.day.to_u64(),
+        weekday: std.i64.rem_floor(days + 3, 7).to_u64(), ms: ms % 86400000 })
+}
+
+priv fn padded(mut out: std.bytes.Bytes, value: u64, width: u64) {
+    let v = value
+    let n: u64 = 1
+    while v >= 10 {
+        n += 1
+        v /= 10
+    }
+    while n < width {
+        out.push_byte('0')
+        n += 1
+    }
+    out.push_u64(value)
+}
+
+priv fn clock(mut out: std.bytes.Bytes, ms: u64, width: u64) {
+    padded(mut out, ms / 3600000, width)
+    out.push_byte(':')
+    padded(mut out, ms / 60000 % 60, 2)
+    out.push_byte(':')
+    padded(mut out, ms / 1000 % 60, 2)
+    if ms % 1000 != 0 {
+        out.push_byte('.')
+        padded(mut out, (ms % 1000) * 1000, 6)
+    }
+}
+
+priv fn iso(mut out: std.bytes.Bytes, dt: Calendar, only_date: bool) {
+    if !dt.time_only {
+        padded(mut out, dt.year, 4)
+        out.push_byte('-')
+        padded(mut out, dt.month, 2)
+        out.push_byte('-')
+        padded(mut out, dt.day, 2)
+        if only_date || dt.date_only { return }
+        out.push_byte(' ')
+    }
+    clock(mut out, dt.ms, 2)
+}
+
+priv const MONTHS: [str; 12] = ["January", "February", "March", "April", "May", "June",
+    "July", "August", "September", "October", "November", "December"]
+priv const DAYS: [str; 7] = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
+
+priv fn next_field(fmt: [u8], start: u64) -> u8 {
+    let i = start
+    while i < fmt.len() {
+        if fmt[i] == '"' { i = fmt.find_byte(i+1, fmt.len(), '"') }
+        else if fmt[i] == '\\' { i += 1 }
+        else if std.text.is_ascii_alpha(fmt[i]) { return fmt[i] | 32 }
+        i += 1
+    }
+    0
+}
+
+priv fn literal(mut out: std.bytes.Bytes, fmt: [u8], mut i: u64) -> bool {
+    let b = fmt[i]
+    i += 1
+    if b == '"' {
+        let end = fmt.find_byte(i, fmt.len(), '"')
+        if end == fmt.len() { return false }
+        out.push_bytes(fmt[i..end])
+        i = end + 1
+    } else if b == '\\' {
+        let .Ok(c) = try std.bytes.decode_utf8_at(fmt, i) else { return false }
+        out.push_bytes(fmt[i..i+c.len])
+        i += c.len
+    } else if b == ' ' || b == ':' || b == '/' || b == '.' || b == ',' || b == '-' {
+        out.push_byte(b)
+    } else { return false }
+    true
+}
+
+priv fn render_date(mut out: std.bytes.Bytes, dt: Calendar, fmt: [u8]) -> bool {
+    let twelve = false
+    let i: u64 = 0
+    while i < fmt.len() {
+        if fmt[i] == '"' { i = fmt.find_byte(i+1, fmt.len(), '"') }
+        else if fmt[i] == '\\' { i += 1 }
+        else if i + 5 <= fmt.len() && ascii_eq(fmt[i..i+5], "am/pm") { twelve = true }
+        i += 1
+    }
+    i = 0
+    let prev: u8 = 0
+    while i < fmt.len() {
+        if !std.text.is_ascii_alpha(fmt[i]) {
+            if !literal(mut out, fmt, mut i) { return false }
+            continue
+        }
+        let b = fmt[i] | 32
+        let start = i
+        i += 1
+        while i < fmt.len() && (fmt[i] | 32) == b { i += 1 }
+        let width = i - start
+        let minute = b == 'm' && width <= 2 && (prev == 'h' || next_field(fmt, i) == 's')
+        prev = b
+        if b == 'h' || minute || b == 's' {
+            if dt.date_only || width > 2 { return false }
+            let value = if minute { dt.ms / 60000 % 60 } else if b == 's' { dt.ms / 1000 % 60 } else { dt.ms / 3600000 }
+            if b == 'h' && twelve { value = (value + 11) % 12 + 1 }
+            padded(mut out, value, width)
+        } else if b == 'a' && start + 5 <= fmt.len() && ascii_eq(fmt[start..start+5], "am/pm") {
+            if dt.date_only { return false }
+            let offset = if dt.ms >= 43200000 { start + 3 } else { start }
+            out.push_bytes(fmt[offset..offset+2])
+            i = start + 5
+        } else if dt.time_only {
+            // A time alone is on 1900-01-01 upstream, which only month names show.
+            if b != 'm' || width < 3 || width > 4 { return false }
+            out.push_str(if width == 3 { "Jan" } else { "January" })
+        }
+        else if b == 'y' && (width == 2 || width == 4) {
+            padded(mut out, if width == 2 { dt.year % 100 } else { dt.year }, width)
+        } else if (b == 'm' || b == 'd') && width <= 2 {
+            padded(mut out, if b == 'm' { dt.month } else { dt.day }, width)
+        } else if (b == 'm' && width <= 5) || (b == 'd' && width <= 4) {
+            let name = if b == 'm' { MONTHS[dt.month-1] } else { DAYS[dt.weekday] }
+            let len = if width == 5 { 1u64 } else if width == 3 { 3u64 } else { name.len() }
+            out.push_str(name[..len])
+        } else { return false }
+    }
+    fmt.len() > 0
+}
+
+priv fn date_text(mut out: std.bytes.Bytes, dt: Calendar, fmt: [u8]) {
+    if !dt.time_only && ascii_eq(fmt, "mm-dd-yy") {
+        iso(mut out, dt, true)
+        return
+    }
+    let start = out.len()
+    if (!dt.time_only && ascii_eq(fmt, "m/d/yy h:mm")) || !render_date(mut out, dt, fmt) {
+        out.truncate(start)
+        iso(mut out, dt, false)
+    }
+}
+
+priv fn render_elapsed(mut out: std.bytes.Bytes, ms: i64, fmt: [u8]) -> bool {
+    if ms < 0 { return false }
+    let left = (ms.to_u64() + 500) / 1000
+    let i: u64 = 0
+    let expect: u8 = 0
+    while i < fmt.len() {
+        let bracket = fmt[i] == '['
+        if !bracket && !std.text.is_ascii_alpha(fmt[i]) {
+            if !literal(mut out, fmt, mut i) { return false }
+            continue
+        }
+        if bracket != (expect == 0) { return false }
+        if bracket { i += 1 }
+        if i >= fmt.len() { return false }
+        let b = fmt[i] | 32
+        if !bracket && expect != b { return false }
+        let start = i
+        while i < fmt.len() && (fmt[i] | 32) == b { i += 1 }
+        let width = i - start
+        if bracket {
+            if i >= fmt.len() || fmt[i] != ']' { return false }
+            i += 1
+        } else if width > 2 { return false }
+        let divisor: u64 = match b { 'h' => 3600, 'm' => 60, 's' => 1, _ => { return false }, }
+        expect = if b == 'h' { 'm' } else if b == 'm' { 's' } else { 1 }
+        padded(mut out, left / divisor, width)
+        left %= divisor
+    }
+    expect != 0
+}
+
+priv fn elapsed_text(mut out: std.bytes.Bytes, ms: i64, fmt: [u8]) {
+    let start = out.len()
+    if render_elapsed(mut out, ms, fmt) { return }
+    out.truncate(start)
+    let days = std.i64.div_floor(ms, 86400000)
+    if days != 0 {
+        out.push_i64(days)
+        out.push_str(if days == 1 || days == -1 { " day, " } else { " days, " })
+    }
+    clock(mut out, std.i64.rem_floor(ms, 86400000).to_u64(), 1)
+}

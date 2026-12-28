@@ -1,0 +1,108 @@
+// SPDX-FileCopyrightText: The Docling Contributors
+// SPDX-License-Identifier: MIT
+namespace docling.xlsx
+
+/// Coordinates are zero-based. Rectangles include both corners.
+@derive(Copy, Eq)
+priv struct Point {
+    priv row: u32 = 0
+    priv col: u32 = 0
+}
+
+@derive(Copy)
+priv struct Rect {
+    priv top: u32
+    priv left: u32
+    priv bottom: u32
+    priv right: u32
+}
+
+priv fn single(p: Point) -> Rect { Rect { top: p.row, left: p.col, bottom: p.row, right: p.col } }
+
+priv fn bounds(a: Rect, b: Rect) -> Rect {
+    Rect { top: std.num.min(a.top, b.top), left: std.num.min(a.left, b.left),
+        bottom: std.num.max(a.bottom, b.bottom), right: std.num.max(a.right, b.right) }
+}
+
+priv fn area(r: Rect) -> u64 {
+    (r.bottom - r.top + 1).to_u64() * (r.right - r.left + 1).to_u64()
+}
+
+@inline
+priv fn before(a: Point, b: Point) -> bool {
+    a.row < b.row || (a.row == b.row && a.col < b.col)
+}
+
+priv fn coordinate(s: [u8]) -> Point fails { docling.Error } {
+    let i: u64 = 0
+    if i < s.len() && s[i] == '$' { i += 1 }
+    let col: u32 = 0
+    while i < s.len() {
+        let b = s[i] | 32
+        if b < 'a' || b > 'z' { break }
+        col = col * 26 + (b - 'a').to_u32() + 1
+        if col > 16384 { fail bad() }
+        i += 1
+    }
+    if i < s.len() && s[i] == '$' { i += 1 }
+    let row = unsigned(s[i..])?
+    if row == 0 || row > 1048576 || col == 0 { fail bad() }
+    Point { row: row - 1, col: col - 1 }
+}
+
+priv fn range_ref(s: [u8]) -> Rect fails { docling.Error } {
+    let end = s.find_byte(0, s.len(), ':')
+    let a = coordinate(s[..end])?
+    if end == s.len() { return single(a) }
+    let b = coordinate(s[end+1..])?
+    if b.row < a.row || b.col < a.col { fail bad() }
+    Rect { top: a.row, left: a.col, bottom: b.row, right: b.col }
+}
+
+@derive(Copy)
+priv struct Entry {
+    priv point: Point
+    priv value: Value
+    priv vm: u32 = 0
+    priv rows: u32 = 1
+    priv cols: u32 = 1
+}
+
+priv struct Hyperlink {
+    priv rect: Rect
+    priv id: str
+    priv location: str
+}
+
+priv struct Sheet {
+    priv name: str = ""
+    priv path: str = ""
+    priv hidden: bool = false
+    priv chart: bool = false
+    priv cells: Vec<Entry> = []
+    priv merges: Vec<Rect> = []
+    priv links: Vec<Hyperlink> = []
+    priv sorted: bool = true
+    priv last_col: u32 = 0
+    priv drawing: str = ""
+}
+
+@derive(Copy)
+priv struct Budget {
+    priv merge: u64 = 100000
+    priv links: u64 = 10000
+    priv fill: u64 = 100000
+    priv cells: u64 = 5000000
+    priv referenced: u64 = 536870912
+    priv output: u64 = 10000000
+}
+
+priv fn lower(cells: [Entry], p: Point) -> u64 {
+    let lo: u64 = 0
+    let hi = cells.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if before(cells[mid].point, p) { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}

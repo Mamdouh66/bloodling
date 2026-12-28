@@ -1,0 +1,624 @@
+/// MHTML (`.mhtml` / `.mht`) converter, porting `HTMLDocumentBackend._parse_mhtml` from `html_backend.py`.
+/// Reuses `docling.email` MIME/header/transfer-encoding parsers and `docling.html`.
+/// No network or filesystem access; all sizes and nesting depths are strictly bounded.
+namespace docling.mhtml
+
+priv const MAX_MIME_DEPTH: u64 = 64
+priv const MAX_MIME_PARTS: u64 = 4096
+priv const MAX_RESOURCE_TOTAL: u64 = 128 * 1024 * 1024
+priv const SYNTHETIC_BASE: str = "thismessage:/"
+priv const M_NONE: u32 = 0xFFFF_FFFF
+
+priv const DEFAULT_MAX_IMAGE_BYTES: u64 = 20 * 1024 * 1024
+
+@derive(Copy)
+pub struct Options {
+    pub fetch_images: bool = false
+    pub max_image_bytes: u64 = DEFAULT_MAX_IMAGE_BYTES
+}
+
+priv struct MimePart {
+    pub maintype: std.bytes.Bytes
+    pub subtype: std.bytes.Bytes
+    pub charset: std.bytes.Bytes
+    pub start_param: std.bytes.Bytes
+    pub content_id: std.bytes.Bytes
+    pub content_location: std.bytes.Bytes
+    pub cte: std.bytes.Bytes
+    pub has_content_type: bool
+    pub is_multipart: bool
+    pub body_start: u64
+    pub body_end: u64
+    pub children: Vec<u32>
+}
+
+priv struct Resource {
+    pub bytes: Vec<u8>
+}
+
+priv fn make_b(s: [u8]) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    b.push_bytes(s)
+    b
+}
+
+priv fn ascii_lower_b(s: [u8]) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() { b.push_byte(std.text.ascii_lower(s[i])) }
+    b
+}
+
+priv fn trim_ws(s: [u8]) -> [u8] {
+    let a: u64 = 0
+    let b = s.len()
+    while a < b && (s[a] == ' ' || s[a] == '\t' || s[a] == '\r' || s[a] == '\n') { a += 1 }
+    while b > a && (s[b - 1] == ' ' || s[b - 1] == '\t' || s[b - 1] == '\r' || s[b - 1] == '\n') { b -= 1 }
+    s[a..b]
+}
+
+/// Convert an MHTML archive with default options (`fetch_images: false`).
+pub fn convert(data: [u8], info: docling.Info) -> docling.doc.Doc fails { docling.Error } {
+    convert_with(data, info, Options {})?
+}
+
+/// Convert an MHTML archive with explicit options (e.g. `fetch_images: true`).
+pub fn convert_with(data: [u8], info: docling.Info, opts: Options) -> docling.doc.Doc fails { docling.Error } {
+    if data.len() > 0x4000_0000 {
+        fail docling.Error.TooLarge { what: "MHTML over 1 GB" }
+    }
+    let parts: Vec<MimePart> = []
+    let root_id = parse_mime_node(data, 0, data.len(), mut parts, 0)?
+    if !parts[root_id.to_u64()].has_content_type {
+        fail docling.Error.Malformed { what: "MHTML input has no MIME Content-Type header" }
+    }
+
+    let (related_id, html_part_id) = find_mhtml_root(parts, root_id)?
+    let html_bytes = decode_mhtml_html(data, parts[html_part_id.to_u64()])
+    if trim_ws(html_bytes.view_of()).len() == 0 {
+        fail docling.Error.Malformed { what: "The MHTML HTML root part is empty" }
+    }
+
+    let root_loc = trim_ws(parts[html_part_id.to_u64()].content_location.view_of())
+    let effective_base = resolve_mhtml_base(root_loc)
+
+    let fname = if info.filename.len() > 0 { info.filename.clone() } else { "file.mhtml" }
+    let stem = info.stem()
+    let doc_name = if stem.len() > 0 { stem } else { "file" }
+    let doc = docling.doc.Doc.new(doc_name)
+    doc.origin = .Some(docling.doc.Origin {
+        mime: "application/x-mimearchive",
+        hash: 0,
+        filename: fname,
+    })
+
+    doc = docling.html.fill_bytes(
+        move doc,
+        html_bytes.view_of(),
+        docling.html.Options { sources: opts.fetch_images },
+    )?
+
+    if opts.fetch_images && doc.images.len() > 0 {
+        let (res_list, res_map) = collect_mhtml_resources(data, parts, related_id, effective_base.view_of())?
+        attach_mhtml_images(mut doc, res_list, res_map, effective_base.view_of(), opts.max_image_bytes)
+    }
+
+    doc
+}
+
+priv fn parse_mime_node(
+    data: [u8],
+    start: u64,
+    end: u64,
+    mut parts: Vec<MimePart>,
+    depth: u64,
+) -> u32 fails { docling.Error } {
+    if depth > MAX_MIME_DEPTH {
+        fail docling.Error.Malformed { what: "MHTML MIME nesting too deep" }
+    }
+    if parts.len() >= MAX_MIME_PARTS {
+        fail docling.Error.TooLarge { what: "too many MIME parts in MHTML" }
+    }
+    let slice = data[start..end]
+    let (headers, body_rel) = docling.email.parse_headers(slice)
+    let ct_hdr = docling.email.get_first_header(headers, "content-type")
+    let has_ct = ct_hdr is .Some(_)
+    let ct = docling.email.parse_content_type(ct_hdr, "text/plain")
+    let charset = make_b(docling.email.param_get(ct.params, "charset") ?? b"")
+    let start_param = make_b(docling.email.param_get(ct.params, "start") ?? b"")
+    let content_id = match docling.email.get_first_header(headers, "content-id") {
+        .Some(v) => docling.email.unfold_header(v),
+        .None => std.bytes.Bytes.new(),
+    }
+    let content_location = match docling.email.get_first_header(headers, "content-location") {
+        .Some(v) => docling.email.unfold_header(v),
+        .None => std.bytes.Bytes.new(),
+    }
+    let cte = match docling.email.get_first_header(headers, "content-transfer-encoding") {
+        .Some(v) => ascii_lower_b(trim_ws(docling.email.unfold_header(v).view_of())),
+        .None => std.bytes.Bytes.new(),
+    }
+
+    let body_start = start + body_rel
+    let is_mp = ct.maintype.view_of() == b"multipart"
+    let id = parts.len().to_u32()
+    parts.push(MimePart {
+        maintype: ct.maintype,
+        subtype: ct.subtype,
+        charset,
+        start_param,
+        content_id,
+        content_location,
+        cte,
+        has_content_type: has_ct,
+        is_multipart: is_mp,
+        body_start,
+        body_end: end,
+        children: [],
+    })
+
+    if is_mp {
+        if docling.email.param_get(ct.params, "boundary") is .Some(bnd) && bnd.len() > 0 {
+            let body = data[body_start..end]
+            let spans = docling.email.split_multipart(body, bnd).parts
+            let kids: Vec<u32> = []
+            for i in 0..spans.len() {
+                let (a, b) = spans[i]
+                let cid = parse_mime_node(data, body_start + a, body_start + b, mut parts, depth + 1)?
+                kids.push(cid)
+            }
+            parts[id.to_u64()].children = kids
+        }
+    }
+    id
+}
+
+/// Normalize a Content-ID to canonical `cid:<lowercased-without-angle-brackets>`.
+pub fn normalize_content_id(raw: [u8]) -> std.bytes.Bytes {
+    let s = trim_ws(raw)
+    if s.len() >= 4 && s.eq_ignore_ascii_case(0, 4, "cid:") {
+        s = s[4..s.len()]
+    }
+    let a: u64 = 0
+    let b = s.len()
+    while a < b && (s[a] == '<' || s[a] == '>') { a += 1 }
+    while b > a && (s[b - 1] == '<' || s[b - 1] == '>') { b -= 1 }
+    let out = std.bytes.Bytes.with_capacity(4 + (b - a))
+    out.push_str("cid:")
+    for i in a..b { out.push_byte(std.text.ascii_lower(s[i])) }
+    out
+}
+
+priv fn find_first_related(parts: [MimePart], id: u32) -> u32 {
+    if parts[id.to_u64()].maintype.view_of() == b"multipart"
+        && parts[id.to_u64()].subtype.view_of() == b"related" {
+        return id
+    }
+    for i in 0..parts[id.to_u64()].children.len() {
+        let found = find_first_related(parts, parts[id.to_u64()].children[i])
+        if found != M_NONE { return found }
+    }
+    M_NONE
+}
+
+priv fn find_html_root(parts: [MimePart], id: u32) -> u32 {
+    let mt = parts[id.to_u64()].maintype.view_of()
+    let st = parts[id.to_u64()].subtype.view_of()
+    if mt == b"text" && st == b"html" { return id }
+    if !(mt == b"multipart" && st == b"alternative") { return M_NONE }
+    let i = parts[id.to_u64()].children.len()
+    while i > 0 {
+        i -= 1
+        let found = find_html_root(parts, parts[id.to_u64()].children[i])
+        if found != M_NONE { return found }
+    }
+    M_NONE
+}
+
+priv fn find_mhtml_root(parts: [MimePart], root_id: u32) -> (u32, u32) fails { docling.Error } {
+    let related = find_first_related(parts, root_id)
+    if related == M_NONE {
+        if parts[root_id.to_u64()].maintype.view_of() == b"text"
+            && parts[root_id.to_u64()].subtype.view_of() == b"html" {
+            return (root_id, root_id)
+        }
+        fail docling.Error.Malformed { what: "MHTML input has no multipart/related root" }
+    }
+    if parts[related.to_u64()].children.len() == 0 {
+        fail docling.Error.Malformed { what: "The MHTML multipart/related root is empty" }
+    }
+    let root_entity: u32 = M_NONE
+    let start_p = trim_ws(parts[related.to_u64()].start_param.view_of())
+    if start_p.len() > 0 {
+        let target_cid = normalize_content_id(start_p)
+        for i in 0..parts[related.to_u64()].children.len() {
+            let cid = parts[related.to_u64()].children[i]
+            if parts[cid.to_u64()].content_id.len() > 0 {
+                if normalize_content_id(parts[cid.to_u64()].content_id.view_of()).view_of() == target_cid.view_of() {
+                    root_entity = cid
+                    break
+                }
+            }
+        }
+        if root_entity == M_NONE {
+            fail docling.Error.Malformed { what: "The MHTML start part was not found" }
+        }
+    } else {
+        root_entity = parts[related.to_u64()].children[0]
+    }
+
+    let html_part = find_html_root(parts, root_entity)
+    if html_part == M_NONE {
+        fail docling.Error.Malformed { what: "The MHTML root entity has no HTML representation" }
+    }
+    (related, html_part)
+}
+
+priv fn decode_part_payload(data: [u8], part: MimePart) -> std.bytes.Bytes {
+    let raw = data[part.body_start..part.body_end]
+    match std.text.from_utf8_slice(part.cte.view_of()) ?? "" {
+        "base64" => docling.email.decode_base64(raw),
+        "quoted-printable" => docling.email.decode_qp(raw),
+        _ => make_b(raw),
+    }
+}
+
+priv fn decode_mhtml_html(data: [u8], part: MimePart) -> std.bytes.Bytes {
+    let payload = decode_part_payload(data, part)
+    let cs = trim_ws(part.charset.view_of())
+    if cs.len() == 0 { return payload }
+    match docling.html.decode_charset(payload.view_of(), cs, true) {
+        .Some(decoded) => decoded,
+        .None => payload,
+    }
+}
+
+priv fn is_remote_url(s: [u8]) -> bool {
+    (s.len() >= 7 && s.eq_ignore_ascii_case(0, 7, "http://"))
+        || (s.len() >= 8 && s.eq_ignore_ascii_case(0, 8, "https://"))
+}
+
+priv fn has_uri_scheme(s: [u8]) -> bool {
+    if s.len() < 3 { return false }
+    if !std.text.is_ascii_alpha(s[0]) { return false }
+    // Single letter + ':' is a Windows drive path, not a URI scheme
+    let i: u64 = 1
+    while i < s.len() && (std.text.is_ascii_alnum(s[i]) || s[i] == '+' || s[i] == '-' || s[i] == '.') {
+        i += 1
+    }
+    i > 1 && i < s.len() && s[i] == ':'
+}
+
+priv fn mhtml_local_path(value: [u8]) -> Option<std.bytes.Bytes> {
+    let s = trim_ws(value)
+    if s.len() == 0 { return .None }
+    if s.len() >= 5 && s.eq_ignore_ascii_case(0, 5, "file:") {
+        let rest = s[5..s.len()]
+        if rest.starts_with("//") {
+            let after = rest[2..rest.len()]
+            let slash = after.find_byte(0, after.len(), '/')
+            let host = after[0..slash]
+            let path = if slash < after.len() { after[slash..after.len()] } else { after[0..0] }
+            let unq = docling.epub.unquote(path)
+            let p: [u8] = unq
+            if host.len() > 0 && !(host.len() == 9 && host.eq_ignore_ascii_case(0, 9, "localhost")) {
+                let out = std.bytes.Bytes.with_capacity(2 + host.len() + p.len())
+                out.push_str("//")
+                out.push_bytes(host)
+                out.push_bytes(p)
+                return .Some(out)
+            }
+            if p.len() >= 4 && p[0] == '/' && std.text.is_ascii_alpha(p[1]) && p[2] == ':' && (p[3] == '/' || p[3] == '\\') {
+                return .Some(make_b(p[1..p.len()]))
+            }
+            return .Some(std.bytes.Bytes.from_vec(move unq))
+        }
+        return .Some(std.bytes.Bytes.from_vec(docling.epub.unquote(rest)))
+    }
+    if s.starts_with("//") || has_uri_scheme(s) { return .None }
+    .Some(make_b(s))
+}
+
+priv fn posix_normpath(s: [u8]) -> std.bytes.Bytes {
+    let segs: Vec<std.bytes.Bytes> = []
+    let n = s.len()
+    let i: u64 = 0
+    while i < n {
+        while i < n && (s[i] == '/' || s[i] == '\\') { i += 1 }
+        if i >= n { break }
+        let start = i
+        while i < n && s[i] != '/' && s[i] != '\\' { i += 1 }
+        let seg = s[start..i]
+        if seg == b"." { continue }
+        if seg == b".." {
+            if segs.len() > 0 { let _ = try segs.pop() }
+            continue
+        }
+        segs.push(make_b(seg))
+    }
+    let out = std.bytes.Bytes.with_capacity(n + 1)
+    out.push_byte('/')
+    for si in 0..segs.len() {
+        if si > 0 { out.push_byte('/') }
+        out.push_bytes(segs[si].view_of())
+    }
+    out
+}
+
+priv fn dirname_slash(path: [u8]) -> [u8] {
+    let i = path.len()
+    while i > 0 && path[i - 1] != '/' { i -= 1 }
+    path[0..i]
+}
+
+/// Port of `HTMLDocumentBackend._join_mhtml_location`.
+pub fn join_mhtml_location(base: [u8], location: [u8]) -> std.bytes.Bytes {
+    let loc = trim_ws(location)
+    let loc_is_local = mhtml_local_path(loc) is .Some(_)
+    if (!loc_is_local && has_uri_scheme(loc)) || loc.starts_with("//") {
+        return make_b(loc)
+    }
+    let synth: [u8] = SYNTHETIC_BASE
+    if base.starts_with(synth) {
+        let base_path = base[12..base.len()] // after "thismessage:"
+        let dir = dirname_slash(base_path)
+        let loc_eff = match mhtml_local_path(loc) {
+            .Some(lp) => lp,
+            .None => make_b(loc),
+        }
+        let lv = loc_eff.view_of()
+        let combined = std.bytes.Bytes.with_capacity(dir.len() + 1 + lv.len())
+        if lv.len() > 0 && (lv[0] == '/' || lv[0] == '\\' || (lv.len() >= 2 && std.text.is_ascii_alpha(lv[0]) && lv[1] == ':')) {
+            combined.push_bytes(lv)
+        } else {
+            combined.push_bytes(dir)
+            combined.push_bytes(lv)
+        }
+        let norm = posix_normpath(combined.view_of())
+        let out = std.bytes.Bytes.with_capacity(12 + norm.len())
+        out.push_str("thismessage:")
+        out.push_bytes(norm.view_of())
+        return out
+    }
+    // HTTP(S) base URL join
+    if is_remote_url(base) {
+        let scheme_end = base.find(0, base.len(), "://") + 3
+        let path_start = base.find_byte(scheme_end, base.len(), '/')
+        let origin = base[0..path_start]
+        let base_path: [u8] = if path_start < base.len() { base[path_start..base.len()] } else { b"/" }
+        // Split query/fragment off location
+        let qpos = loc.find_byte(0, loc.len(), '?')
+        let hpos = loc.find_byte(0, loc.len(), '#')
+        let cut = std.num.min(qpos, hpos)
+        let loc_path = loc[0..cut]
+        let suffix = loc[cut..loc.len()]
+        let combined = std.bytes.Bytes.with_capacity(base_path.len() + loc_path.len() + 2)
+        if loc_path.len() > 0 && loc_path[0] == '/' {
+            combined.push_bytes(loc_path)
+        } else {
+            let bq = base_path.find_byte(0, base_path.len(), '?')
+            let bh = base_path.find_byte(0, base_path.len(), '#')
+            let bclean = base_path[0..std.num.min(bq, bh)]
+            combined.push_bytes(dirname_slash(bclean))
+            combined.push_bytes(loc_path)
+        }
+        let norm = posix_normpath(combined.view_of())
+        let out = std.bytes.Bytes.with_capacity(origin.len() + norm.len() + suffix.len())
+        out.push_bytes(origin)
+        out.push_bytes(norm.view_of())
+        out.push_bytes(suffix)
+        return out
+    }
+    make_b(loc)
+}
+
+priv fn resolve_mhtml_base(root_location: [u8]) -> std.bytes.Bytes {
+    let loc = trim_ws(root_location)
+    if loc.len() == 0 { return make_b(SYNTHETIC_BASE) }
+    if loc.starts_with("//") {
+        let out = std.bytes.Bytes.with_capacity(6 + loc.len())
+        out.push_str("https:")
+        out.push_bytes(loc)
+        return out
+    }
+    if is_remote_url(loc) { return make_b(loc) }
+    if mhtml_local_path(loc) is .Some(local_root) {
+        return join_mhtml_location(SYNTHETIC_BASE, local_root.view_of())
+    }
+    if has_uri_scheme(loc) { return make_b(loc) }
+    join_mhtml_location(SYNTHETIC_BASE, loc)
+}
+
+priv fn collect_mhtml_resources(
+    data: [u8],
+    parts: [MimePart],
+    related_id: u32,
+    effective_base: [u8],
+) -> (Vec<Resource>, std.SecureMap<str, u64>) fails { docling.Error } {
+    let list: Vec<Resource> = []
+    let map: std.SecureMap<str, u64> = std.SecureMap.with_key(docling.odf.derive_sip_key(data))
+    let total: u64 = 0
+    collect_rec(data, parts, related_id, effective_base, mut list, mut map, mut total, 0)?
+    (list, map)
+}
+
+priv fn put_if_absent(mut map: std.SecureMap<str, u64>, key: [u8], idx: u64) {
+    if key.len() == 0 { return }
+    let ks = (std.text.from_utf8_slice(key) ?? "").clone()
+    if (try map.get(ks)) is .Ok(_) { return }
+    let _ = map.insert(ks, idx)
+}
+
+priv fn collect_rec(
+    data: [u8],
+    parts: [MimePart],
+    id: u32,
+    effective_base: [u8],
+    mut list: Vec<Resource>,
+    mut map: std.SecureMap<str, u64>,
+    mut total: u64,
+    depth: u64,
+) -> () fails { docling.Error } {
+    if depth > MAX_MIME_DEPTH { return () }
+    let p = parts[id.to_u64()]
+    if !p.is_multipart && p.maintype.view_of() == b"image" {
+        let payload = decode_part_payload(data, p)
+        if payload.len() > 0 {
+            if total + payload.len() > MAX_RESOURCE_TOTAL {
+                fail docling.Error.TooLarge { what: "MHTML embedded images exceed size limit" }
+            }
+            total += payload.len()
+            let idx = list.len()
+            list.push(Resource { bytes: payload.into_vec() })
+            let loc = trim_ws(p.content_location.view_of())
+            if loc.len() > 0 {
+                put_if_absent(mut map, loc, idx)
+                let joined = join_mhtml_location(effective_base, loc)
+                put_if_absent(mut map, joined.view_of(), idx)
+            }
+            let cid = trim_ws(p.content_id.view_of())
+            if cid.len() > 0 {
+                let norm = normalize_content_id(cid)
+                put_if_absent(mut map, norm.view_of(), idx)
+            }
+        }
+        return ()
+    }
+    for i in 0..p.children.len() {
+        collect_rec(data, parts, p.children[i], effective_base, mut list, mut map, mut total, depth + 1)?
+    }
+}
+
+priv fn attach_mhtml_images(
+    mut doc: docling.doc.Doc,
+    res_list: [Resource],
+    res_map: std.SecureMap<str, u64>,
+    effective_base: [u8],
+    max_image_bytes: u64,
+) {
+    let loaded = Vec.filled<u32>(doc.images.len(), docling.doc.NONE)
+    let total: u64 = 0
+    for i in 0..doc.images.len() {
+        let src = doc.get(doc.images[i].uri).to_vec()
+        let raw_opt: Option<Vec<u8>> = lookup_image_bytes(src, res_list, res_map, effective_base, max_image_bytes)
+        let bytes = match raw_opt {
+            .Some(b) => b,
+            .None => continue,
+        }
+        if bytes.len() == 0 || bytes.len() > max_image_bytes || total + bytes.len() > MAX_RESOURCE_TOTAL {
+            continue
+        }
+        let (raw_w, raw_h) = match docling.image.size(bytes) {
+            .Some(sz) => sz,
+            .None => continue,
+        }
+        if !docling.image.readable(bytes) {
+            continue
+        }
+        total += bytes.len()
+        let (w, h) = if jpeg_exif_swaps_dims(bytes) { (raw_h, raw_w) } else { (raw_w, raw_h) }
+        let density = docling.image.density(bytes)
+        doc.images[i].dpi = if density >= 1.0 && density < 1e9 { density.to_u32() } else { docling.image.DPI }
+        doc.images[i].width = w.to_f64()
+        doc.images[i].height = h.to_f64()
+        doc.images[i].blob = doc.blobs.len().to_u32()
+        doc.images[i].uri = docling.doc.NO_SPAN
+        doc.blobs.push(move bytes)
+        loaded[i] = i.to_u32()
+    }
+    for k in 0..doc.nodes.len() {
+        let at = doc.nodes[k].image
+        if at != docling.doc.NONE { doc.nodes[k].image = loaded[at.to_u64()] }
+    }
+}
+
+priv fn lookup_image_bytes(
+    src: [u8],
+    res_list: [Resource],
+    res_map: std.SecureMap<str, u64>,
+    effective_base: [u8],
+    max_image_bytes: u64,
+) -> Option<Vec<u8>> {
+    let s = trim_ws(src)
+    if s.len() == 0 { return .None }
+    if s.len() >= 4 && s.eq_ignore_ascii_case(0, 4, "cid:") {
+        let key = normalize_content_id(s)
+        let ks = std.text.from_utf8_slice(key.view_of()) ?? ""
+        if (try res_map.get(ks)) is .Ok(idx) {
+            return .Some(res_list[idx].bytes.clone())
+        }
+        return .None
+    }
+    if s.len() >= 11 && s.eq_ignore_ascii_case(0, 11, "data:image/") {
+        let at = s.len()
+        while at >= 8 && !s.eq_ignore_ascii_case(at - 8, at, ";base64,") { at -= 1 }
+        if at < 8 { return .None }
+        let b64 = s[at..s.len()]
+        if b64.len() > (max_image_bytes / 3) * 4 + 4 { return .None }
+        let decoded = docling.email.decode_base64(b64)
+        return .Some(decoded.into_vec())
+    }
+    // Exact Content-Location or resolved against effective_base
+    let ss = std.text.from_utf8_slice(s) ?? ""
+    if (try res_map.get(ss)) is .Ok(idx) {
+        return .Some(res_list[idx].bytes.clone())
+    }
+    let joined = join_mhtml_location(effective_base, s)
+    let js = std.text.from_utf8_slice(joined.view_of()) ?? ""
+    if (try res_map.get(js)) is .Ok(idx) {
+        return .Some(res_list[idx].bytes.clone())
+    }
+    .None
+}
+
+/// Return true if JPEG EXIF Orientation tag (0x0112) is 5, 6, 7, or 8 (90/270-degree rotation).
+priv fn jpeg_exif_swaps_dims(b: [u8]) -> bool {
+    if b.len() < 16 || b[0] != 0xFF || b[1] != 0xD8 { return false }
+    let pos: u64 = 2
+    while pos + 4 <= b.len() {
+        if b[pos] != 0xFF { return false }
+        let marker = b[pos + 1]
+        if marker == 0xDA || marker == 0xD9 { return false }
+        let seg_len = (b[pos + 2].to_u64() << 8) | b[pos + 3].to_u64()
+        if seg_len < 2 || pos + 2 + seg_len > b.len() { return false }
+        if marker == 0xE1 && seg_len >= 16 {
+            let start = pos + 4
+            if b[start..start + 6] == b"Exif\x00\x00" {
+                let tiff = start + 6
+                let tiff_end = pos + 2 + seg_len
+                if tiff + 8 <= tiff_end {
+                    let le = b[tiff] == 'I' && b[tiff + 1] == 'I'
+                    let be = b[tiff] == 'M' && b[tiff + 1] == 'M'
+                    if le || be {
+                        let ifd_off = read_u32(b, tiff + 4, le)
+                        let ifd = tiff + ifd_off.to_u64()
+                        if ifd + 2 <= tiff_end {
+                            let count = read_u16(b, ifd, le).to_u64()
+                            for ei in 0..count {
+                                let ent = ifd + 2 + ei * 12
+                                if ent + 12 > tiff_end { break }
+                                if read_u16(b, ent, le) == 0x0112 {
+                                    let orient = read_u16(b, ent + 8, le)
+                                    return orient >= 5 && orient <= 8
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        pos += 2 + seg_len
+    }
+    false
+}
+
+priv fn read_u16(b: [u8], i: u64, le: bool) -> u16 {
+    if le { b[i].to_u16() | (b[i + 1].to_u16() << 8) } else { (b[i].to_u16() << 8) | b[i + 1].to_u16() }
+}
+
+priv fn read_u32(b: [u8], i: u64, le: bool) -> u32 {
+    if le {
+        b[i].to_u32() | (b[i + 1].to_u32() << 8) | (b[i + 2].to_u32() << 16) | (b[i + 3].to_u32() << 24)
+    } else {
+        (b[i].to_u32() << 24) | (b[i + 1].to_u32() << 16) | (b[i + 2].to_u32() << 8) | b[i + 3].to_u32()
+    }
+}

@@ -1,0 +1,157 @@
+// SPDX-FileCopyrightText: The Docling Contributors
+// SPDX-FileCopyrightText: 2015-2019 Philippe Faist (pylatexenc)
+// SPDX-License-Identifier: MIT
+namespace docling.latex
+
+priv fn argument(mut c: Conv, t: Walker, id: u64) -> str fails { docling.Error } {
+    let n = t.nodes[id]
+    if n.k == .Group { return plain(mut c,t,n.body,n.end,false)? }
+    if n.k == .Chars && raw(t,id) == "\n\n" { return "\n\n" }
+    raw(t,id).trim()
+}
+
+priv fn all_args(mut c: Conv, t: Walker, i: u64) -> str fails { docling.Error } {
+    let j = i+1
+    let out = ""
+    while j < t.nodes[i].body {
+        let a = argument(mut c,t,j)?
+        if !a.is_empty() {
+            if !out.is_empty() { out.push(" ") }
+            out.push(a)
+        }
+        j = t.nodes[j].end
+    }
+    out
+}
+
+priv fn citation(mut c: Conv, t: Walker, i: u64) -> str fails { docling.Error } {
+    let n = t.nodes[i]
+    let key = argument(mut c,t,n.last)?
+    if key.is_empty() { return "" }
+    let notes: Vec<str> = []
+    let j = i+1
+    while j < n.last {
+        if t.nodes[j].k == .Group && t.s.byte(t.nodes[j].start) == '[' { notes.push(argument(mut c,t,j)?) }
+        j = t.nodes[j].end
+    }
+    let out = "["
+    if notes.len() > 1 && !notes[0].is_empty() { out.push(notes[0]); out.push(" ") }
+    out.push(key)
+    if !notes.is_empty() && !notes[notes.len()-1].is_empty() {
+        out.push(", ")
+        out.push(notes[notes.len()-1])
+    }
+    out.push("]")
+    out
+}
+
+priv fn accent(mut c: Conv, t: Walker, i: u64) -> str fails { docling.Error } {
+    let key = name(t,i)
+    let id = t.nodes[i].last
+    if id == 0 && accent_mark(key).is_empty() { return "" }
+    let (base,resolved) = accent_base(mut c,t,id)?
+    if !resolved { return base }
+    if base.is_empty() && (key == "~" || key == "^") { return key.to_owned() }
+    let out = ""
+    let j: u64 = 0
+    let mark = accent_mark(key)
+    while j < base.len() {
+        let end = j+docling.text.char_len(base,j)
+        let b = base[j..end]
+        let pair = if b == "ı" { "i" } else if b == "ȷ" { "j" } else { b.clone() }
+        pair.push(mark)
+        let joined = composed(pair)
+        if joined.is_empty() { out.push(pair) } else { out.push(joined) }
+        j = end
+    }
+    out
+}
+
+priv fn parsed_expansion(mut c: Conv, id: u64, value: str) -> str fails { docling.Error } {
+    if c.exhausted || c.defs.items[id].active || c.depth >= 90 { return value.clone() }
+    c.defs.items[id].active = c.defs.items[id].count == 0
+    let nested = parse(value.clone(),[])?
+    let text = plain(mut c,nested,1,nested.nodes.len(),c.defs.items[id].count == 0)?
+    c.defs.items[id].active = false
+    text
+}
+
+/// Pylatexenc's text conversion is used for nested macro arguments. At top
+/// level citations, line breaks and structural macros instead have document semantics.
+priv fn macro_text(mut c: Conv, t: Walker, i: u64, inline: bool) -> str fails { docling.Error } {
+    let n = t.nodes[i]
+    let key = name(t,i)
+    if key == " " && !inline { return "" }
+    if is_macros_accents(key) { return accent(mut c,t,i)? }
+    let literal = symbol(key)
+    if !literal.is_empty() { return literal }
+    if is_macros_color_inline(key) && t.nodes[n.last].k != .Group { return "" }
+    if is_macros_text_formatting(key) || is_macros_text_style(key) || is_macros_color_inline(key) || key == "url" {
+        return argument(mut c,t,n.last)?
+    }
+    if is_macros_citation(key) {
+        if inline { return citation(mut c,t,i)? }
+        if !is_macros_citation_variants(key) { return raw(t,i).to_owned() }
+        let text = argument(mut c,t,n.last)?
+        if text.is_empty() { return "" }
+        return "[$text]"
+    }
+    if key == "href" {
+        let url = inner(t,arg(t,i,1)).trim()
+        let text = argument(mut c,t,n.last)?
+        if url.is_empty() { return text }
+        if text.is_empty() { return url }
+        return "[$text]($url)"
+    }
+    if key == "item" {
+        let term = argument(mut c,t,arg(t,i,0))?
+        if term == "–" || term == "—" || term.is_empty() { return "" }
+        return "$term: "
+    }
+    let field = glossary_field(key)
+    if !field.is_empty() {
+        let id = argument(mut c,t,n.last)?
+        charge(mut c,c.glossary.len())?
+        let result = lookup_glossary(c,key,id,field)
+        charge(mut c,result.len())?
+        return result
+    }
+    if is_macros_spacing(key) || is_macros_ignored(key) { return "" }
+    all_args(mut c,t,i)?
+}
+
+priv fn plain(mut c: Conv, t: Walker, start: u64, end: u64, expansion: bool) -> str fails { docling.Error } {
+    if c.depth >= 100 { fail limit() }
+    c.depth += 1
+    let out = ""
+    let i = start
+    while i < end {
+        let n = t.nodes[i]
+        let next = n.end
+        if n.k == .Chars || (expansion && n.k == .Special) { out.push(raw(t,i)) }
+        else if n.k == .Special { out.push(special_text(raw(t,i))) }
+        else if n.k == .Group || n.k == .Environment {
+            let key = name(t,i)
+            if n.k == .Environment && (key == "align" || key == "gather" || key == "equation") { out.push(raw(t,i)) }
+            else { out.push(plain(mut c,t,n.body,n.end,expansion)?) }
+        } else if n.k == .Inline || n.k == .Display { let formula = expand_math(mut c,raw(t,i).to_owned())?; out.push(formula) }
+        else if n.k == .Macro {
+            let key = name(t,i)
+            if custom(c,key) is .Some(id) {
+                let call = invocation(mut c,t,i,end,id)?
+                next = call.next
+                out.push(parsed_expansion(mut c,id,call.value)?)
+                out.push(call.tail)
+            } else {
+                let piece = macro_text(mut c,t,i,false)?
+                if expansion && piece.is_empty() && !is_macros_spacing(key) && !is_macros_ignored(key) { out.push(raw(t,i)) }
+                else { out.push(piece) }
+            }
+        }
+        i = next
+        if out.len() > 33554432 { fail limit() }
+    }
+    c.depth -= 1
+    let normalized = normalize(out,true)
+    if expansion { normalized } else { strip(normalized).to_owned() }
+}

@@ -1,0 +1,378 @@
+/// Paragraphs: what kind each one is, and the items it becomes.
+namespace docling.docx
+
+fn Conv.style_of(c: Conv, d: docling.xml.Dom, p: u32) -> u32 {
+    let ppr = d.child(p, c.t.ppr)
+    if ppr == docling.xml.NONE { return c.styles.default_paragraph }
+    c.styles.pick(d.child_attr(ppr, c.t.pstyle, c.t.val), PARAGRAPH)
+}
+
+fn Conv.around(c: Conv, d: docling.xml.Dom, p: u32, style: u32) -> Around {
+    let a = Around { style, mark_bold: mark_is_bold(d, c.t, p), style_bold: false, style_vanish: UNSET, show_all: !c.hides }
+    if style != NONE {
+        a.style_bold = c.styles.items[style.to_u64()].bold
+        a.style_vanish = c.styles.items[style.to_u64()].vanish
+    }
+    if c.hides && c.is_hidden(d, p, a.style_vanish) { a.show_all = true }
+    a
+}
+
+/// Whether all text of a paragraph is hidden. An equation counts as visible.
+fn Conv.is_hidden(c: Conv, d: docling.xml.Dom, p: u32, style_vanish: u8) -> bool {
+    if !c.hides { return false }
+    let any = false
+    for i in p + 1..d.end(p) {
+        let n = d.name(i)
+        if n == c.t.math { return false }
+        if n == c.t.r && d.child(i, c.t.t) != docling.xml.NONE {
+            if !run_hidden(d, c.t, c.styles, i, style_vanish) { return false }
+            any = true
+        }
+    }
+    any
+}
+
+/// The outline level of the paragraph itself (1 is the highest), or `NO`.
+priv fn outline_of(d: docling.xml.Dom, t: Tags, p: u32) -> i64 {
+    let ppr = d.child(p, t.ppr)
+    if ppr == docling.xml.NONE { return NO }
+    let n = parse_int(d.child_attr(ppr, t.outline, t.val) ?? "")
+    if n == NO { NO } else { n + 1 }
+}
+
+/// Upstream's `_get_label_and_level`.
+priv fn Conv.label_of(c: Conv, x: Part, p: u32, a: Around) -> Label {
+    if a.style == NONE { return Label { plain: true } }
+    let s = c.styles.items[a.style.to_u64()]
+    if s.fixed { return s.label }
+    let outline = outline_of(x.dom, c.t, p)
+    if outline == NO { outline = s.outline }
+    if outline != NO && (outline < 1 || outline > 9) { outline = NO }
+    if s.is_heading { return if outline != NO { heading(outline) } else { s.heading_label } }
+    if s.code || c.is_code_by_font(x.dom, p, s) { return Label { code: true } }
+    if outline != NO && !s.title_like { return heading(outline) }
+    s.label
+}
+
+/// Text in a monospaced font that also looks like code.
+priv fn Conv.is_code_by_font(c: Conv, d: docling.xml.Dom, p: u32, s: Style) -> bool {
+    if c.layer == docling.doc.Layer.Furniture || s.never_code { return false }
+    // Upstream checks the font last. It is the cheapest test, and it fails for almost all paragraphs.
+    let mono: u64 = 0
+    let total: u64 = 0
+    let run = std.bytes.Bytes.new()
+    for i in p + 1..d.end(p) {
+        if d.name(i) != c.t.r { continue }
+        let font: Font = .Unset
+        let rpr = d.child(i, c.t.rpr)
+        if rpr != docling.xml.NONE { font = font_kind(d.child_attr(rpr, c.t.fonts, c.t.ascii)) }
+        if font == Font.Unset { font = s.font }
+        run.clear()
+        push_run(mut run, d, c.t, i, false)
+        let n = docling.text.count_chars(docling.text.strip(run))
+        total += n
+        if font == Font.Mono { mono += n }
+    }
+    if total == 0 || mono.to_f64() / total.to_f64() < 0.9 { return false }
+    run.clear()
+    push_plain(mut run, d, c.t, p)
+    let text = docling.text.strip(run)
+    if text.len() == 0 || is_caption_line(text) { return false }
+    let looks = has_code_character(text) || docling.language.has_call(text) || docling.language.has_block_header(text)
+        || docling.language.detect(text, "").len() > 0
+    if !looks {
+        let after_code = c.is_label(c.last_child(c.lists.parent(c.lists.level() - 1)), .Code)
+        if !after_code || docling.text.space_len(run, 0) == 0 { return false }
+    }
+    let (numid, ilvl) = c.numbering_of(d, p, c.style_of(d, p))
+    if numid != NO && numid != 0 && ilvl != NO { return false }
+    !d.inside(p, c.t.tc)
+}
+
+/// `^(figure|table|listing)\s+\d`
+priv fn is_caption_line(s: [u8]) -> bool {
+    for w in ["figure", "table", "listing"] {
+        if !docling.language.has(s, 0, w) { continue }
+        let i = w.len()
+        while docling.text.space_len(s, i) > 0 { i += docling.text.space_len(s, i) }
+        return i > w.len() && i < s.len() && docling.unicode.is_decimal(docling.text.char_at(s, i))
+    }
+    false
+}
+
+priv fn has_code_character(s: [u8]) -> bool {
+    for ch in s { if ch == '{' || ch == '}' || ch == '=' || ch == '<' || ch == '>' { return true } }
+    false
+}
+
+/// Convert a paragraph. The items it makes go to `refs`.
+fn Conv.paragraph(mut c: Conv, x: Part, p: u32, skip_empty: bool, mut refs: Vec<u32>) {
+    let style = c.style_of(x.dom, p)
+    let a = c.around(x.dom, p, style)
+    if c.layer != docling.doc.Layer.Invisible && c.is_hidden(x.dom, p, a.style_vanish) {
+        let layer = c.layer
+        c.layer_around = .Some(layer)
+        c.layer = .Invisible
+        c.visible_paragraph(x, p, a, skip_empty, mut refs)
+        c.layer = layer
+        c.layer_around = .None
+        return
+    }
+    c.visible_paragraph(x, p, a, skip_empty, mut refs)
+}
+
+priv fn Conv.visible_paragraph(mut c: Conv, x: Part, p: u32, a: Around, skip_empty: bool, mut refs: Vec<u32>) {
+    let w = std.mem.replace(mut c.para, Para.new())
+    w.clear()
+    c.read_runs(mut w, x, p, a, true)
+    w.merge()
+    let mask = c.scan(x.dom, p)
+    if mask & HAS_MATH != 0 { c.read_equations(mut w, x.dom, p) }
+    let base = refs.len()
+    if c.add_paragraph(mut w, x, p, a, mask, skip_empty, mut refs) && mask & HAS_COMMENT != 0 && refs.len() > base {
+        c.note_comments(x.dom, p, refs.view_of()[base..])
+    }
+    c.para = move w
+}
+
+/// Returns false for the paragraphs whose items upstream does not link to comments.
+priv fn Conv.add_paragraph(mut c: Conv, mut w: Para, x: Part, p: u32, a: Around, mask: u32, skip_empty: bool, mut refs: Vec<u32>) -> bool {
+    let checkbox: Option<bool> = if mask & HAS_CHECKBOX != 0 { .Some(is_checked(x.dom, c.t, p)) } else { .None }
+    let label = c.label_of(x, p, a)
+    let empty = docling.text.strip_start(w.text()) == w.text().len()
+    if empty && label.heading { return false }
+    let (numid, ilvl) = c.numbering_of(x.dom, p, a.style)
+    // The list as the file states it; the number 0 means "no list".
+    let raw_numid = numid
+    if numid == 0 { numid = NO }
+    if c.number_caption(mut w, numid, ilvl, label) {
+        numid = NO
+        ilvl = NO
+    }
+    if numid != NO && ilvl != NO && !label.title && !label.heading_exact && !label.code {
+        let visible = c.num_level(numid, ilvl).fmt.is_visible()
+        let left = c.list_indent(x.dom, p, a.style, numid, ilvl)
+        c.list_item(w, numid, ilvl, left, visible, mut refs)
+        c.lists.prev_numid = numid
+        c.lists.prev_ilvl = ilvl
+        return false
+    }
+    if c.lists.prev_numid != NO && !label.title && !label.heading_exact && (numid == NO || label.code) { c.leave_list(empty) }
+
+    if label.title {
+        c.lists.close(0)
+        c.lists.base = NO
+        let id = c.add_text(.Title, docling.text.strip(w.text()), NONE)
+        c.lists.set(0, id)
+        refs.push(id)
+    } else if label.heading {
+        c.lists.base = NO
+        let numbered = raw_numid != NO && c.num_level(raw_numid, if ilvl == NO { 0 } else { ilvl }).fmt.is_visible()
+        c.add_heading(w, label.level, numbered, numid, ilvl, mut refs)
+    } else if w.eqs.len() > 0 {
+        c.add_formulas(w, mut refs)
+    } else if label.code && checkbox is .None {
+        c.add_code(w, empty, mut refs)
+    } else {
+        if !empty { c.lists.forget() }
+        c.add_body(mut w, checkbox, skip_empty, mut refs)
+    }
+    c.lists.prev_numid = numid
+    c.lists.prev_ilvl = ilvl
+    true
+}
+
+/// Text that is no list item ends the list. If the text is empty, the list may go on after it.
+priv fn Conv.leave_list(mut c: Conv, empty: bool) {
+    c.last_numid = c.outer_numid()
+    let nested = std.mem.replace(mut c.lists.nested, [])
+    if !empty {
+        c.lists.forget()
+    } else if c.lists.base != NO {
+        let g = c.lists.parent(c.lists.base)
+        if c.is_label(g, .List) {
+            c.lists.group = g
+            c.lists.group_numid = c.last_numid
+            c.lists.group_parent = c.lists.parent(c.lists.base - 1)
+            c.lists.cached = .Some(Cached {
+                parents: c.lists.parents.clone(), base: c.lists.base, base_ilvl: c.lists.base_ilvl, nested,
+                last_left: c.lists.last_left, prev_numid: c.lists.prev_numid, prev_ilvl: c.lists.prev_ilvl,
+            })
+        }
+    }
+    c.close_list()
+}
+
+/// Whether the first check box below `p` is ticked.
+priv fn is_checked(d: docling.xml.Dom, t: Tags, p: u32) -> bool {
+    let b = d.find(p, t.checkbox)
+    if b == docling.xml.NONE { return false }
+    let v = d.find(b, t.checked)
+    v != docling.xml.NONE && std.bytes.eq(d.attr(v, t.w14_val) ?? "", "1")
+}
+
+priv const BOXES: [str; 7] = ["☐", "☑", "☒", "□", "■", "▪", "▫"]
+
+priv fn Conv.add_body(mut c: Conv, mut w: Para, checkbox: Option<bool>, skip_empty: bool, mut refs: Vec<u32>) {
+    let label: docling.doc.Label = .Text
+    if checkbox is .Some(on) {
+        label = if on { .CheckboxSelected } else { .CheckboxUnselected }
+        if w.parts.len() > 0 {
+            // The box is drawn as a character in front of the text.
+            let first = w.parts[0]
+            let s = first
+            s.from += docling.text.strip_start(w.seg(s)).to_u32()
+            for b in BOXES {
+                if w.seg(s).starts_with(b) {
+                    s.from += b.len().to_u32()
+                    s.from += docling.text.strip_start(w.seg(s)).to_u32()
+                    break
+                }
+            }
+            w.parts[0] = s
+            w.trim()
+            if w.parts.len() == 0 { w.parts.push(Seg { from: 0, to: 0, fmt: first.fmt, href: first.href }) }
+        }
+    }
+    let any = false
+    for s in w.parts { if docling.text.strip_start(w.seg(s)) < (s.to - s.from).to_u64() { any = true } }
+    if skip_empty && !any { return }
+    let parent = c.lists.parent(c.lists.level() - 1)
+    if w.parts.len() > 1 { parent = c.add_group(.Inline, "group", parent) }
+    for s in w.parts { refs.push(c.add_seg(w, s, label, parent)) }
+}
+
+/// Code paragraphs in a row become one item.
+priv fn Conv.add_code(mut c: Conv, w: Para, empty: bool, mut refs: Vec<u32>) {
+    let parent = c.lists.parent(c.lists.level() - 1)
+    let code = w.buf.view_range(0, docling.text.strip_end(w.text()))
+    let last = c.last_child(parent)
+    let joins = !c.force_code && c.is_label(last, .Code) && c.doc.nodes[last.to_u64()].layer == c.layer
+        && c.doc.nodes[last.to_u64()].ord + 1 == c.doc.count(.Text)
+    if joins {
+        if code.len() > 0 {
+            c.doc.extend_text(last, c.blank_code_lines + 1, code)
+            c.blank_code_lines = 0
+            if !c.doc.nodes[last.to_u64()].lang.is_some() { c.detect_language(last) }
+        } else {
+            c.blank_code_lines += 1
+        }
+        refs.push(last)
+        c.force_code = false
+    } else if !empty {
+        c.blank_code_lines = 0
+        let id = c.doc.code(code, "", or_body(parent))
+        c.doc.set_layer(id, c.layer)
+        c.detect_language(id)
+        refs.push(id)
+        c.force_code = false
+    }
+}
+
+priv fn Conv.detect_language(mut c: Conv, id: u32) {
+    let name = docling.language.detect(c.doc.get(c.doc.nodes[id.to_u64()].text), "")
+    if name.len() > 0 {
+        let s = c.doc.put(name)
+        c.doc.nodes[id.to_u64()].lang = s
+    }
+}
+
+priv fn Conv.add_heading(mut c: Conv, w: Para, label_level: i64, numbered: bool, numid: i64, ilvl: i64, mut refs: Vec<u32>) {
+    let open = c.lists.level()
+    let current = c.level
+    let add_level: i64 = 1
+    if label_level != NO {
+        if label_level > open {
+            // Upstream fills skipped levels with groups, always in the body layer.
+            for i in open..label_level {
+                let g = c.doc.group(.Section, "header-$i", or_body(c.lists.parent(i - 1)))
+                refs.push(g)
+                c.lists.set(i, g)
+            }
+        } else if label_level < open {
+            c.lists.close(label_level)
+        }
+        current = std.num.clamp(label_level, 1, 9)
+        add_level = current
+    }
+    let text = std.bytes.Bytes.new()
+    let plain = docling.text.strip(w.text())
+    if numbered { c.number_heading(mut text, add_level, numid, ilvl, plain) } else { text.push_bytes(plain) }
+    let parent = c.lists.parent(current - 1)
+    let has_math = w.eqs.len() > 0
+    let id = c.doc.heading(if has_math { "" } else { text.view_of() }, add_level.to_u32(), or_body(parent))
+    c.doc.set_layer(id, c.layer)
+    c.lists.set(current, id)
+    refs.push(id)
+    if has_math {
+        let inline = c.add_group(.Inline, "group", id)
+        refs.push(inline)
+        c.add_equations(w, text, inline, mut refs)
+    }
+}
+
+/// Append the number of a heading and its text.
+priv fn Conv.number_heading(mut c: Conv, mut out: std.bytes.Bytes, level: i64, numid: i64, ilvl: i64, text: [u8]) {
+    let at = level.to_u64()
+    c.headings[at] = if c.headings[at] < 0 { 1 } else { c.headings[at] + 1 }
+    let k = at + 1
+    while k < c.headings.len() && c.headings[k] >= 0 {
+        c.headings[k] = 0
+        k += 1
+    }
+    // The first level that takes part in the number.
+    let top = at
+    while top > 0 && c.headings[top - 1] >= 0 {
+        top -= 1
+        if c.headings[top] == 0 { c.headings[top] = 1 }
+    }
+    if numid != NO {
+        let own = if ilvl == NO { 0 } else { ilvl }
+        c.restart_lists(numid, own, c.headings[at])
+        let marker = std.bytes.Bytes.new()
+        if c.push_heading_marker(mut marker, numid, own) {
+            let whole = std.bytes.Bytes.new()
+            whole.push_bytes(docling.text.strip(marker))
+            whole.push_byte(' ')
+            whole.push_bytes(text)
+            out.push_bytes(docling.text.strip(whole))
+            return
+        }
+    }
+    for i in top..at + 1 {
+        if i > top { out.push_byte('.') }
+        out.push_i64(c.headings[i])
+    }
+    out.push_byte(' ')
+    out.push_bytes(text)
+}
+
+/// A numbered heading counts for its list, and restarts the levels below it whose pattern shows its
+/// number.
+priv fn Conv.restart_lists(mut c: Conv, numid: i64, ilvl: i64, count: i64) {
+    let at = c.nums.at(numid)
+    set_counter(mut c.nums.nums[at].counters, ilvl, count)
+    for i in 0..c.nums.nums[at].counters.len() {
+        let below = c.nums.nums[at].counters[i].ilvl
+        if below <= ilvl { continue }
+        let l = c.num_level(numid, below)
+        if shows_level(c.nums.text_of(c.t, l), ilvl + 1) { c.nums.nums[at].counters[i].n = 0 }
+    }
+    c.nums.nums[at].started = true
+    c.nums.nums[at].headings.retain({ h => h.ilvl < ilvl })
+    set_counter(mut c.nums.nums[at].headings, ilvl, count)
+}
+
+/// Whether a pattern has the placeholder `%n`.
+priv fn shows_level(s: [u8], n: i64) -> bool {
+    let what = std.bytes.Bytes.new()
+    what.push_byte('%')
+    what.push_i64(n)
+    let i = docling.text.find(s, 0, what)
+    while i < s.len() {
+        let e = i + what.len()
+        if e >= s.len() || !std.text.is_ascii_digit(s[e]) { return true }
+        i = docling.text.find(s, e, what)
+    }
+    false
+}

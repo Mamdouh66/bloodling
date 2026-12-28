@@ -1,0 +1,358 @@
+// SPDX-FileCopyrightText: The Docling Contributors
+// SPDX-FileCopyrightText: 2015-2019 Philippe Faist (pylatexenc)
+// SPDX-License-Identifier: MIT
+namespace docling.latex
+
+/// Nodes are in preorder. Arguments, including empty optional slots, precede
+/// the body. A whole subtree can be skipped by jumping to end.
+@derive(Copy, Eq)
+priv enum Kind { Chars, Comment, Macro, Group, Environment, Special, Inline, Display, Absent }
+
+@derive(Copy)
+priv struct Node {
+    k: Kind
+    start: u64
+    stop: u64 = 0
+    lo: u64 = 0
+    hi: u64 = 0
+    body: u64 = 0
+    end: u64 = 0
+    last: u64 = 0
+}
+
+priv struct Walker {
+    s: str
+    nodes: Vec<Node> = []
+    recovery: u64 = 134217728
+    failed: Vec<bool> = []
+    closed: bool = false
+}
+
+fn raw(t: Walker, i: u64) -> view str {
+    let n = t.nodes[i]
+    t.s[n.start..n.stop]
+}
+
+fn name(t: Walker, i: u64) -> view str {
+    let n = t.nodes[i]
+    t.s[n.lo..n.hi]
+}
+
+fn inner(t: Walker, i: u64) -> view str {
+    let n = t.nodes[i]
+    if n.k == .Group { return t.s[n.lo..n.hi] }
+    raw(t,i)
+}
+
+fn arg(t: Walker, i: u64, index: u64) -> u64 {
+    let j = i + 1
+    for _ in 0..index {
+        if j >= t.nodes[i].body { return 0 }
+        j = t.nodes[j].end
+    }
+    if j < t.nodes[i].body { j } else { 0 }
+}
+
+priv fn alpha(c: u8) -> bool { (c | 32) >= 'a' && (c | 32) <= 'z' }
+priv fn letter(s: [u8], i: u64) -> bool {
+    if i >= s.len() { return false }
+    if s[i] < 128 { return alpha(s[i]) }
+    docling.unicode.is_alnum(docling.text.char_at(s, i))
+}
+
+priv fn word_end(s: [u8], start: u64) -> u64 {
+    let i = start
+    while letter(s, i) { i += docling.text.char_len(s, i) }
+    i
+}
+
+priv fn space(s: [u8], i: u64) -> bool {
+    i < s.len() && docling.text.is_space(docling.text.char_at(s, i))
+}
+
+priv fn skip(s: [u8], from: u64) -> u64 {
+    from + docling.text.strip_start(s[from..])
+}
+
+priv fn post(s: [u8], from: u64) -> u64 {
+    let i = from
+    while space(s, i) {
+        if s[i] == 10 && i+1 < s.len() && s[i+1] == 10 { break }
+        i += docling.text.char_len(s, i)
+    }
+    i
+}
+
+priv fn special(s: [u8], i: u64) -> u64 {
+    let c = s[i]
+    if c == '&' || c == '~' { return 1 }
+    if i+1 >= s.len() { return 0 }
+    let d = s[i+1]
+    if c == '-' && d == '-' {
+        if i+2 < s.len() && s[i+2] == '-' { return 3 }
+        return 2
+    }
+    if (c == 39 && d == 39) || ((c == 96 || c == '!' || c == '?') && d == 96) { return 2 }
+    0
+}
+
+priv fn comment_end(s: [u8], start: u64) -> u64 {
+    let i = s.find_byte2(start, s.len(), 10, 13)
+    if i == s.len() || (i+1 < s.len() && (s[i+1] == 10 || s[i+1] == 13)) { return i }
+    skip(s, i+1)
+}
+
+priv fn token_end(s: [u8], i: u64) -> u64 {
+    if i >= s.len() { return i }
+    if s[i] != 92 || i+1 == s.len() { return i + docling.text.char_len(s,i) }
+    if letter(s, i+1) { return post(s, word_end(s,i+1)) }
+    i+1 + docling.text.char_len(s,i+1)
+}
+
+fn Walker.leaf(mut t: Walker, k: Kind, start: u64, stop: u64) {
+    let end = t.nodes.len() + 1
+    t.nodes.push(Node { k, start, stop, lo: start, hi: stop, end, body: end })
+}
+
+fn Walker.group(mut t: Walker, at: u64, depth: u32, close: u8, zeros: Vec<str>) -> u64 fails { docling.Error } {
+    let id = t.nodes.len()
+    t.leaf(.Group, at, at+1)
+    let stop = t.sequence(at+1, depth+1, close, "", "", zeros)?
+    let hi = if t.closed && stop > at+1 { stop-1 } else { stop }
+    let end = t.nodes.len()
+    t.nodes[id] = Node { k: .Group, start: at, stop, lo: at+1, hi, body: id+1, end }
+    stop
+}
+
+/// Mandatory arguments can also be a single, unexpanded control sequence or character.
+fn Walker.arguments(mut t: Walker, spec: str, start: u64, depth: u32, name: str, zeros: Vec<str>) -> (u64,u64) fails { docling.Error } {
+    let p = start
+    let last: u64 = 0
+    for a in 0..spec.len() {
+        let kind = spec.byte(a)
+        let s: [u8] = t.s
+        let j = skip(s,p)
+        if name == "cmidrule" && j < s.len() && s[j] == '(' {
+            let r = s.find_byte(j, std.num.min(s.len(),j+32), ')')
+            if r < s.len() && s[r] == ')' { p = r+1; j = skip(s,p) }
+        }
+        last = t.nodes.len()
+        if kind == '{' {
+            while j < s.len() && s[j] == '%' { j = skip(s,comment_end(s,j)) }
+            if j >= s.len() { t.leaf(.Absent,p,p); continue }
+            if s[j] == '}' { t.leaf(.Chars,j,j); p = j; continue }
+            if j > p+1 && docling.text.find(s[p..j],0,"\n\n") < j-p {
+                let at = p+docling.text.find(s[p..j],0,"\n\n")
+                t.leaf(.Chars,at,at+2)
+                p = at+2
+                continue
+            }
+            if s[j] == '{' { p = t.group(j,depth,'}',zeros)?; continue }
+            p = token_end(s,j)
+            if s[j] == 92 {
+                let hi = if letter(s,j+1) { word_end(s,j+1) } else { p }
+                if t.s[j+1..hi] == "end" { p = j; t.leaf(.Chars,j,j); continue }
+                t.leaf(.Macro,j,p)
+                t.nodes[last].lo = j+1
+                t.nodes[last].hi = hi
+            } else { t.leaf(.Chars,j,p) }
+        } else if j < s.len() && kind == '*' && s[j] == '*' {
+            t.leaf(.Chars,j,j+1)
+            p = j+1
+        } else if j < s.len() && kind == '[' && s[j] == '[' && (name != "\\" || j == p) {
+            p = t.group(j,depth,']',zeros)?
+        } else { t.leaf(.Absent,p,p) }
+    }
+    (p,last)
+}
+
+priv fn env_end(s: [u8], start: u64) -> u64 {
+    let i = start
+    while i < s.len() {
+        let c = s[i]
+        if c == '}' { return i }
+        if c >= 128 && letter(s,i) { i += docling.text.char_len(s,i); continue }
+        if !(alpha(c) || (c >= '0' && c <= '9') || c == '*' || c == '.' || c == ' ' || c == '-' || c == '_') { break }
+        i += 1
+    }
+    start
+}
+
+fn Walker.environment(mut t: Walker, at: u64, lo: u64, hi: u64, depth: u32, zeros: Vec<str>) -> u64 fails { docling.Error } {
+    let id = t.nodes.len()
+    t.leaf(.Environment,at,hi+1)
+    let name = t.s[lo..hi].clone()
+    let stop = hi+1
+    let last: u64 = 0
+    let body = id+1
+    if name == "verbatim" {
+        let end = docling.text.find(t.s,stop,"\\end{verbatim}")
+        if end < t.s.len() { stop = end+14 } else { stop = end }
+    } else {
+        let (p,arg) = t.arguments(environment_spec(name),stop,depth,name,zeros)?
+        last = arg
+        body = t.nodes.len()
+        stop = t.sequence(p,depth+1,0,name,"",zeros)?
+    }
+    let end = t.nodes.len()
+    t.nodes[id] = Node { k: .Environment, start: at, stop, lo, hi, body, end, last }
+    stop
+}
+
+fn Walker.command(mut t: Walker, at: u64, hi: u64, depth: u32, zeros: Vec<str>) -> u64 fails { docling.Error } {
+    let id = t.nodes.len()
+    let name = t.s[at+1..hi].clone()
+    let p = if letter(t.s,at+1) { post(t.s,hi) } else { hi }
+    t.leaf(.Macro,at,p)
+    let last: u64 = 0
+    if name == "let" {
+        let i = skip(t.s,token_end(t.s,skip(t.s,p)))
+        if i < t.s.len() && t.s.byte(i) == '=' { i = skip(t.s,i+1) }
+        p = if i < t.s.len() && t.s.byte(i) == 92 && letter(t.s,i+1) { word_end(t.s,i+1) } else { token_end(t.s,i) }
+    } else if name == "verb" && p < t.s.len() && t.s.byte(p) < 128 {
+        let s: [u8] = t.s
+        let r = s.find_byte(p+1,s.len(),s[p])
+        if r < s.len() {
+            last = t.nodes.len()
+            t.leaf(.Chars,p+1,r)
+            p = r+1
+        }
+    } else {
+        let spec = if name == "cmidrule" { "[{" } else { macro_spec(name) }
+        // A command that ran out of input does so again wherever it is read from:
+        // its arguments only depend on where they start. Without this, n nested
+        // `\newenvironment{x}{\begin{y}}{..}` are read 2^n times, as pylatexenc does.
+        let failed = at < t.failed.len() && t.failed[at]
+        if !spec.is_empty() && !failed && !zeros.contains(name) {
+            let (next,arg) = t.arguments(spec,p,depth,name,zeros)?
+            // On end of stream while looking for a mandatory argument,
+            // LatexWalker resumes just past the control word. Bound repeated
+            // recovery on overlapping, unterminated groups.
+            if spec.ends_with("{") && t.nodes[arg].k == .Absent {
+                let spent = next-p
+                if spent > t.recovery { fail .TooLarge { what: "LaTeX argument recovery" } }
+                t.recovery -= spent
+                if t.failed.is_empty() { t.failed = Vec.filled(t.s.len(),false) }
+                t.failed[at] = true
+                t.nodes.truncate(id+1)
+            } else {
+                p = next
+                last = arg
+            }
+        }
+    }
+    let end = t.nodes.len()
+    t.nodes[id] = Node { k: .Macro, start: at, stop: p, lo: at+1, hi, end, body: end, last }
+    p
+}
+
+fn Walker.sequence(mut t: Walker, from: u64, depth: u32, close: u8, env: str, math: str, zeros: Vec<str>) -> u64 fails { docling.Error } {
+    if depth > 96 { fail .TooLarge { what: "LaTeX nesting" } }
+    let i = from
+    while i < t.s.len() {
+        if t.nodes.len() > 1000000 { fail .TooLarge { what: "LaTeX nodes" } }
+        let s: [u8] = t.s
+        let c = s[i]
+        if close != 0 && c == close { t.closed = true; return i+1 }
+        if c == '}' { i += 1; continue }
+        if c == '{' || (c == '[' && close == ']') {
+            i = t.group(i,depth,if c == '{' { '}' } else { ']' },zeros)?
+            continue
+        }
+        if c == '%' {
+            let next = comment_end(s,i)
+            t.leaf(.Comment,i,next)
+            i = next
+            continue
+        }
+        // A delimiter inside a nested group, environment or math node
+        // is not the closing delimiter of the enclosing expression.
+        if c == 36 || (c == 92 && i+1 < s.len() && (s[i+1] == '(' || s[i+1] == '[' || s[i+1] == ')' || s[i+1] == ']')) {
+            let dollar = c == 36
+            let display = if dollar { math != "$$" && i+1 < s.len() && s[i+1] == 36 }
+                else { s[i+1] == '[' || s[i+1] == ']' }
+            let width: u64 = if !dollar || display { 2 } else { 1 }
+            let token = t.s[i..i+width]
+            if token == math { return i+width }
+            if !dollar && (s[i+1] == ')' || s[i+1] == ']') { i += 2; continue }
+            let term = if dollar { token.clone() } else if display { "\\]" } else { "\\)" }
+            let checkpoint = t.nodes.len()
+            t.leaf(if display { .Display } else { .Inline },i,i+width)
+            let j = t.sequence(i+width,depth+1,0,"",term,zeros)?
+            let end = t.nodes.len()
+            t.nodes[checkpoint].end = end
+            t.nodes[checkpoint].stop = j
+            t.nodes[checkpoint].hi = j
+            i = j
+            continue
+        }
+        if c == 92 {
+            if i+1 == s.len() { t.closed = false; return s.len() }
+            let hi = if letter(s,i+1) { word_end(s,i+1) } else { i+1+docling.text.char_len(s,i+1) }
+            let name = t.s[i+1..hi]
+            if name == "begin" || name == "end" {
+                let j = skip(s,hi)
+                if j < s.len() && s[j] == '{' {
+                    let r = env_end(s,j+1)
+                    if r > j+1 {
+                        if name == "begin" { i = t.environment(i,j+1,r,depth,zeros)? }
+                        else if env == t.s[j+1..r] { return r+1 }
+                        else { i = r+1 }
+                        continue
+                    }
+                }
+                t.leaf(.Chars,i,hi)
+                i = hi
+                continue
+            }
+            i = t.command(i,hi,depth,zeros)?
+            continue
+        }
+        let length = special(s,i)
+        if length > 0 {
+            t.leaf(.Special,i,i+length)
+            i += length
+            continue
+        }
+        let start = i
+        i += 1
+        while i < s.len() {
+            let b = s[i]
+            if b == 92 || b == 36 || b == '{' || b == '}' || b == '%' || (close != 0 && b == close) || (close == ']' && b == '[') || special(s,i) > 0 { break }
+            i += 1
+        }
+        t.leaf(.Chars,start,i)
+    }
+    t.closed = false
+    i
+}
+
+priv fn parse(move s: str, zeros: Vec<str>) -> Walker fails { docling.Error } {
+    let t = Walker { s }
+    t.leaf(.Absent,0,0)
+    let _ = t.sequence(0,0,0,"","",zeros)?
+    t
+}
+
+/// Copy a complete node with its original argument boundaries. Concatenating
+/// and reparsing these fragments would let a control word consume text from
+/// the next fragment after an ignored rule or at an included file boundary.
+priv fn copy_subtree(mut joined: Walker, t: Walker, i: u64) fails { docling.Error } {
+    if joined.nodes.is_empty() { joined.leaf(.Absent,0,0) }
+    let n = t.nodes[i]
+    let base = joined.nodes.len()
+    let offset = joined.s.len()
+    if base+n.end-i > 1000000 { fail limit() }
+    joined.s.push(raw(t,i))
+    for k in i..n.end {
+        let x = t.nodes[k]
+        x.start = offset+(x.start-n.start)
+        x.stop = offset+(x.stop-n.start)
+        x.lo = offset+(x.lo-n.start)
+        x.hi = offset+(x.hi-n.start)
+        x.end = base+(x.end-i)
+        x.body = base+(x.body-i)
+        if x.last != 0 { x.last = base+(x.last-i) }
+        joined.nodes.push(x)
+    }
+}

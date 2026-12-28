@@ -1,0 +1,83 @@
+/// LaTeX equations to MathML: a port of latex2mathml (MIT license, Copyright (c) 2016 Ronie Martinez).
+///
+/// `lex.blood` makes tokens, `tree.blood` and `macros.blood` a syntax tree, `convert.blood` the MathML
+/// elements, and this file writes them.
+namespace docling.mathml
+
+/// Longer equations are not converted.
+priv const MAX_LATEX: u64 = 100_000
+
+/// Append `latex` as a `<math>` element, with its source as an annotation. Returns false, with `out`
+/// unchanged, if it cannot be converted.
+pub fn push(mut out: std.bytes.Bytes, latex: [u8], inline: bool) -> bool {
+    if latex.len() > MAX_LATEX { return false }
+    let m = match try convert(latex, inline) { .Ok(m) => m, .Err(_) => return false }
+    m.write(mut out, 0)
+    // The annotation goes in front of `</math>`, where the element ends.
+    out.truncate(out.len() - 7)
+    out.push_str("<annotation encoding=\"TeX\">")
+    push_text(mut out, latex)
+    out.push_str("</annotation></math>")
+    true
+}
+
+/// Append text for a place between tags.
+priv fn push_text(mut out: std.bytes.Bytes, s: [u8]) {
+    for c in s {
+        if c == '&' { out.push_str("&amp;") } else if c == '<' { out.push_str("&lt;") } else if c == '>' { out.push_str("&gt;") }
+        else { out.push_byte(c) }
+    }
+}
+
+/// Whether `&#x0222B;` starts at `i`. Upstream escapes these and then takes that back.
+priv fn is_reference(s: [u8], i: u64) -> bool {
+    if i + 4 > s.len() || s[i + 1] != '#' || s[i + 2] != 'x' { return false }
+    let k = i + 3
+    while k < s.len() && std.text.is_ascii_hexdigit(s[k]) { k += 1 }
+    k > i + 3 && k < s.len() && s[k] == ';'
+}
+
+priv fn push_reference_text(mut out: std.bytes.Bytes, s: [u8], quotes: bool) {
+    for i in 0..s.len() {
+        let c = s[i]
+        if c == '&' { out.push_str(if is_reference(s, i) { "&" } else { "&amp;" }) }
+        else if c == '<' { out.push_str("&lt;") }
+        else if c == '>' { out.push_str("&gt;") }
+        else if quotes && c == '"' { out.push_str("&quot;") }
+        else if quotes && c == '\r' { out.push_str("&#13;") }
+        else if quotes && c == '\n' { out.push_str("&#10;") }
+        else if quotes && c == '\t' { out.push_str("&#09;") }
+        else { out.push_byte(c) }
+    }
+}
+
+/// Write an element and everything in it.
+fn Math.write(m: Math, mut out: std.bytes.Bytes, id: u32) {
+    let e = m.elements[id.to_u64()]
+    out.push_byte('<')
+    out.push_str(TAGS[e.tag.to_u64()])
+    let a = e.attrs
+    while a != NIL {
+        let x = m.attrs[a.to_u64()]
+        out.push_byte(' ')
+        out.push_bytes(m.get(x.name))
+        out.push_str("=\"")
+        push_reference_text(mut out, m.get(x.value), true)
+        out.push_byte('"')
+        a = x.next
+    }
+    if e.first == NIL && e.text.len == 0 {
+        out.push_str(" />")
+        return
+    }
+    out.push_byte('>')
+    push_reference_text(mut out, m.get(e.text), false)
+    let c = e.first
+    while c != NIL {
+        m.write(mut out, c)
+        c = m.elements[c.to_u64()].next
+    }
+    out.push_str("</")
+    out.push_str(TAGS[e.tag.to_u64()])
+    out.push_byte('>')
+}

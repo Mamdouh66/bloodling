@@ -1,0 +1,343 @@
+/// Elements with the class `form_region`: keys, markers and values that belong together by their ids.
+///
+/// This file has the state and turns fields into items. `form_fields.blood` finds the fields.
+namespace docling.html
+
+/// A value or a loose text of a field.
+@derive(Copy)
+priv struct Part {
+    priv tag: u32
+    /// The place among the elements of the form.
+    priv order: u32
+    priv orig: docling.doc.Span
+    priv text: docling.doc.Span
+    priv label: docling.doc.Label
+    priv fillable: bool = false
+}
+
+/// A key with its marker, values and loose texts. The last two are ranges in `Forms.parts`.
+@derive(Copy)
+priv struct Field {
+    priv key: u32 = NONE
+    priv key_order: u32 = 0
+    priv key_orig: docling.doc.Span = docling.doc.EMPTY
+    priv key_text: docling.doc.Span = docling.doc.EMPTY
+    /// The marker has the label `Marker`, and `NONE` as its tag if there is no marker.
+    priv marker: Part
+    priv values: u32 = 0
+    priv texts: u32 = 0
+    priv end: u32 = 0
+    /// The field is an item already.
+    priv done: bool = false
+}
+
+/// An element whose id stands for a field in the form at hand.
+@derive(Copy)
+priv struct Anchor {
+    priv tag: u32
+    priv form: u32
+    priv next: u32
+}
+
+/// An id that stands for a field. Forms can nest, so an id can have several.
+@derive(Copy)
+priv struct Claim {
+    priv field: u32
+    priv level: u32
+    priv num: u32
+    priv next: u32
+}
+
+/// What the search for the texts around a field knows about an element. The numbers name a field.
+@derive(Copy)
+priv struct Note {
+    priv part: u32 = 0
+    priv label: u32 = 0
+    /// Has a part inside.
+    priv holds: u32 = 0
+    priv scanned: u32 = 0
+    /// The first and last child that is or holds a part.
+    priv low: u32 = NONE
+    priv high: u32 = NONE
+    /// The form that has used the element as a loose text.
+    priv assigned: u32 = 0
+}
+
+priv struct Forms {
+    /// How many forms with fields are open.
+    priv level: u32 = 0
+    priv fields: Vec<Field>
+    priv parts: Vec<Part>
+    /// Elements that `check_text` has used as labels.
+    priv labels: Vec<u32>
+    // The rest is per element, and empty until the first form.
+    /// A number for each different id, or `NONE`.
+    priv num: Vec<u32>
+    /// The place in document order.
+    priv pos: Vec<u32>
+    /// The place among the elements of the form, from 1.
+    priv order: Vec<u32>
+    /// The field that an element is a part of.
+    priv owner: Vec<u32>
+    /// How many elements with a waiting field the element has inside.
+    priv waiting: Vec<u32>
+    priv notes: Vec<Note>
+    priv stamp: u32 = 0
+    /// Heads of lists in `claims`, by id number.
+    priv heads: Vec<u32>
+    priv claims: Vec<Claim>
+    /// Lists by field.
+    priv anchors: Vec<Anchor>
+    priv first_anchor: Vec<u32>
+    /// Id numbers to look for.
+    priv wanted: Vec<bool>
+}
+
+priv fn new_forms() -> Forms {
+    Forms {
+        fields: []
+        parts: []
+        labels: []
+        num: []
+        pos: []
+        order: []
+        owner: []
+        waiting: []
+        notes: []
+        heads: []
+        claims: []
+        anchors: []
+        first_anchor: []
+        wanted: []
+    }
+}
+
+@inline
+priv fn is_pending(f: Forms, id: u32) -> bool { f.waiting[id.to_u64()] > 0 }
+
+/// Whether an element is a part of the field at hand, or the label of one.
+@inline
+priv fn is_part(f: Forms, id: u32) -> bool {
+    let n = f.notes[id.to_u64()]
+    n.part == f.stamp || n.label == f.stamp
+}
+
+/// Number the ids and the elements, once per document.
+priv fn prepare(mut f: Forms, d: Dom) {
+    if f.num.len() > 0 { return }
+    let n = d.nodes.len()
+    f.num = Vec.filled<u32>(n, NONE)
+    f.pos = Vec.filled<u32>(n, 0)
+    f.order = Vec.filled<u32>(n, 0)
+    f.owner = Vec.filled<u32>(n, NONE)
+    f.waiting = Vec.filled<u32>(n, 0)
+    f.notes = Vec.filled<Note>(n, Note {})
+    let at: u32 = 0
+    let k = d.nodes[0].first
+    while k != NONE {
+        at += 1
+        f.pos[k.to_u64()] = at
+        k = following(d, k, 0)
+    }
+    let x = index_by(d, A_ID, NO_TAG)
+    for i in 0..x.ids.len() {
+        let id = attr_text(d, x.ids[i], A_ID)
+        if id.len() == 0 { continue }
+        if i == 0 || !attr_text(d, x.ids[i - 1], A_ID).eq(id) { new_num(mut f) }
+        f.num[x.ids[i].to_u64()] = f.heads.len().to_u32() - 1
+    }
+}
+
+priv fn new_num(mut f: Forms) {
+    f.heads.push(NONE)
+    f.wanted.push(false)
+}
+
+/// Handle a form (`_handle_form_container`).
+priv fn form(mut c: Conv, d: Dom, tag: u32) {
+    let n = d.nodes[tag.to_u64()]
+    let from = c.forms.fields.len()
+    let used: Vec<u32> = []
+    if (n.bits & (S_SEMANTIC | S_INPUT)) != 0 {
+        prepare(mut c.forms, d)
+        find_fields(mut c, d, tag, mut used)
+    }
+    // Without fields, upstream forgets what the search has used up.
+    if c.forms.fields.len() == from { used.clear() }
+    let any = false
+    for i in from..c.forms.fields.len() {
+        let f = c.forms.fields[i]
+        if f.texts == f.values { continue }
+        any = true
+        for p in f.texts..f.end { let t = c.forms.parts[p.to_u64()].tag; c.marks[t.to_u64()] = c.marks[t.to_u64()] | M_USED }
+    }
+    for t in c.forms.labels { c.marks[t.to_u64()] = c.marks[t.to_u64()] | M_USED }
+    c.forms.labels.clear()
+    if any {
+        let under = parent(c)
+        let area = c.doc.add(docling.doc.Node { kind: .FieldRegion, label: .FieldRegion, layer: c.layer }, under)
+        c.added.push(area)
+        open_level(mut c, area)
+        open_fields(mut c.forms, d, tag, from)
+    }
+    // The cells of a table still show their fields as text.
+    if n.tag == T_TABLE {
+        block(mut c, d, tag)
+    } else {
+        hide_ids(mut c, d, tag, used)
+        walk(mut c, d, tag, n.first, NONE, NO_TAG)
+    }
+    if any {
+        close_fields(mut c.forms)
+        close_level(mut c)
+    }
+}
+
+/// Leave out the elements inside `tag` that have one of these ids.
+priv fn hide_ids(mut c: Conv, d: Dom, tag: u32, used: [u32]) {
+    if used.len() == 0 { return }
+    for u in used { c.forms.wanted[u.to_u64()] = true }
+    let k = tag
+    while k != NONE {
+        let num = c.forms.num[k.to_u64()]
+        if num != NONE && c.forms.wanted[num.to_u64()] { c.marks[k.to_u64()] = c.marks[k.to_u64()] | M_USED }
+        k = following(d, k, tag)
+    }
+    for u in used { c.forms.wanted[u.to_u64()] = false }
+}
+
+/// Make the ids of the fields from `from` on stand for them inside `tag`.
+priv fn open_fields(mut f: Forms, d: Dom, tag: u32, from: u64) {
+    f.level += 1
+    while f.first_anchor.len() < f.fields.len() { f.first_anchor.push(NONE) }
+    for i in from..f.fields.len() {
+        let x = f.fields[i]
+        if x.texts == x.values { continue }
+        if x.key != NONE { f.claim(x.key, i.to_u32()) }
+        if x.marker.tag != NONE { f.claim(x.marker.tag, i.to_u32()) }
+        for p in x.values..x.texts {
+            let t = f.parts[p.to_u64()].tag
+            f.claim(t, i.to_u32())
+        }
+    }
+    let k = following(d, tag, tag)
+    while k != NONE {
+        f.waiting[k.to_u64()] = 0
+        k = following(d, k, tag)
+    }
+    k = tag
+    while k != NONE {
+        let num = f.num[k.to_u64()]
+        if num != NONE && f.heads[num.to_u64()] != NONE {
+            let claim = f.claims[f.heads[num.to_u64()].to_u64()]
+            if claim.level == f.level {
+                let next = f.first_anchor[claim.field.to_u64()]
+                f.first_anchor[claim.field.to_u64()] = f.anchors.len().to_u32()
+                f.anchors.push(Anchor { tag: k, form: tag, next })
+                f.count_up(d, k, tag, true)
+            }
+        }
+        k = following(d, k, tag)
+    }
+}
+
+priv fn Forms.claim(mut f: Forms, tag: u32, field: u32) {
+    f.owner[tag.to_u64()] = field
+    let num = f.num[tag.to_u64()]
+    if num == NONE { return }
+    let head = f.heads[num.to_u64()]
+    if head != NONE && f.claims[head.to_u64()].level == f.level {
+        f.claims[head.to_u64()].field = field
+        return
+    }
+    f.heads[num.to_u64()] = f.claims.len().to_u32()
+    f.claims.push(Claim { field, level: f.level, num, next: head })
+}
+
+priv fn close_fields(mut f: Forms) {
+    while f.claims.len() > 0 && f.claims[f.claims.len() - 1].level == f.level {
+        let last = f.claims[f.claims.len() - 1]
+        f.heads[last.num.to_u64()] = last.next
+        f.claims.truncate(f.claims.len() - 1)
+    }
+    f.level -= 1
+}
+
+/// Count an element with a waiting field in everything from it up to the form.
+priv fn Forms.count_up(mut f: Forms, d: Dom, tag: u32, form: u32, up: bool) {
+    let k = tag
+    while k != NONE {
+        let i = k.to_u64()
+        if up { f.waiting[i] += 1 } else if f.waiting[i] > 0 { f.waiting[i] -= 1 }
+        if k == form { return }
+        k = d.nodes[i].parent
+    }
+}
+
+/// Take the field that the id of an element stands for, if it is not an item yet.
+priv fn take_field(mut c: Conv, d: Dom, id: u32) -> u32 {
+    let num = c.forms.num[id.to_u64()]
+    if num == NONE { return NONE }
+    let k = c.forms.heads[num.to_u64()]
+    while k != NONE {
+        let claim = c.forms.claims[k.to_u64()]
+        if !c.forms.fields[claim.field.to_u64()].done {
+            finish_field(mut c.forms, d, claim.field)
+            return claim.field
+        }
+        k = claim.next
+    }
+    NONE
+}
+
+priv fn finish_field(mut f: Forms, d: Dom, field: u32) {
+    f.fields[field.to_u64()].done = true
+    let k = f.first_anchor[field.to_u64()]
+    while k != NONE {
+        let a = f.anchors[k.to_u64()]
+        f.count_up(d, a.tag, a.form, false)
+        k = a.next
+    }
+}
+
+/// Add all the waiting fields with a part inside `id`.
+priv fn add_fields_inside(mut c: Conv, d: Dom, id: u32) {
+    let found: Vec<u32> = []
+    let k = id
+    while k != NONE {
+        let field = c.forms.owner[k.to_u64()]
+        if field != NONE && !c.forms.fields[field.to_u64()].done {
+            finish_field(mut c.forms, d, field)
+            found.push(field)
+        }
+        k = following(d, k, id)
+    }
+    found.sort()
+    for i in 0..found.len() {
+        let f = found[i]
+        add_field(mut c, f)
+    }
+}
+
+/// Add the items of a field, in the order of the document. All of them count as added.
+priv fn add_field(mut c: Conv, field: u32) {
+    let f = c.forms.fields[field.to_u64()]
+    let under = parent(c)
+    let layer = c.layer
+    let item = c.doc.add(docling.doc.Node { kind: .FieldItem, label: .FieldItem, layer }, under)
+    c.added.push(item)
+    let parts: Vec<Part> = []
+    if f.key != NONE && f.key_text.len > 0 {
+        parts.push(Part { tag: f.key, order: f.key_order, orig: f.key_orig, text: f.key_text, label: .FieldKey })
+    }
+    if f.marker.tag != NONE { parts.push(f.marker) }
+    for i in f.values..f.end { parts.push(c.forms.parts[i.to_u64()]) }
+    parts.sort_by(|a, b| a.order.cmp(b.order))
+    for p in parts {
+        let lang = docling.doc.NO_SPAN
+        if p.label is .FieldValue { lang = c.doc.put(if p.fillable { "fillable" } else { "read_only" }) }
+        let orig = if p.orig.len == 0 { p.text } else { p.orig }
+        let id = c.doc.add(docling.doc.Node { kind: .Text, label: p.label, layer, text: p.text, orig, lang }, item)
+        c.added.push(id)
+    }
+}

@@ -1,0 +1,117 @@
+namespace docling.html
+
+/// The document as `level: label: text` lines.
+priv fn outline(s: str) -> str fails { docling.Error, std.Malformed } {
+    let d = convert(s, docling.Info { filename: "test.html", dir: "" })?
+    let all = docling.itxt.write(d, docling.itxt.Options {}).to_str()?
+    let out = ""
+    for line in all.split("\n") {
+        if line.len == 0 || line.starts_with("item-0 ") { continue }
+        if out.len > 0 { out.push("\n") }
+        // A line without a level belongs to the text before it.
+        let at = line.find(" at level ") ?? 0
+        let from = if at > 0 { at + 10 } else { 0 }
+        out.push(line[from..])
+    }
+    out
+}
+
+test "missing end tags" {
+    assert outline("<ul><li>a<li>b<ul><li>c</ul><li>d</ul>")?
+        == "1: list: group list\n2: list_item: a\n2: list_item: b\n3: list: group list\n4: list_item: c\n2: list_item: d"
+    assert outline("<table><tr><td>a<td>b<tr><td>c</table>")? == "1: table with [2x2]"
+    assert outline("<p>a<div>b</div>c</p>")? == "1: text: a\n1: text: b\n1: text: c"
+    assert outline("<b>a<p>b</b>c")? == "1: text: a\n1: text: b\n1: text: c"
+}
+
+test "furniture is what comes before the first heading" {
+    assert outline("<title>t</title><p>a</p><h2>b</h2><p>c</p>")?
+        == "1: section: group header-1\n2: section_header: b\n3: text: c"
+    assert outline("<p>a</p>")? == "1: text: a"
+    assert outline("<footer>a</footer><p>b</p>")? == "1: text: b"
+}
+
+test "spans in tables" {
+    assert outline("<table><tr><td rowspan=2>a<td>b<tr><td>c</table>")? == "1: table with [2x2]"
+    assert outline("<table><tr><th colspan=3>a<tr><td>b</table>")? == "1: table with [2x1]"
+    assert outline("<table><tr><td><b>a</b> c<td>b</table>")?
+        == "1: table with [1x2]\n2: unspecified: group rich_cell_group_1_0_0\n3: inline: group group\n4: text: a \n4: text: c"
+}
+
+test "hidden content" {
+    assert outline("<p hidden>a</p><p style='display:none'>b</p><script>c</script><p>d</p>")? == "1: text: d"
+    assert outline("<template>a</template><details><summary>b</summary>c</details>")?
+        == "1: section: group details\n2: text: b\n2: text: c"
+}
+
+test "lists" {
+    assert outline("<ol start=3><li>a<li value=7>b</ol>")?
+        == "1: list: group ordered list start 3\n2: list_item: a\n2: list_item: b"
+    assert outline("<dl><dt>a<dd>b</dl>")?
+        == "1: list: group description list\n2: list_item: a\n3: list: group descriptions\n4: list_item: b"
+    assert outline("<ul><li><p>a</p><p>b</p></ul>")? == "1: list: group list\n2: list_item: a b"
+}
+
+test "inline" {
+    assert outline("<p>a <b>b</b> <a href='c.html'>d</a></p>")?
+        == "1: inline: group group\n2: text: a \n2: text: b \n2: text: d"
+    assert outline("<p>a<br>b</p>")? == "1: text: a\nb"
+    assert outline("<p>  a\n b </p>")? == "1: text: a b"
+    assert outline("<pre>a\n  b</pre><code>c</code>")? == "1: code: a\n  b\n1: inline: group group\n2: code: c"
+    assert outline("<p>x<sub>1</sub><q>y</q></p>")? == "1: inline: group group\n2: text: x\n2: text: 1\n2: text: \"y\""
+}
+
+test "figures and images" {
+    assert outline("<figure><img src=a alt=b><figcaption>c</figcaption></figure>")?
+        == "1: picture\n2: caption: c\n2: caption: c"
+    assert outline("<img alt=a>")? == "1: picture\n2: caption: a\n2: caption: a"
+}
+
+test "checkboxes and forms" {
+    assert outline("<label><input type=checkbox checked>a</label>")? == "1: checkbox_selected: a\n1: text: a"
+    assert outline("<input id=x type=radio><label for=x>a</label>")? == "1: checkbox_unselected: a\n1: text: a"
+    assert outline("<input type=text value=a>")? == "1: text: a"
+}
+
+test "broken markup" {
+    assert outline("<")? == "1: text: <"
+    assert outline("<a")? == ""
+    assert outline("<p")? == ""
+    assert outline("&#xFFFFFFFF;&bogus;")? == "1: text: �&bogus"
+    assert outline("<![CDATA[a]]>")? == ""
+    assert outline("<!--a")? == ""
+    assert outline("</p>a")? == "1: text: a"
+    assert outline("<p a='b")? == ""
+}
+
+priv fn times(s: str, n: u64) -> str {
+    let out = ""
+    for _ in 0..n { out.push(s) }
+    out
+}
+
+test "nesting has a limit" {
+    let info = docling.Info { filename: "test.html", dir: "" }
+    let _ = convert("${times("<div>", 900)}a", info)?
+    let _ = convert(times("<table><tr><td>a", 300), info)?
+    for s in ["<div>", "<table><tr><td>", "<ul><li>", "<b>", "<details>"] {
+        assert (try convert(times(s, 3000), info)) is .Err(.TooLarge { .. })
+    }
+}
+
+test "big spans and long runs take no time" {
+    let info = docling.Info { filename: "test.html", dir: "" }
+    for s in ["<td colspan=1000 rowspan=65000>a", "<!--", "<a b=\"", "<p>", "&#1", "&amp", "<br>", "<li>", "a<", "<![CDATA["] {
+        let _ = convert("<table><tr>${times(s, 3000)}", info)?
+    }
+}
+
+test "encodings" {
+    let info = docling.Info { filename: "test.html", dir: "" }
+    let text = docling.markdown.write(convert(b"<p>caf\xE9</p>", info)?, docling.markdown.Options {})?
+    assert text.view_of() == b"caf\xC3\xA9"
+    let _ = convert(b"\xFF\xFE<\x00p\x00", info)?
+    let kana = docling.markdown.write(convert(b"<meta charset=shift_jis><p>\x83\x41", info)?, docling.markdown.Options {})?
+    assert kana.view_of() == b"\xE3\x82\xA2"
+    let _ = convert("", info)?
+}

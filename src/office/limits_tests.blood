@@ -1,0 +1,10 @@
+namespace docling.office
+
+test "A shared string repeated by a huge table span is bounded before export" {
+    let d = docling.doc.Doc.new("test")
+    let text = d.put("x".repeat(1024))
+    let cells = [docling.doc.Cell { row: 0, col: 0, row_end: 1000, col_end: 1000,
+        row_span: 1000, col_span: 1000, text }]
+    let _ = d.table(cells, 1000, 1000, docling.doc.BODY)
+    assert (try check_content(d)).is_err()
+}

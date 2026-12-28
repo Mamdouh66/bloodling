@@ -1,0 +1,79 @@
+namespace docling.url
+
+priv fn norm(s: str) -> str fails { std.Malformed } {
+    let b = std.bytes.Bytes.new()
+    normalize(mut b, s)
+    b.to_str()?
+}
+
+priv fn link(s: str) -> str fails { std.Malformed } {
+    let b = std.bytes.Bytes.new()
+    if !hyperlink(mut b, s) { return "<none>" }
+    b.to_str()?
+}
+
+test "urls as pydantic writes them" {
+    assert norm("http://EXAMPLE.com")? == "http://example.com/"
+    assert norm("http://example.com/a b/../c?q=é#ü x")? == "http://example.com/c?q=%C3%A9#%C3%BC%20x"
+    assert norm("mailto:Foo@bar.com")? == "mailto:Foo@bar.com"
+    assert norm("http://ex.com:80/")? == "http://ex.com/"
+    assert norm("https://münchen.de/ä")? == "https://xn--mnchen-3ya.de/%C3%A4"
+    assert norm("tel:+1 23")? == "tel:+1 23"
+    assert norm("http://1.2/")? == "http://1.0.0.2/"
+    assert norm("http:///x")? == "http://x/"
+    assert norm("  http://a.b/  ")? == "http://a.b/"
+    assert norm("http://a.b/x?y='\"")? == "http://a.b/x?y=%27%22"
+    assert norm("http://user:p@ss@h/")? == "http://user:p%40ss@h/"
+}
+
+test "paths as pathlib writes them" {
+    assert norm("a//b/./c/")? == "a/b/c"
+    assert norm("//a/b")? == "//a/b"
+    assert norm("///a")? == "/a"
+    assert norm("../x.html#top")? == "../x.html#top"
+    assert norm("#top")? == "#top"
+    assert norm("")? == "."
+    assert norm("./")? == "."
+    assert norm("/")? == "/"
+}
+
+test "hyperlinks" {
+    assert link("")? == "<none>"
+    assert link("https://api.example.com:{port}/v1")? == "<none>"
+    assert link("https://[broken")? == "<none>"
+    assert link("//[broken")? == "<none>"
+    assert link("C:\\docs\\page.html")? == "C:\\docs\\page.html"
+    assert link("sub/page.html")? == "sub/page.html"
+    assert link("wiki/a:b")? == "wiki/a:b"
+    assert link("HTTP://x.y")? == "http://x.y/"
+}
+
+test "hosts in scripts that run from right to left" {
+    assert link("http://שלום.com/x")? == "http://xn--9dbne9b.com/x"
+    assert link("http://שלום1.com")? == "http://xn--1-9hcuf1d.com/"
+    assert link("http://a.com:80/שלום")? == "http://a.com/%D7%A9%D7%9C%D7%95%D7%9D"
+    for bad in ["http://a.comوهو", "http://a٣.com", "http://www.123.שלום", "http://שa.com", "http://١א.com",
+        "http://א١1.com", "http://א-.com", "http://xn--a-0hc.com", "http://b1א", "http://a\u{200c}b.com"] {
+        assert link(bad)? == "<none>"
+    }
+}
+
+test "a caret stays only in the path, the query and the fragment" {
+    assert link("http://a.b/c^d/../e^f?g^#h^")? == "http://a.b/e^f?g^#h^"
+    assert link("http://a.b/%5E^")? == "http://a.b/%5E^"
+    assert link("http://a^b/")? == "<none>"
+}
+
+test "restoring carets leaves literal text elsewhere in a link intact" {
+    for url in ["https://example.org/a^b/zQcaretQz?q=zQcaretQz", "https://example.org/a%5E^b#zQcaretQz",
+        "https://example.org/!^~/~^^!/?q=~!"] {
+        assert link(url)? == url
+    }
+    assert link("https://example.org/x^/../zQcaretQz")? == "https://example.org/zQcaretQz"
+}
+
+test "Windows paths in file links get slashes" {
+    let out = std.bytes.Bytes.new()
+    normalize(mut out, "file:///C:\\a%20b\\c.wmv")
+    assert std.bytes.eq(out, "file:///C:/a%20b/c.wmv")
+}

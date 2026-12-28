@@ -1,0 +1,13 @@
+namespace docling.docx
+
+test "heading styles use Unicode decimal digits before or after the name" {
+    assert split_heading("Heading ٣") == heading(3)
+    assert split_heading("４ Heading") == heading(4)
+    assert split_heading("Heading ०५") == heading(5)
+    assert split_heading("Heading 𝟠") == heading(8)
+    assert split_heading("Heading 014") == heading(9)
+    assert parse_int("٢") == 2
+    assert parse_int("12Ⅲ") == NO
+    assert parse_int("１２３４５６７８９０１２３４５６７８") == 123456789012345678
+    assert parse_int("１２３４５６７８９０１２３４５６７８９") == NO
+}

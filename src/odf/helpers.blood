@@ -1,0 +1,331 @@
+/// Pure helper functions for OpenDocument (ODT, ODS, ODP) conversion:
+/// list markers, font-weight parsing, hyperlink normalization, bitmap eligibility,
+/// chart classification mapping, and image reference stripping.
+namespace docling.odf
+
+pub const MAX_ODF_FORMATTED_COUNTER: u64 = 32767
+
+pub fn is_bold_weight(v: [u8]) -> bool {
+    if v == b"bold" { return true }
+    if v.len() == 0 || v == b"normal" { return false }
+    let n: u64 = 0
+    for i in 0..v.len() {
+        if v[i] < '0' || v[i] > '9' { return false }
+        if n > 10000 { return true }
+        n = n * 10 + (v[i] - '0').to_u64()
+    }
+    n >= 600
+}
+
+pub fn letter_counter(value: u64, letter_sync: bool, upper: bool) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    if value == 0 {
+        out.push_u64(value)
+        return out
+    }
+    let base: u8 = if upper { 'A' } else { 'a' }
+    if letter_sync {
+        let q = (value - 1) / 26
+        let r = ((value - 1) % 26).to_u8()
+        let count = std.num.min(q + 1, 2000)
+        for _ in 0..count { out.push_byte(base + r) }
+        return out
+    }
+    let rev: Vec<u8> = []
+    let v = value
+    while v > 0 {
+        let r = ((v - 1) % 26).to_u8()
+        v = (v - 1) / 26
+        rev.push(base + r)
+    }
+    let i = rev.len()
+    while i > 0 {
+        i -= 1
+        out.push_byte(rev[i])
+    }
+    out
+}
+
+pub fn roman_counter(value: u64, upper: bool) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    if value == 0 {
+        out.push_u64(value)
+        return out
+    }
+    let nums: [u64; 13] = [1000, 900, 500, 400, 100, 90, 50, 40, 10, 9, 5, 4, 1]
+    let syms_lo: [view str; 13] = ["m", "cm", "d", "cd", "c", "xc", "l", "xl", "x", "ix", "v", "iv", "i"]
+    let syms_hi: [view str; 13] = ["M", "CM", "D", "CD", "C", "XC", "L", "XL", "X", "IX", "V", "IV", "I"]
+    let v = value
+    for idx in 0..13 {
+        let count = v / nums[idx]
+        v = v % nums[idx]
+        let sym = if upper { syms_hi[idx] } else { syms_lo[idx] }
+        for _ in 0..count { out.push_str(sym) }
+    }
+    out
+}
+
+/// Arbitrary-precision positive integer counter for ODF list markers.
+/// Values > MAX_ODF_FORMATTED_COUNTER can be arbitrarily large (e.g. 30+ digits in hostile inputs)
+/// and are stored as canonical base-10 ASCII digits in `big` when they exceed 10^15.
+pub struct ListCounter {
+    pub small: u64
+    pub big: std.bytes.Bytes
+}
+
+pub fn ListCounter.from_u64(v: u64) -> ListCounter {
+    ListCounter { small: v, big: std.bytes.Bytes.new() }
+}
+
+pub fn ListCounter.duplicate(c: ListCounter) -> ListCounter {
+    let b = std.bytes.Bytes.with_capacity(c.big.len())
+    b.push_bytes(c.big.view_of())
+    ListCounter { small: c.small, big: b }
+}
+
+pub fn ListCounter.parse_start(raw: [u8]) -> ListCounter {
+    let tr = docling.text.strip(raw)
+    if tr.len() == 0 { return ListCounter.from_u64(1) }
+    let i: u64 = 0
+    if tr[0] == '-' { return ListCounter.from_u64(1) }
+    if tr[0] == '+' { i = 1 }
+    if i >= tr.len() { return ListCounter.from_u64(1) }
+    for k in i..tr.len() {
+        if tr[k] < '0' || tr[k] > '9' { return ListCounter.from_u64(1) }
+    }
+    while i < tr.len() && tr[i] == '0' { i += 1 }
+    if i == tr.len() { return ListCounter.from_u64(1) }
+    let digits = tr[i..tr.len()]
+    if digits.len() <= 15 {
+        let acc: u64 = 0
+        for k in 0..digits.len() {
+            acc = acc * 10 + (digits[k] - '0').to_u64()
+        }
+        return ListCounter.from_u64(if acc == 0 { 1 } else { acc })
+    }
+    let b = std.bytes.Bytes.with_capacity(digits.len() + 2)
+    b.push_bytes(digits)
+    ListCounter { small: MAX_ODF_FORMATTED_COUNTER + 1, big: b }
+}
+
+pub fn ListCounter.increment(mut c: ListCounter) {
+    if c.big.len() == 0 {
+        if c.small < 1_000_000_000_000_000u64 {
+            c.small += 1
+            return
+        }
+        c.big.push_u64(c.small)
+    }
+    // Increment base-10 ASCII digits in `c.big` in place.
+    let v = c.big.view_of()
+    let n = v.len()
+    let rev: Vec<u8> = []
+    let carry: u8 = 1
+    let idx = n
+    while idx > 0 {
+        idx -= 1
+        let d = (v[idx] - '0') + carry
+        if d == 10 {
+            rev.push('0')
+            carry = 1
+        } else {
+            rev.push('0' + d)
+            carry = 0
+        }
+    }
+    if carry == 1 { rev.push('1') }
+    c.big.clear()
+    let j = rev.len()
+    while j > 0 {
+        j -= 1
+        c.big.push_byte(rev[j])
+    }
+}
+
+pub fn format_list_marker_counter(
+    counter: ListCounter,
+    prefix: [u8],
+    suffix: [u8],
+    has_suffix: bool,
+    num_format: [u8],
+    letter_sync: bool,
+) -> std.bytes.Bytes {
+    if counter.big.len() > 0 {
+        let out = std.bytes.Bytes.with_capacity(prefix.len() + counter.big.len() + suffix.len() + 2)
+        out.push_bytes(prefix)
+        out.push_bytes(counter.big.view_of())
+        if has_suffix && suffix.len() > 0 {
+            out.push_bytes(suffix)
+        } else if prefix.len() == 0 {
+            out.push_byte('.')
+        }
+        return out
+    }
+    format_list_marker(counter.small, prefix, suffix, has_suffix, num_format, letter_sync)
+}
+
+pub fn format_list_marker(
+    counter: u64,
+    prefix: [u8],
+    suffix: [u8],
+    has_suffix: bool,
+    num_format: [u8],
+    letter_sync: bool,
+) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(prefix.len() + suffix.len() + 12)
+    out.push_bytes(prefix)
+    if counter <= MAX_ODF_FORMATTED_COUNTER && (num_format == b"a" || num_format == b"A") {
+        let s = letter_counter(counter, letter_sync, num_format == b"A")
+        out.push_bytes(s.view_of())
+    } else if counter <= MAX_ODF_FORMATTED_COUNTER && (num_format == b"i" || num_format == b"I") {
+        let s = roman_counter(counter, num_format == b"I")
+        out.push_bytes(s.view_of())
+    } else {
+        out.push_u64(counter)
+    }
+    if has_suffix && suffix.len() > 0 {
+        out.push_bytes(suffix)
+    } else if prefix.len() == 0 {
+        out.push_byte('.')
+    }
+    out
+}
+
+pub fn chart_class_name(chart_class: [u8]) -> view str {
+    let s = try { std.text.from_utf8_slice(chart_class)? } catch { std.Malformed { .. } => return "other" }
+    match s {
+        "chart:bar" => "bar_chart",
+        "chart:line" => "line_chart",
+        "chart:circle" | "chart:pie" => "pie_chart",
+        "chart:scatter" => "scatter_plot",
+        _ => "",
+    }
+}
+
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32 } else { b }
+}
+
+priv fn eq_ci(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if ascii_lower_byte(a[i]) != ascii_lower_byte(b[i]) { return false }
+    }
+    true
+}
+
+priv fn starts_with_bytes(a: [u8], p: [u8]) -> bool {
+    if a.len() < p.len() { return false }
+    for i in 0..p.len() {
+        if a[i] != p[i] { return false }
+    }
+    true
+}
+
+/// True if an ODF image element can be decoded as a raster bitmap (matching `_odf_image_can_be_bitmap`).
+pub fn image_can_be_bitmap(has_mime: bool, mime: [u8], has_url: bool, url: [u8]) -> bool {
+    if has_mime {
+        return starts_with_bytes(mime, "image/") && mime != b"image/svg+xml"
+    }
+    if !has_url { return true }
+    // Extract suffix after last '.' in last path segment.
+    let dot = url.len()
+    let i = url.len()
+    while i > 0 {
+        i -= 1
+        if url[i] == '/' || url[i] == '\\' { break }
+        if url[i] == '.' { dot = i; break }
+    }
+    if dot == url.len() || dot == 0 { return false }
+    let ext = url[dot..url.len()]
+    eq_ci(ext, ".bmp") || eq_ci(ext, ".gif") || eq_ci(ext, ".jpeg") || eq_ci(ext, ".jpg")
+        || eq_ci(ext, ".png") || eq_ci(ext, ".tif") || eq_ci(ext, ".tiff") || eq_ci(ext, ".webp")
+}
+
+/// Strip leading `./` and trailing `/` and append `/content.xml`.
+pub fn embedded_content_path(href: [u8]) -> std.bytes.Bytes {
+    let s: u64 = if starts_with_bytes(href, "./") { 2 } else { 0 }
+    let e = href.len()
+    while e > s && href[e - 1] == '/' { e -= 1 }
+    let out = std.bytes.Bytes.with_capacity((e - s) + 12)
+    out.push_bytes(href[s..e])
+    out.push_str("/content.xml")
+    out
+}
+
+/// Replace all occurrences of `needle` with empty string in `src`.
+pub fn remove_all_substr(src: [u8], needle: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(src.len())
+    if needle.len() == 0 {
+        out.push_bytes(src)
+        return out
+    }
+    let i: u64 = 0
+    while i < src.len() {
+        let hit = std.bytes.find(src, i, src.len(), needle)
+        out.push_bytes(src[i..hit])
+        if hit >= src.len() { break }
+        i = hit + needle.len()
+    }
+    out
+}
+
+/// Parse a `table:number-*-spanned` integer attribute, returning >= 1.
+pub fn parse_odf_span(s: [u8]) -> u32 {
+    let tr = docling.text.strip(s)
+    if tr.len() == 0 { return 1 }
+    let neg = false
+    let i: u64 = 0
+    if tr[0] == '-' { neg = true; i = 1 } else if tr[0] == '+' { i = 1 }
+    if i >= tr.len() { return 1 }
+    let acc: u64 = 0
+    while i < tr.len() {
+        if tr[i] < '0' || tr[i] > '9' { return 1 }
+        if acc > 1_000_000 { acc = 1_000_000 } else { acc = acc * 10 + (tr[i] - '0').to_u64() }
+        i += 1
+    }
+    if neg || acc <= 1 { 1 } else { acc.to_u32() }
+}
+
+/// Normalize an ODF hyperlink target (`_odf_hyperlink_from_href`).
+/// Uses `docling.asciidoc.normalize_hyperlink`, matching Pydantic `AnyUrl` / `Path` fallback.
+pub fn normalize_odf_href(href: [u8]) -> Option<std.bytes.Bytes> {
+    let tr = docling.text.strip(href)
+    if tr.len() == 0 { return .None }
+    docling.asciidoc.normalize_hyperlink(tr)
+}
+
+priv fn b64_val(b: u8) -> u32 {
+    if b >= 'A' && b <= 'Z' { return (b - 'A').to_u32() }
+    if b >= 'a' && b <= 'z' { return (b - 'a' + 26).to_u32() }
+    if b >= '0' && b <= '9' { return (b - '0' + 52).to_u32() }
+    if b == '+' || b == '-' { return 62 }
+    if b == '/' || b == '_' { return 63 }
+    255
+}
+
+/// Decode standard or URL-safe Base64 ignoring ASCII whitespace (like Python `base64.b64decode`).
+pub fn decode_base64(input: [u8]) -> Option<Vec<u8>> {
+    let out: Vec<u8> = []
+    let buf: u32 = 0
+    let bits: u32 = 0
+    let seen_pad = false
+    for i in 0..input.len() {
+        let b = input[i]
+        if b == ' ' || b == '\t' || b == '\n' || b == '\r' { continue }
+        if b == '=' {
+            seen_pad = true
+            continue
+        }
+        if seen_pad { return .None }
+        let v = b64_val(b)
+        if v == 255 { return .None }
+        buf = (buf << 6) | v
+        bits += 6
+        if bits >= 8 {
+            bits -= 8
+            out.push(((buf >> bits) & 255).to_u8())
+        }
+    }
+    .Some(out)
+}

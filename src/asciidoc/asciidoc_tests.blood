@@ -1,0 +1,396 @@
+/// Unit tests for `docling.asciidoc`, covering upstream `test_backend_asciidoc.py` and edge cases.
+namespace docling.asciidoc
+
+priv fn conv(src: [u8]) -> docling.doc.Doc fails { docling.Error } {
+    convert(src, docling.Info { filename: "test.adoc", dir: "" })?
+}
+
+priv fn texts_of(d: docling.doc.Doc) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..d.nodes.len() {
+        let n = d.nodes[i]
+        if n.dead { continue }
+        if n.kind == .Text {
+            let s = try { std.text.from_utf8_slice(d.get(n.text))? } catch { std.Malformed { .. } => "" }
+            out.push(s)
+        }
+    }
+    out
+}
+
+priv fn body_texts_of(d: docling.doc.Doc) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..d.nodes.len() {
+        let n = d.nodes[i]
+        if n.dead { continue }
+        if n.kind == .Text && n.layer == .Body {
+            let s = try { std.text.from_utf8_slice(d.get(n.text))? } catch { std.Malformed { .. } => "" }
+            out.push(s)
+        }
+    }
+    out
+}
+
+priv fn notes_of(d: docling.doc.Doc) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..d.nodes.len() {
+        let n = d.nodes[i]
+        if n.dead { continue }
+        if n.kind == .Text && n.layer == .Notes {
+            let s = try { std.text.from_utf8_slice(d.get(n.text))? } catch { std.Malformed { .. } => "" }
+            out.push(s)
+        }
+    }
+    out
+}
+
+priv fn node_str(d: docling.doc.Doc, s: docling.doc.Span) -> str {
+    try { std.text.from_utf8_slice(d.get(s))? } catch { std.Malformed { .. } => "" }
+}
+
+priv fn table_cells_of(d: docling.doc.Doc, tbl_idx: u64) -> Vec<docling.doc.Cell> {
+    let t = d.tables[tbl_idx]
+    let out: Vec<docling.doc.Cell> = []
+    for i in t.start.to_u64()..t.start.to_u64() + t.count.to_u64() {
+        out.push(d.cells[i])
+    }
+    out
+}
+
+test "list dedent to base does not crash" {
+    let d = conv("  * a\n* b\n")?
+    let ts = texts_of(d)
+    assert(ts.len() == 2)
+    assert(ts[0] == "a")
+    assert(ts[1] == "b")
+}
+
+test "rowspan only cell specifier keeps the row" {
+    let d = conv("|===\n|A |B\n.2+|tall |x\n|y\n|===\n")?
+    assert(d.tables.len() == 1)
+    assert(d.tables[0].rows == 3)
+    assert(d.tables[0].cols == 2)
+    let cells = table_cells_of(d, 0)
+    assert(cells.len() == 5)
+    assert(node_str(d, cells[0].text) == "A")
+    assert(node_str(d, cells[2].text) == "tall")
+    assert(cells[2].row_span == 2)
+    assert(node_str(d, cells[4].text) == "y")
+    assert(cells[4].row == 2 && cells[4].col == 1)
+    assert(texts_of(d).len() == 0)
+}
+
+test "single cell per line table is not truncated" {
+    let d = conv("|===\n|Name\n|Age\n|Alice\n|30\n|===\n")?
+    assert(d.tables.len() == 1)
+    assert(d.tables[0].rows == 4)
+    assert(d.tables[0].cols == 1)
+    assert(texts_of(d).len() == 0)
+}
+
+test "table cols attribute sets column count and applies only to its table" {
+    let d = conv("[cols=\"3*\"]\n|===\n|a\n|b\n|c\n|d\n|e\n|f\n|===\n\n|===\n|x\n|y\n|===\n")?
+    assert(d.tables.len() == 2)
+    assert(d.tables[0].rows == 2 && d.tables[0].cols == 3)
+    assert(d.tables[1].rows == 2 && d.tables[1].cols == 1)
+}
+
+test "table spans and copy factors stay within table" {
+    let d1 = conv("|===\n|A |B\n1000000000+|wide\n|x |y\n|===\n")?
+    assert(d1.tables[0].cols == 2)
+    let c1 = table_cells_of(d1, 0)
+    assert(c1[2].col_span == 2 && c1[2].row == 1)
+    assert(c1[3].row == 2 && c1[3].col == 0)
+
+    let d2 = conv("|===\n|A |B\n.1000000000+|tall\n|x |y\n|===\n")?
+    assert(d2.tables[0].cols == 2)
+    let c2 = table_cells_of(d2, 0)
+    assert(c2[2].row_span == 2 && c2[2].row == 1)
+    assert(c2[3].row == 1 && c2[3].col == 1)
+
+    let d3 = conv("|===\n|A |B\n1000000000*|copy\n|x |y\n|===\n")?
+    assert(d3.tables[0].cols == 2)
+    let c3 = table_cells_of(d3, 0)
+    assert(node_str(d3, c3[2].text) == "copy" && c3[2].row == 1 && c3[2].col == 0)
+    assert(node_str(d3, c3[3].text) == "copy" && c3[3].row == 1 && c3[3].col == 1)
+}
+
+test "wrapped cell text and escaped pipes in tables" {
+    let d = conv("|===\n|Option |Values\n|--format |json\\|yaml\n|--level |debug\\|info\\|warn\n|===\n")?
+    assert(d.tables.len() == 1)
+    let cells = table_cells_of(d, 0)
+    assert(node_str(d, cells[3].text) == "json|yaml")
+    assert(node_str(d, cells[5].text) == "debug|info|warn")
+
+    let d2 = conv("|===\n|Name |Description |Default\n|timeout |How long to wait\nbefore giving up |30s\n|retries |Number of retries\n  |3\n|===\n")?
+    assert(d2.tables.len() == 1)
+    assert(d2.tables[0].rows == 3 && d2.tables[0].cols == 3)
+    let cells2 = table_cells_of(d2, 0)
+    assert(node_str(d2, cells2[4].text) == "How long to wait before giving up")
+    assert(node_str(d2, cells2[8].text) == "3")
+}
+
+test "source listing block and long delimiters" {
+    let d = conv("[source,python]\n-----\nx = 1\ny = 2\n-----\n\n.....\nraw\n.....\n")?
+    let ts = texts_of(d)
+    assert(ts.len() == 2)
+    assert(ts[0] == "x = 1\ny = 2")
+    assert(ts[1] == "raw")
+    let code0 = d.nodes[2]
+    assert(code0.label == .Code)
+    assert(node_str(d, code0.lang) == "Python")
+}
+
+test "setext hyphen underlined section title" {
+    let src = "[[install]]\nInstall\n-------\n\nRun the installer.\n\nUsage\n-----\nCall the tool.\n\nNote\n------\nraw\n------\n\n====\nInside\n------\nx\n------\n====\n\nPara line\nTitle\n-----\ny\n-----\n"
+    let d = conv(src)?
+    let ts = texts_of(d)
+    assert(ts.len() == 10)
+    assert(ts[0] == "Install" && d.nodes[2].label == .SectionHeader)
+    assert(ts[1] == "Run the installer." && d.nodes[3].label == .Paragraph)
+    assert(ts[2] == "Usage" && d.nodes[4].label == .SectionHeader)
+    assert(ts[4] == "Note" && d.nodes[6].label == .Paragraph)
+    assert(ts[5] == "raw" && d.nodes[7].label == .Code)
+    assert(ts[6] == "Inside" && d.nodes[8].label == .Paragraph)
+    assert(ts[7] == "x" && d.nodes[9].label == .Code)
+    assert(ts[8] == "Para line Title" && d.nodes[10].label == .Paragraph)
+    assert(ts[9] == "y" && d.nodes[11].label == .Code)
+}
+
+test "inline formatting and links" {
+    let d = conv("Some *bold*, _italic_ and `mono` text, with **st**rong.\n\n*_both_* and snake_case_name and 2*3*4.\n\nNo marks here.\n")?
+    let ts = texts_of(d)
+    assert(ts.len() == 12)
+    assert(ts[0] == "Some ")
+    assert(ts[1] == "bold")
+    assert(ts[2] == ", ")
+    assert(ts[3] == "italic")
+    assert(ts[4] == " and ")
+    assert(ts[5] == "mono")
+    assert(ts[6] == " text, with ")
+    assert(ts[7] == "st")
+    assert(ts[8] == "rong.")
+    assert(ts[9] == "both")
+    assert(ts[10] == " and snake_case_name and 2*3*4.")
+    assert(ts[11] == "No marks here.")
+}
+
+test "links in paragraphs and attributes" {
+    let d = conv("See https://example.com[Example site], link:docs/install.html[Install]\nand mailto:team@example.com[].\n\nBare https://example.com/a_b/c.html, <https://example.com/x> and\nhttps://example.com[Docs, window=_blank] or https://example.com[*Bold* link^].\n\nNot linked: word:https://example.com.\n")?
+    let link_texts: Vec<str> = []
+    let link_hrefs: Vec<str> = []
+    for i in 0..d.nodes.len() {
+        let n = d.nodes[i]
+        if n.kind == .Text && n.href.is_some() {
+            link_texts.push(node_str(d, n.text))
+            link_hrefs.push(node_str(d, n.href))
+        }
+    }
+    assert(link_texts.len() == 8)
+    assert(link_texts[0] == "Example site" && link_hrefs[0] == "https://example.com/")
+    assert(link_texts[1] == "Install" && link_hrefs[1] == "docs/install.html")
+    assert(link_texts[2] == "team@example.com" && link_hrefs[2] == "mailto:team@example.com")
+    assert(link_texts[3] == "https://example.com/a_b/c.html" && link_hrefs[3] == "https://example.com/a_b/c.html")
+    assert(link_texts[4] == "https://example.com/x" && link_hrefs[4] == "https://example.com/x")
+    assert(link_texts[5] == "Docs" && link_hrefs[5] == "https://example.com/")
+    assert(link_texts[6] == "Bold" && link_hrefs[6] == "https://example.com/")
+    assert(link_texts[7] == " link" && link_hrefs[7] == "https://example.com/")
+}
+
+test "malformed link target keeps text without href" {
+    let d = conv("https://api.example.com:{port}/v1[API]\n")?
+    let ts = texts_of(d)
+    assert(ts.len() == 1 && ts[0] == "API")
+    for i in 0..d.nodes.len() {
+        if d.nodes[i].kind == .Text {
+            assert(!d.nodes[i].href.is_some())
+        }
+    }
+}
+
+test "many unclosed inline marks stay linear and plain" {
+    let b = std.bytes.Bytes.with_capacity(48_000)
+    for _ in 0..16_000 { b.push_str(" *a") }
+    let d = conv(b.view_of())?
+    let ts = texts_of(d)
+    assert(ts.len() == 1)
+    assert(d.nodes[2].fmt == 0)
+}
+
+test "comments in notes layer and unclosed content block terminates" {
+    let d = conv("// ask legal\n// check date\n\n////\nhidden\n----\nnot code\n----\n////\n\nbefore\n--\nafter\n")?
+    let body = body_texts_of(d)
+    let notes = notes_of(d)
+    assert(body.len() == 2 && body[0] == "before" && body[1] == "after")
+    assert(notes.len() == 2)
+    assert(notes[0] == "ask legal\ncheck date")
+    assert(notes[1] == "hidden\n----\nnot code\n----")
+}
+
+test "ordered list start attribute and nested kinds" {
+    let d = conv("[start=4]\n. four\n. five\n.. nested\n. six\n")?
+    let items: Vec<u32> = []
+    for i in 0..d.nodes.len() {
+        if d.nodes[i].label == .ListItem { items.push(i.to_u32()) }
+    }
+    assert(items.len() == 4)
+    assert(node_str(d, d.nodes[items[0].to_u64()].marker) == "4.")
+    assert(node_str(d, d.nodes[items[1].to_u64()].marker) == "5.")
+    assert(node_str(d, d.nodes[items[2].to_u64()].marker) == "")
+    assert(node_str(d, d.nodes[items[3].to_u64()].marker) == "6.")
+}
+
+test "utf8 bom and symmetric titles" {
+    let b = std.bytes.Bytes.new()
+    b.push_byte(0xEF)
+    b.push_byte(0xBB)
+    b.push_byte(0xBF)
+    b.push_str("= Doc =\n\n== Intro ==\n\n=== Details ==\n")
+    let d = conv(b.view_of())?
+    let ts = texts_of(d)
+    assert(ts.len() == 3)
+    assert(ts[0] == "Doc" && d.nodes[2].label == .Title)
+    assert(ts[1] == "Intro" && d.nodes[3].label == .SectionHeader)
+    assert(ts[2] == "Details ==" && d.nodes[4].label == .SectionHeader)
+}
+
+test "hard line break and block titles" {
+    let d = conv("Roses are red, +\nviolets are blue.\n\n.The *main* step\nPara after.\n")?
+    let ts = texts_of(d)
+    assert(ts.len() == 3)
+    assert(ts[0] == "Roses are red,\nviolets are blue.")
+    assert(ts[1] == "The main step")
+    assert((d.nodes[3].fmt & docling.doc.BOLD) != 0)
+    assert(ts[2] == "Para after.")
+}
+
+test "wrapped list item and list continuation with code block" {
+    let d = conv(". Download the archive\nfor your platform\n.. Unpack it\n   into an empty folder\n. Run the installer +\nas an administrator\n// comment stays out\nand wait\n\nDone.\n")?
+    let body = body_texts_of(d)
+    assert(body.len() == 4)
+    assert(body[0] == "Download the archive for your platform")
+    assert(body[1] == "Unpack it into an empty folder")
+    assert(body[2] == "Run the installer\nas an administrator and wait")
+    assert(body[3] == "Done.")
+}
+
+test "capture comments disabled drops comments" {
+    let d = convert_with_options(
+        "// a review note\nreal para\n",
+        docling.Info { filename: "test.adoc", dir: "" },
+        Options { capture_comments: false },
+    )?
+    assert(notes_of(d).len() == 0)
+    let body = body_texts_of(d)
+    assert(body.len() == 1 && body[0] == "real para")
+}
+
+test "different bullet markers and mixed ordered unordered lists" {
+    let d = conv("- a\n* b\n** c\n- d\n\nSeparate.\n\n. one\n* two\n- three\n. four\n")?
+    let items: Vec<u32> = []
+    for i in 0..d.nodes.len() {
+        if d.nodes[i].label == .ListItem { items.push(i.to_u32()) }
+    }
+    assert(items.len() == 8)
+    // `a` and `d` share the same parent group; `one` and `four` share the same parent group.
+    assert(d.nodes[items[0].to_u64()].parent == d.nodes[items[3].to_u64()].parent)
+    assert(d.nodes[items[4].to_u64()].parent == d.nodes[items[7].to_u64()].parent)
+    assert(d.nodes[items[4].to_u64()].enumerated)
+    assert(!d.nodes[items[5].to_u64()].enumerated)
+}
+
+test "decoding cp1252 and rejecting damaged utf8" {
+    // Pure cp1252 high byte (0x93 = left double quote, 0x94 = right double quote)
+    let cp = std.bytes.Bytes.new()
+    cp.push_byte(0x93)
+    cp.push_str("hi")
+    cp.push_byte(0x94)
+    let d = conv(cp.view_of())?
+    let ts = texts_of(d)
+    assert(ts.len() == 1 && ts[0] == "\u{201C}hi\u{201D}")
+
+    // Damaged UTF-8: valid multi-byte sequences plus one stray 0xFF byte
+    let bad = std.bytes.Bytes.new()
+    bad.push_str("café café café ")
+    bad.push_byte(0xFF)
+    let failed = try { let _ = conv(bad.view_of())?; false } catch { docling.Error.Malformed { .. } => true, _ => false }
+    assert(failed)
+}
+
+test "deeply nested headings and lists do not trap" {
+    let b = std.bytes.Bytes.new()
+    for _ in 0..300 { b.push_byte('=') }
+    b.push_str(" Deep Heading\n\n")
+    for k in 1..250 {
+        for _ in 0..k { b.push_byte('*') }
+        b.push_str(" item\n")
+    }
+    let d = conv(b.view_of())?
+    assert(d.nodes.len() > 200)
+}
+
+@overflow(wrap)
+priv fn xorshift64(x: u64) -> u64 {
+    let s = x ^ (x << 13)
+    s = s ^ (s >> 7)
+    s ^ (s << 17)
+}
+
+test "fuzz asciidoc parser never traps on mutated inputs" {
+    let seeds: [view str; 4] = [
+        "= Title =\n\n== Sec\n* a\n** b\n1. c\n+\n----\ncode\n----\n",
+        "|===\n^.^h|A 2+|B\n.2+|C |D\\|E\n2*|F\nwrapped\n|===\n",
+        "[source,python]\n-----\nprint(1)\n-----\n////\nhidden\n////\n====\nbox\n====\n",
+        "See https://example.com[*bold* `code` _it_^, window=_blank] <ftp://a/b> link:x[y]\n",
+    ]
+    let rng: u64 = 0x1234_5678_9ABC_DEF1u64
+    let buf = std.bytes.Bytes.with_capacity(512)
+    let interesting: [u8; 20] = ['=', '|', '.', '*', '_', '`', '[', ']', '<', '>', '/', '-', '+', ':', '\\', '\n', '\r', ' ', '2', 'a']
+    for iter in 0..400 {
+        buf.clear()
+        let seed = seeds[iter % 4]
+        buf.push_str(seed)
+        // Apply 1..8 random byte mutations (insert, overwrite, truncate)
+        rng = xorshift64(rng)
+        let muts = (rng % 8) + 1
+        for _ in 0..muts {
+            rng = xorshift64(rng)
+            let kind = rng % 3
+            if kind == 0 && buf.len() > 0 {
+                rng = xorshift64(rng)
+                let idx = rng % buf.len()
+                rng = xorshift64(rng)
+                let ch = if (rng % 4) == 0 { (rng & 0xFF).to_u8() } else { interesting[rng % 20] }
+                let sl = buf.slice_mut(0, buf.len())
+                sl[idx] = ch
+            } else if kind == 1 {
+                rng = xorshift64(rng)
+                buf.push_byte(interesting[rng % 20])
+            } else if buf.len() > 4 {
+                rng = xorshift64(rng)
+                let cut = rng % buf.len()
+                let copy = std.bytes.Bytes.with_capacity(cut)
+                copy.push_bytes(buf.view_of()[0..cut])
+                buf = copy
+            }
+        }
+        let _ = try { convert(buf.view_of(), docling.Info { filename: "fuzz.adoc", dir: "" })?; () } catch { _ => () }
+    }
+}
+
+
+
+test "a list that starts at the largest number doesn't overflow" {
+    let doc = convert("= T\n\n[start=18446744073709551615]\n. one\n. two\n", docling.Info { filename: "a.adoc", dir: "" })?
+    assert doc.nodes.len() > 0
+}
+
+test "AsciiDoc tables that repeat or span far too much are refused" {
+    let long = "x".repeat(400000)
+    let info = docling.Info { filename: "a.adoc", dir: "" }
+    let copies = convert("|===\n1000*|$long\n|===\n", info)?
+    assert (try docling.check_size(copies)) is .Err(_)
+    let rows = ".65534+|x\n".repeat(2000)
+    let spans = convert("[cols=\"1\"]\n|===\n$rows|===\n", info)?
+    assert (try docling.check_size(spans)) is .Err(_)
+}

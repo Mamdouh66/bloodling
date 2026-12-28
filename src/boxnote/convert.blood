@@ -1,0 +1,582 @@
+/// Box Notes (`.boxnote`) converter, porting `docling/backend/boxnote_backend.py`.
+/// Reads the current (post-August 2022) ProseMirror-style JSON schema (`doc` node tree);
+/// rejects legacy `atext`/`pool` Box Notes with `docling.Error.Unsupported`.
+namespace docling.boxnote
+
+priv const MAX_COLSPAN: u64 = 1000
+priv const MAX_ROWSPAN: u64 = 65534
+priv const MAX_BLOCK_DEPTH: u64 = 128
+
+priv struct Run {
+    pub text: std.bytes.Bytes
+    pub fmt: u8
+    pub href: std.bytes.Bytes
+    pub has_href: bool
+}
+
+priv fn make_bytes(s: [u8]) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    b.push_bytes(s)
+    b
+}
+
+/// Convert a `.boxnote` file to `docling.doc.Doc`.
+pub fn convert(data: [u8], info: docling.Info) -> docling.doc.Doc fails { docling.Error } {
+    let j = docling.json.parse(data)?
+    if !(j.nodes[j.root.to_u64()].kind is .Object) {
+        fail docling.Error.Malformed { what: "Box Note JSON root must be an object" }
+    }
+    let doc_id = match j.get(j.root, "doc") {
+        .Some(id) if j.nodes[id.to_u64()].kind is .Object => id,
+        _ => {
+            if j.get(j.root, "atext") is .Some(_) {
+                fail docling.Error.Unsupported { what: "Legacy Box Notes (pre-August 2022 atext/pool format)" }
+            }
+            fail docling.Error.Malformed { what: "Box Note missing 'doc' object" }
+        },
+    }
+
+    let fname = if info.filename.len() > 0 { info.filename.clone() } else { "file.boxnote" }
+    let stem = info.stem()
+    let doc_name = if stem.len() > 0 { stem } else { "file" }
+    let doc = docling.doc.Doc.new(doc_name)
+    doc.origin = .Some(docling.doc.Origin {
+        mime: "application/vnd.box.boxnote",
+        hash: 0,
+        filename: fname,
+    })
+
+    if j.get(doc_id, "content") is .Some(cid) {
+        add_blocks(j, cid, mut doc, docling.doc.BODY, 0)?
+    }
+    doc
+}
+
+priv fn get_type(j: docling.json.JsonDoc, id: u32) -> [u8] {
+    if !(j.nodes[id.to_u64()].kind is .Object) { return b"" }
+    match j.get(id, "type") {
+        .Some(tid) => j.as_str(tid) ?? b"",
+        .None => b"",
+    }
+}
+
+priv fn add_blocks(
+    j: docling.json.JsonDoc,
+    arr_id: u32,
+    mut doc: docling.doc.Doc,
+    parent: u32,
+    depth: u64,
+) -> () fails { docling.Error } {
+    if depth > MAX_BLOCK_DEPTH {
+        fail docling.Error.Malformed { what: "Box Note nesting too deep" }
+    }
+    let arr = j.nodes[arr_id.to_u64()]
+    if !(arr.kind is .Array) { return () }
+    for ai in arr.off.to_u64()..arr.off.to_u64() + arr.len.to_u64() {
+        add_block(j, j.items[ai], mut doc, parent, depth + 1)?
+    }
+}
+
+priv fn add_block(
+    j: docling.json.JsonDoc,
+    node_id: u32,
+    mut doc: docling.doc.Doc,
+    parent: u32,
+    depth: u64,
+) -> () fails { docling.Error } {
+    if !(j.nodes[node_id.to_u64()].kind is .Object) { return () }
+    let ntype = get_type(j, node_id)
+    let content_opt = j.get(node_id, "content")
+
+    if ntype == b"heading" {
+        if content_opt is .Some(cid) {
+            let run = collapse_runs(j, cid)
+            if run.text.len() > 0 {
+                let level: i64 = 1
+                if j.get(node_id, "attrs") is .Some(aid) && j.nodes[aid.to_u64()].kind is .Object {
+                    if j.get(aid, "level") is .Some(lid) {
+                        if j.as_i64(lid) is .Some(lv) && lv != 0 { level = lv }
+                    }
+                }
+                let id = if level <= 1 {
+                    doc.text(.Title, run.text.view_of(), parent)
+                } else {
+                    doc.heading(run.text.view_of(), (level - 1).to_u32(), parent)
+                }
+                apply_run_style(mut doc, id, run)
+            }
+        }
+    } else if ntype == b"paragraph" {
+        if content_opt is .Some(cid) {
+            add_paragraph(j, cid, mut doc, parent)
+        }
+    } else if ntype == b"bullet_list" || ntype == b"ordered_list" || ntype == b"check_list" {
+        if content_opt is .Some(cid) {
+            add_list(j, ntype, cid, mut doc, parent, depth)?
+        }
+    } else if ntype == b"code_block" {
+        if content_opt is .Some(cid) {
+            let code = plain_text_arr(j, cid, 0)
+            if code.len() > 0 {
+                let _ = doc.code(code.view_of(), "", parent)
+            }
+        }
+    } else if ntype == b"table" {
+        if content_opt is .Some(cid) {
+            add_table(j, cid, mut doc, parent, depth)?
+        }
+    } else if ntype == b"image" {
+        add_image(j, node_id, mut doc, parent)
+    } else if content_opt is .Some(cid) {
+        add_blocks(j, cid, mut doc, parent, depth)?
+    }
+}
+
+priv fn apply_run_style(mut doc: docling.doc.Doc, id: u32, run: Run) {
+    if run.fmt != 0 { doc.set_fmt(id, run.fmt) }
+    if run.has_href { doc.set_href(id, run.href.view_of()) }
+}
+
+priv fn add_paragraph(j: docling.json.JsonDoc, content_id: u32, mut doc: docling.doc.Doc, parent: u32) {
+    let runs = collect_runs(j, content_id)
+    if runs.len() == 0 { return }
+    if runs.len() == 1 {
+        let id = doc.text(.Text, runs[0].text.view_of(), parent)
+        apply_run_style(mut doc, id, runs[0])
+        return
+    }
+    let grp = doc.group(.Inline, "group", parent)
+    for i in 0..runs.len() {
+        let id = doc.text(.Text, runs[i].text.view_of(), grp)
+        apply_run_style(mut doc, id, runs[i])
+    }
+}
+
+priv fn add_list(
+    j: docling.json.JsonDoc,
+    list_type: [u8],
+    items_id: u32,
+    mut doc: docling.doc.Doc,
+    parent: u32,
+    depth: u64,
+) -> () fails { docling.Error } {
+    let arr = j.nodes[items_id.to_u64()]
+    if !(arr.kind is .Array) { return () }
+    let enumerated = list_type == b"ordered_list"
+    // docling-core's add_group(label=GroupLabel.ORDERED_LIST) constructs a ListGroup with label="list".
+    let grp = doc.group(.List, "list", parent)
+    for ai in arr.off.to_u64()..arr.off.to_u64() + arr.len.to_u64() {
+        let item = j.items[ai]
+        if get_type(j, item) == b"check_list_item" {
+            add_check_item(j, item, mut doc, grp, depth)?
+        } else {
+            add_list_item(j, item, mut doc, grp, enumerated, depth)?
+        }
+    }
+}
+
+priv fn split_item(j: docling.json.JsonDoc, item_id: u32) -> (Run, Vec<u32>) {
+    let empty_run = Run { text: std.bytes.Bytes.new(), fmt: 0, href: std.bytes.Bytes.new(), has_href: false }
+    let nested: Vec<u32> = []
+    let cid = match j.get(item_id, "content") {
+        .Some(v) => v,
+        .None => return (empty_run, nested),
+    }
+    let arr = j.nodes[cid.to_u64()]
+    if !(arr.kind is .Array) || arr.len == 0 { return (empty_run, nested) }
+    let start = arr.off.to_u64()
+    let end = start + arr.len.to_u64()
+    let first = j.items[start]
+    if get_type(j, first) == b"paragraph" {
+        let run = match j.get(first, "content") {
+            .Some(pcid) => collapse_runs(j, pcid),
+            .None => empty_run,
+        }
+        for i in start + 1..end { nested.push(j.items[i]) }
+        return (run, nested)
+    }
+    for i in start..end { nested.push(j.items[i]) }
+    (empty_run, nested)
+}
+
+priv fn add_list_item(
+    j: docling.json.JsonDoc,
+    item_id: u32,
+    mut doc: docling.doc.Doc,
+    grp: u32,
+    enumerated: bool,
+    depth: u64,
+) -> () fails { docling.Error } {
+    let (run, nested) = split_item(j, item_id)
+    let li = doc.list_item(run.text.view_of(), enumerated, "", grp)
+    apply_run_style(mut doc, li, run)
+    for i in 0..nested.len() {
+        add_block(j, nested[i], mut doc, li, depth + 1)?
+    }
+}
+
+priv fn add_check_item(
+    j: docling.json.JsonDoc,
+    item_id: u32,
+    mut doc: docling.doc.Doc,
+    grp: u32,
+    depth: u64,
+) -> () fails { docling.Error } {
+    let (run, nested) = split_item(j, item_id)
+    let checked = false
+    if j.get(item_id, "attrs") is .Some(aid) && j.nodes[aid.to_u64()].kind is .Object {
+        if j.get(aid, "checked") is .Some(cid) {
+            checked = j.as_bool(cid) ?? false
+        }
+    }
+    let lbl: docling.doc.Label = if checked { .CheckboxSelected } else { .CheckboxUnselected }
+    let ci = doc.text(lbl, run.text.view_of(), grp)
+    apply_run_style(mut doc, ci, run)
+    for i in 0..nested.len() {
+        add_block(j, nested[i], mut doc, ci, depth + 1)?
+    }
+}
+
+priv fn add_image(j: docling.json.JsonDoc, node_id: u32, mut doc: docling.doc.Doc, parent: u32) {
+    let pic = doc.picture(parent)
+    if j.get(node_id, "attrs") is .Some(aid) && j.nodes[aid.to_u64()].kind is .Object {
+        let lbl: [u8] = b""
+        if j.get(aid, "alt") is .Some(v) {
+            if j.as_str(v) is .Some(s) && s.len() > 0 { lbl = s }
+        }
+        if lbl.len() == 0 {
+            if j.get(aid, "fileName") is .Some(v) {
+                if j.as_str(v) is .Some(s) && s.len() > 0 { lbl = s }
+            }
+        }
+        if lbl.len() > 0 {
+            let cap = doc.text(.Caption, lbl, pic)
+            doc.add_caption(pic, cap)
+        }
+    }
+}
+
+priv fn declared_span(j: docling.json.JsonDoc, cell_id: u32, key: [u8], limit: u64) -> u64 {
+    if j.get(cell_id, "attrs") is .Some(aid) && j.nodes[aid.to_u64()].kind is .Object {
+        if j.get(aid, key) is .Some(vid) {
+            if j.as_i64(vid) is .Some(v) {
+                if v <= 1 { return 1 }
+                let u = v.to_u64()
+                return if u > limit { limit } else { u }
+            }
+        }
+    }
+    1
+}
+
+/// Port of `docling/backend/utils/table_spans.py::table_width`.
+priv fn compute_table_width(row_spans: [Vec<(u64, u64)>]) -> u64 {
+    // declared_table_width
+    let width: u64 = 0
+    let last_start: i64 = -1
+    let widest_span: u64 = 0
+    let total_cells: u64 = 0
+    for r in 0..row_spans.len() {
+        let col: u64 = 0
+        for ci in 0..row_spans[r].len() {
+            let (cs, _) = row_spans[r][ci]
+            if col.to_i64() > last_start { last_start = col.to_i64() }
+            if cs > widest_span { widest_span = cs }
+            col += cs
+            total_cells += 1
+        }
+        if col > width { width = col }
+    }
+    let declared = if last_start < 0 { 0u64 } else { std.num.min(width, (last_start + 1).to_u64()) }
+    if declared == 0 { return 0 }
+    let limit = declared + total_cells + widest_span
+    let cur_w = declared
+    while cur_w < limit {
+        let ls = last_start_column(row_spans, cur_w)
+        if ls < 0 || (ls + 1).to_u64() <= cur_w { return cur_w }
+        cur_w = std.num.min((ls + 1).to_u64(), limit)
+    }
+    cur_w
+}
+
+priv fn last_start_column(row_spans: [Vec<(u64, u64)>], width: u64) -> i64 {
+    let covered: Vec<u64> = Vec.filled(width + 16, 0)
+    let last_start: i64 = -1
+    for r in 0..row_spans.len() {
+        let col: u64 = 0
+        for ci in 0..row_spans[r].len() {
+            let (cs, rs) = row_spans[r][ci]
+            while col < covered.len() && covered[col] > r { col += 1 }
+            if col.to_i64() > last_start { last_start = col.to_i64() }
+            let eff_w = std.num.max(width, (last_start + 1).to_u64())
+            let reach = std.num.min(col + cs, eff_w)
+            while covered.len() < reach { covered.push(0) }
+            let until = r + rs
+            for c in col..reach {
+                if until > covered[c] { covered[c] = until }
+            }
+            col += cs
+        }
+    }
+    last_start
+}
+
+priv fn add_table(
+    j: docling.json.JsonDoc,
+    rows_id: u32,
+    mut doc: docling.doc.Doc,
+    parent: u32,
+    depth: u64,
+) -> () fails { docling.Error } {
+    let arr = j.nodes[rows_id.to_u64()]
+    if !(arr.kind is .Array) { return () }
+    let rows: Vec<u32> = []
+    for ai in arr.off.to_u64()..arr.off.to_u64() + arr.len.to_u64() {
+        let r = j.items[ai]
+        if get_type(j, r) == b"table_row" { rows.push(r) }
+    }
+    if rows.len() == 0 { return () }
+
+    let row_cells: Vec<Vec<u32>> = []
+    let row_spans: Vec<Vec<(u64, u64)>> = []
+    for ri in 0..rows.len() {
+        let rcells: Vec<u32> = []
+        let rspans: Vec<(u64, u64)> = []
+        if j.get(rows[ri], "content") is .Some(rcid) {
+            let carr = j.nodes[rcid.to_u64()]
+            if carr.kind is .Array {
+                for ci in carr.off.to_u64()..carr.off.to_u64() + carr.len.to_u64() {
+                    let cid = j.items[ci]
+                    let ct = get_type(j, cid)
+                    if ct == b"table_cell" || ct == b"table_header" {
+                        rcells.push(cid)
+                        rspans.push((
+                            declared_span(j, cid, "colspan", MAX_COLSPAN),
+                            declared_span(j, cid, "rowspan", MAX_ROWSPAN),
+                        ))
+                    }
+                }
+            }
+        }
+        row_cells.push(rcells)
+        row_spans.push(rspans)
+    }
+
+    let width = compute_table_width(row_spans)
+    let nrows = rows.len()
+    if nrows * width > docling.doc.MAX_GRID {
+        fail docling.Error.TooLarge { what: "Box Note table exceeds maximum grid size" }
+    }
+
+    let tbl = doc.open_table(parent)
+    let occupied = Vec.filled<bool>(nrows * (width + 4), false)
+    let stride = width + 4
+    let num_cols: u64 = 0
+    let cells: Vec<docling.doc.Cell> = []
+
+    for ri in 0..nrows {
+        let col_idx: u64 = 0
+        for ci in 0..row_cells[ri].len() {
+            let cid = row_cells[ri][ci]
+            let is_header = get_type(j, cid) == b"table_header"
+            while col_idx < stride && occupied[ri * stride + col_idx] { col_idx += 1 }
+            let (raw_cs, raw_rs) = row_spans[ri][ci]
+            let row_span = std.num.min(raw_rs, nrows - ri)
+            let rem_w = if width > col_idx { width - col_idx } else { 1 }
+            let col_span = std.num.min(raw_cs, rem_w)
+            let end_row = ri + row_span
+            let end_col = col_idx + col_span
+
+            let blocks_opt = j.get(cid, "content")
+            let text = match blocks_opt {
+                .Some(bid) => cell_text(j, bid),
+                .None => std.bytes.Bytes.new(),
+            }
+            let flags: u8 = if is_header { docling.doc.COL_HEADER } else { 0 }
+            let rich = docling.doc.NONE
+            if blocks_opt is .Some(bid) && cell_is_rich(j, bid) {
+                let grp = doc.group(.Unspecified, "table_cell", tbl)
+                add_blocks(j, bid, mut doc, grp, depth + 1)?
+                rich = grp
+            }
+            cells.push(docling.doc.Cell {
+                row: ri.to_u32(),
+                row_end: end_row.to_u32(),
+                col: col_idx.to_u32(),
+                col_end: end_col.to_u32(),
+                row_span: row_span.to_u32(),
+                col_span: col_span.to_u32(),
+                text: doc.put(text.view_of()),
+                flags,
+                rich,
+            })
+
+            for sr in ri..end_row {
+                for sc in col_idx..end_col {
+                    if sc < stride { occupied[sr * stride + sc] = true }
+                }
+            }
+            col_idx += col_span
+            if col_idx > num_cols { num_cols = col_idx }
+        }
+    }
+
+    doc.fill_table(tbl, cells, nrows.to_u32(), num_cols.to_u32())
+}
+
+priv fn cell_is_rich(j: docling.json.JsonDoc, blocks_id: u32) -> bool {
+    let arr = j.nodes[blocks_id.to_u64()]
+    if !(arr.kind is .Array) { return false }
+    let meaningful: Vec<u32> = []
+    for ai in arr.off.to_u64()..arr.off.to_u64() + arr.len.to_u64() {
+        let b = j.items[ai]
+        let bt = get_type(j, b)
+        if bt != b"paragraph" {
+            meaningful.push(b)
+        } else if j.get(b, "content") is .Some(cid) && collect_runs(j, cid).len() > 0 {
+            meaningful.push(b)
+        }
+    }
+    if meaningful.len() > 1 { return true }
+    for i in 0..meaningful.len() {
+        let b = meaningful[i]
+        if get_type(j, b) != b"paragraph" { return true }
+        if j.get(b, "content") is .Some(cid) {
+            let runs = collect_runs(j, cid)
+            for ri in 0..runs.len() {
+                if runs[ri].fmt != 0 || runs[ri].has_href { return true }
+            }
+        }
+    }
+    false
+}
+
+priv fn cell_text(j: docling.json.JsonDoc, blocks_id: u32) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    let arr = j.nodes[blocks_id.to_u64()]
+    if !(arr.kind is .Array) { return out }
+    for ai in arr.off.to_u64()..arr.off.to_u64() + arr.len.to_u64() {
+        let b = j.items[ai]
+        if j.get(b, "content") is .Some(cid) {
+            let raw = plain_text_arr(j, cid, 0)
+            let stripped = docling.text.strip(raw.view_of())
+            if stripped.len() > 0 {
+                if out.len() > 0 { out.push_byte(' ') }
+                out.push_bytes(stripped)
+            }
+        }
+    }
+    out
+}
+
+priv fn plain_text_arr(j: docling.json.JsonDoc, arr_id: u32, depth: u64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    if depth > MAX_BLOCK_DEPTH { return out }
+    let arr = j.nodes[arr_id.to_u64()]
+    if !(arr.kind is .Array) { return out }
+    for ai in arr.off.to_u64()..arr.off.to_u64() + arr.len.to_u64() {
+        let node = j.items[ai]
+        let nt = get_type(j, node)
+        if nt == b"text" {
+            if j.get(node, "text") is .Some(tid) {
+                if j.as_str(tid) is .Some(s) { out.push_bytes(s) }
+            }
+        } else if nt == b"hard_break" {
+            out.push_byte('\n')
+        } else if j.get(node, "content") is .Some(cid) {
+            let sub = plain_text_arr(j, cid, depth + 1)
+            out.push_bytes(sub.view_of())
+        }
+    }
+    out
+}
+
+priv fn collapse_runs(j: docling.json.JsonDoc, content_id: u32) -> Run {
+    let runs = collect_runs(j, content_id)
+    if runs.len() == 1 {
+        return Run {
+            text: make_bytes(runs[0].text.view_of()),
+            fmt: runs[0].fmt,
+            href: make_bytes(runs[0].href.view_of()),
+            has_href: runs[0].has_href,
+        }
+    }
+    let joined = std.bytes.Bytes.new()
+    for i in 0..runs.len() { joined.push_bytes(runs[i].text.view_of()) }
+    Run { text: joined, fmt: 0, href: std.bytes.Bytes.new(), has_href: false }
+}
+
+priv fn collect_runs(j: docling.json.JsonDoc, content_id: u32) -> Vec<Run> {
+    let runs: Vec<Run> = []
+    let arr = j.nodes[content_id.to_u64()]
+    if !(arr.kind is .Array) { return runs }
+    for ai in arr.off.to_u64()..arr.off.to_u64() + arr.len.to_u64() {
+        let node = j.items[ai]
+        let nt = get_type(j, node)
+        if nt == b"text" {
+            if j.get(node, "text") is .Some(tid) {
+                if j.as_str(tid) is .Some(s) && s.len() > 0 {
+                    let (fmt, href, has_href) = parse_marks(j, node)
+                    runs.push(Run { text: make_bytes(s), fmt, href, has_href })
+                }
+            }
+        } else if nt == b"hard_break" {
+            runs.push(Run { text: make_bytes(" "), fmt: 0, href: std.bytes.Bytes.new(), has_href: false })
+        }
+    }
+    runs
+}
+
+priv fn parse_marks(j: docling.json.JsonDoc, node_id: u32) -> (u8, std.bytes.Bytes, bool) {
+    let fmt: u8 = 0
+    let href = std.bytes.Bytes.new()
+    let has_href = false
+    let mid = match j.get(node_id, "marks") {
+        .Some(v) => v,
+        .None => return (fmt, href, has_href),
+    }
+    let arr = j.nodes[mid.to_u64()]
+    if !(arr.kind is .Array) { return (fmt, href, has_href) }
+    for ai in arr.off.to_u64()..arr.off.to_u64() + arr.len.to_u64() {
+        let mark = j.items[ai]
+        let mt = get_type(j, mark)
+        if mt == b"strong" {
+            fmt |= docling.doc.PLAIN | docling.doc.BOLD
+        } else if mt == b"em" {
+            fmt |= docling.doc.PLAIN | docling.doc.ITALIC
+        } else if mt == b"underline" {
+            fmt |= docling.doc.PLAIN | docling.doc.UNDERLINE
+        } else if mt == b"strikethrough" {
+            fmt |= docling.doc.PLAIN | docling.doc.STRIKE
+        } else if mt == b"link" {
+            if j.get(mark, "attrs") is .Some(aid) && j.nodes[aid.to_u64()].kind is .Object {
+                if j.get(aid, "href") is .Some(hid) {
+                    if j.as_str(hid) is .Some(raw_url) && raw_url.len() > 0 {
+                        let norm = validate_safe_url(raw_url)
+                        if norm.len() > 0 {
+                            href = norm
+                            has_href = true
+                        }
+                    }
+                }
+            }
+        }
+    }
+    (fmt, href, has_href)
+}
+
+/// Accept only valid `http`, `https`, or `mailto` URLs (matching `BoxNoteDocumentBackend._as_url`).
+priv fn validate_safe_url(raw: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    // Scheme must be http, https, or mailto
+    let colon = raw.find_byte(0, raw.len(), ':')
+    if colon == 0 || colon >= raw.len() { return out }
+    let ok_scheme = (colon == 4 && raw.eq_ignore_ascii_case(0, 4, "http"))
+        || (colon == 5 && raw.eq_ignore_ascii_case(0, 5, "https"))
+        || (colon == 6 && raw.eq_ignore_ascii_case(0, 6, "mailto"))
+    if !ok_scheme { return out }
+    if !docling.url.push_url(mut out, raw) {
+        out.clear()
+    }
+    out
+}

@@ -1,0 +1,103 @@
+/// Unit tests and deterministic hostile/mutation fuzz tests for `docling.calendar`.
+namespace docling.calendar
+
+priv fn info_ics(name: str) -> docling.Info { docling.Info { filename: name.clone(), dir: "" } }
+
+test "calendar: utf8 split fold and line endings" {
+    let raw = std.bytes.Bytes.new()
+    raw.push_str("BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nSUMMARY:Caf")
+    raw.push_byte(0xC3)
+    raw.push_str("\r\n ")
+    raw.push_byte(0xA9)
+    raw.push_str(" au lait\r\nORGANIZER;CN=\"Martin, Ca\r\n rla\":mailto:carla@example.com\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n")
+    let doc = convert(raw.view_of(), info_ics("fold.ics"))?
+    let txt = docling.markdown.write(doc, docling.markdown.Options { plain: true })?
+    assert(docling.text.find(txt.view_of(), 0, "Café au lait") < txt.len())
+    assert(docling.text.find(txt.view_of(), 0, "Organizer: \"Martin, Carla\" <carla@example.com>") < txt.len())
+}
+
+test "calendar: missing end recovery and lonely event" {
+    let raw = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VTIMEZONE\r\nTZID:Europe/Berlin\r\nBEGIN:VEVENT\r\nSUMMARY:Kept event\r\nEND:VTODO\r\nEND:VEVENT\r\nBEGIN:VEVENT\r\nSUMMARY:Truncated event\r\n"
+    let doc = convert(raw, info_ics("recover.ics"))?
+    let txt = docling.markdown.write(doc, docling.markdown.Options { plain: true })?
+    assert(docling.text.find(txt.view_of(), 0, "Kept event") < txt.len())
+    assert(docling.text.find(txt.view_of(), 0, "Truncated event") < txt.len())
+
+    let lonely = "BEGIN:VEVENT\r\nSUMMARY:Lonely event\r\nEND:VEVENT\r\n"
+    let doc2 = convert(lonely, info_ics("lonely.ics"))?
+    let txt2 = docling.markdown.write(doc2, docling.markdown.Options { plain: true })?
+    assert(docling.text.find(txt2.view_of(), 0, "Lonely event") < txt2.len())
+}
+
+test "calendar: non-calendar text fails cleanly" {
+    let r = try convert("Meeting on Monday at 10.\r\n", info_ics("bad.ics"))
+    assert(r is .Err(docling.Error.Malformed { .. }))
+}
+
+test "calendar: rrule and duration formatting" {
+    assert((describe_rrule("FREQ=WEEKLY;INTERVAL=2;BYDAY=TU") ?? std.bytes.Bytes.new()).view_of() == b"Every 2 weeks on Tuesday")
+    assert((describe_rrule("FREQ=MONTHLY;BYDAY=-1FR") ?? std.bytes.Bytes.new()).view_of() == b"Monthly on the last Friday")
+    assert((describe_rrule("FREQ=MONTHLY;BYDAY=MO") ?? std.bytes.Bytes.new()).view_of() == b"Monthly on every Monday")
+    assert((describe_rrule("FREQ=YEARLY;BYMONTHDAY=1,-1") ?? std.bytes.Bytes.new()).view_of() == b"Yearly on the 1st and last day of every month")
+    assert((describe_rrule("FREQ=MONTHLY;BYDAY=FR;BYMONTHDAY=13") ?? std.bytes.Bytes.new()).view_of() == b"Monthly on Friday on the 13th")
+    assert(describe_rrule("FREQ=MONTHLY;BYDAY=MO,TU;BYSETPOS=-1") is .None)
+    assert(describe_rrule("FREQ=FORTNIGHTLY") is .None)
+
+    assert(format_duration(parse_duration("P14D") ?? 0).view_of() == b"2 weeks")
+    assert(format_duration(parse_duration("P7DT30M") ?? 0).view_of() == b"7 days 30 minutes")
+}
+
+test "calendar: alarms and all-day events" {
+    let raw = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VTODO\r\nSUMMARY:T\r\nDUE:20261031T170000Z\r\nBEGIN:VALARM\r\nACTION:DISPLAY\r\nTRIGGER;RELATED=END:-PT30M\r\nEND:VALARM\r\nBEGIN:VALARM\r\nACTION:EMAIL\r\nTRIGGER:PT0S\r\nREPEAT:2\r\nDURATION:PT5M\r\nEND:VALARM\r\nEND:VTODO\r\nEND:VCALENDAR\r\n"
+    let doc = convert(raw, info_ics("alarm.ics"))?
+    let txt = docling.markdown.write(doc, docling.markdown.Options { plain: true })?
+    assert(docling.text.find(txt.view_of(), 0, "Display, 30 minutes before due") < txt.len())
+    assert(docling.text.find(txt.view_of(), 0, "Email, at start, repeated 2 times every 5 minutes") < txt.len())
+}
+
+priv fn cal_rng(mut s: u64) -> u64 {
+    s = s ^ (s << 13)
+    s = s ^ (s >> 7)
+    s = s ^ (s << 17)
+    s
+}
+
+test "calendar: mutation and hostile fuzz" {
+    let seeds: [view str; 3] = [
+        "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nMETHOD:REQUEST\r\nX-WR-CALNAME:Team\r\nBEGIN:VEVENT\r\nUID:1@x\r\nDTSTART;TZID=Europe/Berlin:20261120T100000\r\nDTEND;TZID=Europe/Berlin:20261120T110000\r\nRRULE:FREQ=MONTHLY;BYDAY=-2MO;COUNT=5\r\nSUMMARY:Meet\\, greet\\nnow\r\nATTENDEE;CN=\"A^'B\";ROLE=REQ-PARTICIPANT;PARTSTAT=ACCEPTED:mailto:a@x.com\r\nBEGIN:VALARM\r\nACTION:DISPLAY\r\nTRIGGER:-PT15M\r\nEND:VALARM\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n",
+        "BEGIN:VCALENDAR\r\nBEGIN:VFREEBUSY\r\nDTSTART:20261115T090000Z\r\nDTEND:20261115T120000Z\r\nFREEBUSY;FBTYPE=BUSY:20261115T090000Z/PT1H,20261115T110000Z/20261115T120000Z\r\nEND:VFREEBUSY\r\nEND:VCALENDAR\r\n",
+        "BEGIN:VCALENDAR\r\nBEGIN:VJOURNAL\r\nDTSTART;VALUE=DATE:20261020\r\nSUMMARY:Notes\r\nCATEGORIES:a,b,c\r\nATTACH;FMTTYPE=text/plain;ENCODING=BASE64;VALUE=BINARY;X-FILENAME=f.txt:SGVsbG8=\r\nEND:VJOURNAL\r\nEND:VCALENDAR\r\n",
+    ]
+    let rng: u64 = 0xCA1E_4DA2_BEEF_1234
+    for si in 0..seeds.len() {
+        let base: [u8] = seeds[si]
+        for _ in 0..40 {
+            let buf = base.to_vec()
+            let ops = (cal_rng(mut rng) % 6) + 1
+            for _ in 0..ops {
+                let kind = cal_rng(mut rng) % 4
+                if kind == 0 && buf.len() > 0 {
+                    let pos = cal_rng(mut rng) % buf.len()
+                    buf[pos] = (cal_rng(mut rng) & 0xFF).to_u8()
+                } else if kind == 1 && buf.len() > 4 {
+                    let pos = cal_rng(mut rng) % buf.len()
+                    let _ = try buf.remove(pos)
+                } else if kind == 2 && buf.len() < 4096 {
+                    let pos = cal_rng(mut rng) % (buf.len() + 1)
+                    let _ = try buf.insert(pos, (cal_rng(mut rng) & 0xFF).to_u8())
+                } else if buf.len() > 2 {
+                    let cut = cal_rng(mut rng) % buf.len()
+                    buf.truncate(cut)
+                }
+            }
+            let _ = try convert(buf, info_ics("fuzz.ics"))
+        }
+    }
+    let _ = try convert(b"", info_ics("empty.ics"))
+    let nuls = Vec.filled<u8>(512, 0)
+    let _ = try convert(nuls, info_ics("nuls.ics"))
+    // Deeply nested BEGIN spam
+    let deep = std.bytes.Bytes.new()
+    for _ in 0..200 { deep.push_str("BEGIN:VEVENT\r\n") }
+    let _ = try convert(deep.view_of(), info_ics("deep.ics"))
+}

@@ -1,0 +1,81 @@
+// SPDX-FileCopyrightText: The Docling Contributors
+// SPDX-License-Identifier: MIT
+namespace docling.pptx
+
+priv fn notes(mut zip: docling.zip.Zip, path: str, mut d: docling.doc.Doc, parent: u32, page: u32) fails { docling.Error } {
+    if path.is_empty() { return }
+    let x = docling.office.read(mut zip, path)?
+    let shape = x.child(shape_tree(x), "p:sp")
+    while shape != NONE {
+        let ph = placeholder(x, shape)
+        if std.bytes.eq(x.attr(ph, "type"), "body") {
+            let buf = std.bytes.Bytes.new()
+            frame_text(mut buf, x, x.child(shape, "p:txBody"))
+            let text = docling.text.strip(buf)
+            if text.len() > 0 {
+                let item = d.text(.Text, text, parent)
+                d.set_layer(item, .Notes)
+                d.add_prov(item, docling.doc.Prov { page, l: 0.0, t: 0.0, r: 0.0, b: 0.0,
+                    to: docling.text.count_chars(text).to_u32() })
+            }
+            return
+        }
+        shape = x.same(shape)
+    }
+}
+
+priv struct Author {
+    priv id: str
+    priv name: str
+}
+
+priv fn authors(mut zip: docling.zip.Zip, path: str) -> Vec<Author> fails { docling.Error } {
+    let out: Vec<Author> = []
+    if path.is_empty() { return out }
+    let x = docling.office.read(mut zip, path)?
+    let a = x.child(0, "p:cmAuthor")
+    while a != NONE {
+        let name = x.string(a, "name")
+        let initials = x.string(a, "initials")
+        if !name.is_empty() && !initials.is_empty() {
+            name.push(" (")
+            name.push(initials)
+            name.push(")")
+        }
+        if name.len() <= 16384 { out.push(Author { id: x.string(a, "id"), name }) }
+        a = x.same(a)
+    }
+    out.sort_by { a, b => std.text.cmp(a.id, b.id) }
+    out
+}
+
+priv fn author(list: [Author], id: [u8]) -> view str {
+    let lo: u64 = 0
+    let hi = list.len()
+    while lo < hi {
+        let mid = (hi + lo) / 2
+        match std.bytes.cmp(list[mid].id, id) {
+            .Less => { lo = mid + 1 },
+            .Greater => { hi = mid },
+            .Equal => { return list[mid].name },
+        }
+    }
+    ""
+}
+
+priv fn comments(mut zip: docling.zip.Zip, path: str, mut d: docling.doc.Doc, list: [Author], page: u32) fails { docling.Error } {
+    let x = docling.office.read(mut zip, path)?
+    let c = x.child(0, "p:cm")
+    while c != NONE {
+        let text = docling.text.strip(x.text(x.child(c, "p:text")))
+        if text.len() > 0 {
+            let name = author(list, x.attr(c, "authorId"))
+            let idx = x.string(c, "idx")
+            if idx.is_empty() { idx = "${page-1}" }
+            let group = docling.office.comment_group(mut d, "comment-slide$page-$idx")
+            docling.office.comment(mut d, group, NONE, name, x.attr(c, "dt"), text)
+            if d.pool.len() > 268435456 { fail .TooLarge { what: "PowerPoint comments" } }
+        }
+        c = x.same(c)
+    }
+}

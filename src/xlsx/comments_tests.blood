@@ -1,0 +1,23 @@
+namespace docling.xlsx
+
+test "Excel comment threads keep parents before replies, orphans and cycles" {
+    let p = Point {}
+    let notes: Vec<Note> = [
+        Note { point: p, id: "cycle1", parent: "cycle2", stamp: 1 },
+        Note { point: p, id: "cycle2", parent: "cycle1", stamp: 2 },
+        Note { point: p, id: "b", parent: "a", stamp: 4 },
+        Note { point: p, id: "a", stamp: 1 },
+        Note { point: p, id: "r", parent: "a", stamp: 3 },
+        Note { point: p, id: "orphan", parent: "missing", stamp: 2 },
+    ]
+    let expected: Vec<u32> = [3, 4, 2, 5, 0, 1]
+    assert order(notes) == expected
+}
+
+test "Excel threaded comment timestamps use milliseconds" {
+    let (a, first) = timestamp("2026-06-18T17:12:37.41")
+    let (b, second) = timestamp("2026-06-18T17:12:37.410345Z")
+    assert a == "2026-06-18T17:12:37.410"
+    assert b == "2026-06-18T17:12:37.410+00:00"
+    assert first < second
+}

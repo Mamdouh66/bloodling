@@ -1,0 +1,244 @@
+/// USPTO Patent Grant Full Text Data/APS (`pftaps`, 1976-2001) text parser.
+namespace docling.uspto
+
+priv fn eq_bytes(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+/// Match `^##STR\d+##$`.
+priv fn is_str_placeholder(s: [u8]) -> bool {
+    if s.len() < 8 { return false }
+    if s[0] != '#' || s[1] != '#' || s[2] != 'S' || s[3] != 'T' || s[4] != 'R' { return false }
+    if s[s.len() - 2] != '#' || s[s.len() - 1] != '#' { return false }
+    let digits = s[5..s.len() - 2]
+    if digits.len() == 0 { return false }
+    for i in 0..digits.len() {
+        if digits[i] < '0' || digits[i] > '9' { return false }
+    }
+    true
+}
+
+/// Split a line on the first run of 2+ Unicode whitespace chars (`re.split(r"\s{2,}", line, maxsplit=1)`).
+/// Returns `(has_two_cols, col0_end, col1_start)`.
+priv fn split_two_plus_spaces(line: [u8]) -> (bool, u64, u64) {
+    let i: u64 = 0
+    while i < line.len() {
+        let cp = docling.text.char_at(line, i)
+        if docling.text.is_space(cp) {
+            let run_start = i
+            let count: u64 = 0
+            while i < line.len() {
+                let c2 = docling.text.char_at(line, i)
+                if docling.text.is_space(c2) {
+                    count += 1
+                    i += docling.text.char_len(line, i)
+                } else {
+                    break
+                }
+            }
+            if count >= 2 {
+                return (true, run_start, i)
+            }
+        } else {
+            i += docling.text.char_len(line, i)
+        }
+    }
+    (false, line.len(), line.len())
+}
+
+priv fn is_known_aps_field(f: [u8]) -> bool {
+    eq_bytes(f, "WKU") || eq_bytes(f, "TTL") || eq_bytes(f, "PAR")
+        || eq_bytes(f, "PA1") || eq_bytes(f, "PA2") || eq_bytes(f, "PA3")
+        || eq_bytes(f, "PAL") || eq_bytes(f, "PAC") || eq_bytes(f, "NUM")
+        || eq_bytes(f, "NAM") || eq_bytes(f, "ICL") || eq_bytes(f, "ISD")
+        || eq_bytes(f, "APD") || eq_bytes(f, "PNO") || eq_bytes(f, "APN")
+        || eq_bytes(f, "APT") || eq_bytes(f, "CNT")
+}
+
+priv fn is_aps_para_field(f: [u8]) -> bool {
+    eq_bytes(f, "PAR") || eq_bytes(f, "PA1") || eq_bytes(f, "PA2") || eq_bytes(f, "PA3")
+}
+
+priv fn is_aps_body_section(s: [u8]) -> bool {
+    eq_bytes(s, "BSUM") || eq_bytes(s, "DETD") || eq_bytes(s, "DRWD")
+}
+
+priv fn get_last_text_child(doc: docling.doc.Doc, parent: u32) -> u32 {
+    if parent == docling.doc.NONE { return docling.doc.NONE }
+    let c = doc.nodes[parent.to_u64()].first
+    let last_text: u32 = docling.doc.NONE
+    while c != docling.doc.NONE {
+        if doc.nodes[c.to_u64()].kind == .Text {
+            last_text = c
+        }
+        c = doc.nodes[c.to_u64()].next
+    }
+    last_text
+}
+
+priv fn aps_parent_at(parents: Map<u32, u32>, level: u32) -> u32 {
+    let p = parents.lookup(level) ?? docling.doc.NONE
+    if p == docling.doc.NONE { docling.doc.BODY } else { p }
+}
+
+priv fn aps_store_section(
+    mut doc: docling.doc.Doc,
+    mut parents: Map<u32, u32>,
+    mut level: u32,
+    section: [u8],
+) -> u32 {
+    let heading_text: view str = if eq_bytes(section, "ABST") {
+        "ABSTRACT"
+    } else if eq_bytes(section, "CLMS") {
+        "CLAIMS"
+    } else {
+        return level
+    }
+    let next_level: u32 = if parents.contains(2u32) { 2u32 } else { 1u32 }
+    let p = aps_parent_at(parents, next_level)
+    let hid = doc.heading(heading_text, next_level, p)
+    parents.insert(next_level + 1, hid)
+    next_level + 1
+}
+
+priv fn aps_store_content(
+    mut doc: docling.doc.Doc,
+    mut parents: Map<u32, u32>,
+    level: u32,
+    section: [u8],
+    field: [u8],
+    value: [u8],
+) -> u32 {
+    if field.len() == 0 || !is_known_aps_field(field) {
+        return level
+    }
+
+    if eq_bytes(field, "TTL") {
+        let p = aps_parent_at(parents, level)
+        let tid = doc.text(.Title, value, p)
+        parents.insert(level + 1, tid)
+        return level + 1
+    }
+
+    if eq_bytes(field, "PAL") && eq_bytes(section, "ABST") {
+        let p = parents.lookup(level) ?? docling.doc.NONE
+        let abst = get_last_text_child(doc, p)
+        if abst != docling.doc.NONE {
+            let old = doc.get(doc.nodes[abst.to_u64()].text)
+            let joined = std.bytes.Bytes.with_capacity(old.len() + 1 + value.len())
+            joined.push_bytes(old)
+            joined.push_byte(' ')
+            joined.push_bytes(value)
+            // Upstream mutates `.text` only, leaving `.orig` as the first PAL value.
+            doc.set_text(abst, joined.view_of())
+        } else {
+            let _ = doc.text(.Paragraph, value, aps_parent_at(parents, level))
+        }
+        return level
+    }
+
+    if eq_bytes(field, "NUM") && eq_bytes(section, "CLMS") {
+        let _ = doc.text(.Paragraph, "", aps_parent_at(parents, level))
+        return level
+    }
+
+    if is_aps_para_field(field) && eq_bytes(section, "CLMS") {
+        let p = parents.lookup(level) ?? docling.doc.NONE
+        let last_claim = get_last_text_child(doc, p)
+        if last_claim == docling.doc.NONE {
+            last_claim = doc.text(.Paragraph, "", aps_parent_at(parents, level))
+        }
+        let v_stripped = docling.text.strip(value)
+        let old = doc.get(doc.nodes[last_claim.to_u64()].text)
+        let joined = std.bytes.Bytes.with_capacity(old.len() + 1 + v_stripped.len())
+        if old.len() > 0 {
+            joined.push_bytes(old)
+            joined.push_byte(' ')
+        }
+        joined.push_bytes(v_stripped)
+        // Upstream mutates `.text` only, leaving `.orig` as `""`.
+        doc.set_text(last_claim, joined.view_of())
+        return level
+    }
+
+    if eq_bytes(field, "PAC") && is_aps_body_section(section) {
+        let next_level: u32 = if parents.contains(2u32) { 2u32 } else { 1u32 }
+        let p = aps_parent_at(parents, next_level)
+        let hid = doc.heading(value, next_level, p)
+        parents.insert(next_level + 1, hid)
+        return next_level + 1
+    }
+
+    if is_aps_para_field(field) && is_aps_body_section(section) {
+        let _ = doc.text(.Paragraph, value, aps_parent_at(parents, level))
+        return level
+    }
+
+    level
+}
+
+/// Parse a USPTO APS (`pftaps`) plain-text patent file.
+pub fn parse_aps(data: [u8], info: docling.Info) -> docling.doc.Doc fails { docling.Error } {
+    let ok = try { std.bytes.validate_utf8(data)?; true } catch { std.Malformed { .. } => false }
+    if !ok { fail .Malformed { what: "USPTO APS input is not valid UTF-8" } }
+
+    let fname = if info.filename.len() > 0 { info.filename.clone() } else { "file" }
+    let doc = docling.doc.Doc.new(fname.clone())
+    doc.origin = .Some(docling.doc.Origin {
+        mime: "text/plain"
+        hash: 0
+        filename: fname
+    })
+
+    let parents: Map<u32, u32> = Map.new()
+    parents.insert(1u32, docling.doc.NONE)
+    let level: u32 = 1
+
+    let section = std.bytes.Bytes.new()
+    let key = std.bytes.Bytes.new()
+    let value = std.bytes.Bytes.new()
+
+    // Iterate lines matching Python `str.splitlines()` (splits on \n, \r\n, \r).
+    let at: u64 = 0
+    while at < data.len() {
+        let start = at
+        let end = std.bytes.next_line(data, mut at)
+        let line = data[start..end]
+
+        let (has_two, c0_end, c1_start) = split_two_plus_spaces(line)
+        let col0 = line[0..c0_end]
+
+        if key.len() > 0 && value.len() > 0 && (!has_two || col0.len() > 0) {
+            level = aps_store_content(mut doc, mut parents, level, section.view_of(), key.view_of(), value.view_of())
+            key.clear()
+            value.clear()
+        }
+
+        if !has_two {
+            section.clear()
+            section.push_bytes(col0)
+            level = aps_store_section(mut doc, mut parents, mut level, section.view_of())
+        } else {
+            let col1 = line[c1_start..line.len()]
+            if col0.len() > 0 {
+                key.clear()
+                key.push_bytes(col0)
+                value.clear()
+                value.push_bytes(col1)
+            } else if !is_str_placeholder(col1) {
+                value.push_byte(' ')
+                value.push_bytes(col1)
+            }
+        }
+    }
+
+    if key.len() > 0 && value.len() > 0 {
+        let _ = aps_store_content(mut doc, mut parents, level, section.view_of(), key.view_of(), value.view_of())
+    }
+
+    doc
+}

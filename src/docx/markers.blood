@@ -1,0 +1,229 @@
+/// List and heading counters as text, for every number format that upstream renders.
+namespace docling.docx
+
+/// `w:numFmt`. The order matters: `is_visible` and `is_odd` compare positions.
+@derive(Copy, Eq)
+enum Fmt {
+    /// No `w:numFmt` element.
+    Missing
+    Decimal
+    LowerRoman
+    UpperRoman
+    LowerLetter
+    UpperLetter
+    DecimalZero
+    ChineseCounting
+    ChineseCountingThousand
+    ChineseLegalSimplified
+    IdeographDigital
+    IdeographTraditional
+    IdeographZodiac
+    JapaneseCounting
+    DecimalFullWidth
+    DecimalEnclosedCircle
+    None
+    Bullet
+    Other
+}
+
+fn Fmt.parse(s: [u8]) -> Fmt {
+    let name = std.bytes.to_str(s) ?? ""
+    match name {
+        "decimal" => .Decimal,
+        "lowerRoman" => .LowerRoman,
+        "upperRoman" => .UpperRoman,
+        "lowerLetter" => .LowerLetter,
+        "upperLetter" => .UpperLetter,
+        "decimalZero" => .DecimalZero,
+        "chineseCounting" => .ChineseCounting,
+        "chineseCountingThousand" => .ChineseCountingThousand,
+        "chineseLegalSimplified" => .ChineseLegalSimplified,
+        "ideographDigital" => .IdeographDigital,
+        "ideographTraditional" => .IdeographTraditional,
+        "ideographZodiac" => .IdeographZodiac,
+        "japaneseCounting" => .JapaneseCounting,
+        "decimalFullWidth" => .DecimalFullWidth,
+        "decimalEnclosedCircle" => .DecimalEnclosedCircle,
+        "none" => .None,
+        "bullet" => .Bullet,
+        _ => .Other,
+    }
+}
+
+/// Whether the format shows a number.
+fn Fmt.is_visible(f: Fmt) -> bool {
+    match f {
+        .Missing | .None | .Bullet | .Other => false,
+        _ => true,
+    }
+}
+
+/// Whether the number is anything but plain digits.
+fn Fmt.is_odd(f: Fmt) -> bool { f.is_visible() && f != Fmt.Decimal }
+
+priv const DIGITS: [str; 10] = ["", "一", "二", "三", "四", "五", "六", "七", "八", "九"]
+priv const LEGAL_DIGITS: [str; 10] = ["", "壹", "贰", "叁", "肆", "伍", "陆", "柒", "捌", "玖"]
+priv const UNITS: [str; 4] = ["", "十", "百", "千"]
+priv const LEGAL_UNITS: [str; 4] = ["", "拾", "佰", "仟"]
+priv const STEMS: [str; 10] = ["甲", "乙", "丙", "丁", "戊", "己", "庚", "辛", "壬", "癸"]
+priv const BRANCHES: [str; 12] = ["子", "丑", "寅", "卯", "辰", "巳", "午", "未", "申", "酉", "戌", "亥"]
+priv struct Roman { value: i64, text: str }
+priv const ROMAN: [Roman; 13] = [
+    Roman { value: 1000, text: "M" }, Roman { value: 900, text: "CM" }, Roman { value: 500, text: "D" },
+    Roman { value: 400, text: "CD" }, Roman { value: 100, text: "C" }, Roman { value: 90, text: "XC" },
+    Roman { value: 50, text: "L" }, Roman { value: 40, text: "XL" }, Roman { value: 10, text: "X" },
+    Roman { value: 9, text: "IX" }, Roman { value: 5, text: "V" }, Roman { value: 4, text: "IV" }, Roman { value: 1, text: "I" },
+]
+
+/// Word shows no marker from this number on.
+priv const CJK_LIMIT: i64 = 1_000_000
+/// Letters and Roman numerals grow with the number. Beyond this it is written with digits, so that a
+/// hostile start value cannot fill the memory. Upstream has no limit.
+priv const LONG_LIMIT: i64 = 1_000_000
+
+/// Append a counter in a number format.
+fn push_counter(mut out: std.bytes.Bytes, n: i64, f: Fmt) {
+    match f {
+        .LowerLetter => push_letters(mut out, n, 'a'),
+        .UpperLetter => push_letters(mut out, n, 'A'),
+        .LowerRoman => {
+            let from = out.len()
+            push_roman(mut out, n)
+            for i in from..out.len() {
+                let c = out.byte(i)
+                if c >= 'A' && c <= 'Z' { out.set(i, c + 32) }
+            }
+        }
+        .UpperRoman => push_roman(mut out, n),
+        .DecimalZero => {
+            if n >= 0 && n < 10 { out.push_byte('0') }
+            out.push_i64(n)
+        }
+        _ => {
+            if n < 0 {
+                out.push_i64(n)
+            } else {
+                push_cjk(mut out, n, f)
+            }
+        }
+    }
+}
+
+priv fn push_letters(mut out: std.bytes.Bytes, n: i64, base: u8) {
+    if n <= 0 || n > LONG_LIMIT { out.push_i64(n); return }
+    let c = base + ((n - 1) % 26).to_u8()
+    for _ in 0..(n - 1) / 26 + 1 { out.push_byte(c) }
+}
+
+priv fn push_roman(mut out: std.bytes.Bytes, n: i64) {
+    if n <= 0 || n > LONG_LIMIT { out.push_i64(n); return }
+    let left = n
+    for r in ROMAN {
+        while left >= r.value {
+            out.push_str(r.text)
+            left -= r.value
+        }
+    }
+}
+
+priv fn push_cjk(mut out: std.bytes.Bytes, n: i64, f: Fmt) {
+    match f {
+        .ChineseCounting => {
+            if n >= 100 || n == 0 { push_digits(mut out, n, "○"); return }
+            if n >= 20 { out.push_str(DIGITS[(n / 10).to_u64()]) }
+            if n >= 10 { out.push_str("十") }
+            out.push_str(DIGITS[(n % 10).to_u64()])
+        }
+        .ChineseCountingThousand => {
+            if n == 0 { out.push_str("〇"); return }
+            if n >= CJK_LIMIT { return }
+            if n >= 10 && n < 20 {
+                out.push_str("十")
+                out.push_str(DIGITS[(n % 10).to_u64()])
+                return
+            }
+            push_grouped(mut out, n, DIGITS, UNITS, "万", "〇")
+        }
+        .ChineseLegalSimplified => {
+            if n == 0 { out.push_str("零"); return }
+            if n < CJK_LIMIT { push_grouped(mut out, n, LEGAL_DIGITS, LEGAL_UNITS, "萬", "零") }
+        }
+        .IdeographDigital => push_digits(mut out, n, "〇"),
+        .IdeographTraditional => push_sequence(mut out, n, STEMS),
+        .IdeographZodiac => push_sequence(mut out, n, BRANCHES),
+        .JapaneseCounting => {
+            if n == 0 { out.push_str("〇"); return }
+            if n >= CJK_LIMIT { return }
+            let myriads = n / 10_000
+            if myriads > 0 {
+                if myriads == 1 { out.push_str("一") } else { push_japanese(mut out, myriads, false) }
+                out.push_str("万")
+            }
+            push_japanese(mut out, n % 10_000, myriads > 0)
+        }
+        .DecimalFullWidth => {
+            let from = out.len()
+            out.push_i64(n)
+            let digits = out.view_range(from, out.len()).to_vec()
+            out.truncate(from)
+            for d in digits { let _ = out.push_scalar(0xFF10 + (d - '0').to_u32()) }
+        }
+        .DecimalEnclosedCircle => {
+            if n >= 1 && n <= 20 { let _ = out.push_scalar(0x2460 + (n - 1).to_u32()) } else { out.push_i64(n) }
+        }
+        _ => out.push_i64(n),
+    }
+}
+
+/// Each decimal digit as a Chinese one.
+priv fn push_digits(mut out: std.bytes.Bytes, n: i64, zero: str) {
+    let power: i64 = 1
+    while n / power >= 10 { power *= 10 }
+    while power > 0 {
+        let d = (n / power % 10).to_u64()
+        out.push_str(if d == 0 { zero } else { DIGITS[d] })
+        power /= 10
+    }
+}
+
+priv fn push_sequence(mut out: std.bytes.Bytes, n: i64, symbols: [str]) {
+    if n >= 1 && n <= symbols.len().to_i64() { out.push_str(symbols[(n - 1).to_u64()]) } else { out.push_i64(n) }
+}
+
+/// Digits with their units, for 1 to 999,999.
+priv fn push_grouped(mut out: std.bytes.Bytes, n: i64, digits: [str], units: [str], myriad: str, zero: str) {
+    let started = false
+    let pending = false
+    let power: i64 = 100_000
+    let p: u64 = 5
+    while power > 0 {
+        let d = (n / power % 10).to_u64()
+        if d == 0 {
+            pending = started
+        } else {
+            if pending { out.push_str(zero) }
+            pending = false
+            out.push_str(digits[d])
+            out.push_str(units[p % 4])
+            started = true
+        }
+        if p == 4 && n >= 10_000 { out.push_str(myriad) }
+        if p == 0 { break }
+        p -= 1
+        power /= 10
+    }
+}
+
+/// 0 to 9,999; the digit one is left out in front of a unit.
+priv fn push_japanese(mut out: std.bytes.Bytes, n: i64, explicit_thousand: bool) {
+    let power: i64 = 1000
+    for k in 0u64..3u64 {
+        let d = (n / power % 10).to_u64()
+        if d > 0 {
+            if d > 1 || (k == 0 && explicit_thousand) { out.push_str(DIGITS[d]) }
+            out.push_str(UNITS[3 - k])
+        }
+        power /= 10
+    }
+    out.push_str(DIGITS[(n % 10).to_u64()])
+}

@@ -1,0 +1,366 @@
+/// Finding out the encoding of an HTML file, the way BeautifulSoup does it for upstream.
+///
+/// If a file names no encoding and is no UTF-8, upstream lets a statistical detector guess. Here it is
+/// Windows-1252 then, the most common one by far.
+namespace docling.html
+
+/// An encoding that a file can be read with.
+@derive(Copy, Eq)
+priv enum Charset {
+    Utf8
+    Ascii
+    Latin1
+    /// A set in `PAGES`.
+    Page { at: u64 }
+    Utf16 { big: bool }
+    Utf32 { big: bool }
+    Cjk { set: docling.cjk.Set }
+    Unknown
+}
+
+/// Whether a file can be read as it is: it is UTF-8, and it does not say otherwise.
+priv fn is_utf8(s: [u8]) -> bool {
+    if (try std.bytes.validate_utf8(s)) is .Err(_) { return false }
+    if s.len() >= 3 && s[0] == 0xEF && s[1] == 0xBB && s[2] == 0xBF { return false }
+    let name = declared(s)
+    if name.len() > 0 && charset(name) != .Utf8 { return false }
+    s.find_byte(0, s.len(), 0) == s.len()
+}
+
+/// The text of a file as UTF-8.
+priv fn decode(data: [u8]) -> std.bytes.Bytes fails { docling.Error } {
+    let n = data.len()
+    let body = data
+    let mark: Charset = .Unknown
+    if n >= 4 && (data[2] != 0 || data[3] != 0) && data[0] == 0xFE && data[1] == 0xFF {
+        mark = .Utf16 { big: true }
+        body = data[2..]
+    } else if n >= 4 && (data[2] != 0 || data[3] != 0) && data[0] == 0xFF && data[1] == 0xFE {
+        mark = .Utf16 { big: false }
+        body = data[2..]
+    } else if n >= 3 && data[0] == 0xEF && data[1] == 0xBB && data[2] == 0xBF {
+        mark = .Utf8
+        body = data[3..]
+    } else if n >= 4 && data[0] == 0 && data[1] == 0 && data[2] == 0xFE && data[3] == 0xFF {
+        mark = .Utf32 { big: true }
+        body = data[4..]
+    } else if n >= 4 && data[0] == 0xFF && data[1] == 0xFE {
+        mark = .Utf32 { big: false }
+        body = data[4..]
+    }
+    let named = charset(declared(body))
+    let guess = guess_wide(body)
+    let out = std.bytes.Bytes.new()
+    for c in [mark, named, guess, Charset.Utf8, Charset.Page { at: page_of("cp1252").to_u64() }] {
+        out.clear()
+        if read_as(mut out, body, c) { return out }
+    }
+    // Nothing fits, so read it as UTF-8 and mark the bytes that make no sense.
+    out.clear()
+    out.push_str(std.text.from_utf8_lossy(body))
+    out
+}
+
+/// UTF-16 without a byte order mark, by the zeros around the first `<`.
+priv fn guess_wide(s: [u8]) -> Charset {
+    if s.len() < 4 { return .Unknown }
+    if s[0] == '<' && s[1] == 0 && s[2] != 0 { return .Utf16 { big: false } }
+    if s[0] == 0 && s[1] == '<' && s[2] == 0 { return .Utf16 { big: true } }
+    .Unknown
+}
+
+/// The name of the encoding in an XML declaration or in a `<meta>` near the start, or an empty string.
+priv fn declared(s: [u8]) -> [u8] {
+    let none = s[0..0]
+    let end = std.num.min(s.len(), 1024)
+    let i: u64 = 0
+    while i < end && docling.text.space_len(s, i) == 1 { i += 1 }
+    if i + 1 < end && s[i] == '<' && s[i + 1] == '?' {
+        let stop = s.find_byte(i, end, '\n')
+        let k = stop
+        // The last `encoding=` of the line that has all the rest after it.
+        while k > i {
+            k -= 1
+            if stop - k < 11 || !s.eq_ignore_ascii_case(k, k + 9, "encoding=") || !is_quote(s[k + 9]) { continue }
+            let to = k + 10
+            while to < stop && !is_quote(s[to]) { to += 1 }
+            if s.find(to, stop, "?>") < stop { return s[k + 10..to] }
+        }
+    }
+    end = std.num.min(s.len(), std.num.max(2048, s.len() / 20))
+    i = s.find_byte(0, end, '<')
+    while i < end {
+        let k = i + 1
+        while k < end && docling.text.space_len(s, k) == 1 { k += 1 }
+        if end - k > 4 && s.eq_ignore_ascii_case(k, k + 4, "meta") {
+            let name = meta_charset(s[k + 4..end])
+            if name.len() > 0 { return name }
+        }
+        i = s.find_byte(i + 1, end, '<')
+    }
+    none
+}
+
+@inline
+priv fn is_quote(b: u8) -> bool { b == '"' || b == '\'' }
+
+/// The value after the last `charset=` of a tag.
+priv fn meta_charset(s: [u8]) -> [u8] {
+    let close = s.find_byte(0, s.len(), '>')
+    let k = close
+    while k > 1 {
+        k -= 1
+        if close - k < 8 || !s.eq_ignore_ascii_case(k, k + 7, "charset") { continue }
+        let i = k + 7
+        while i < close && docling.text.space_len(s, i) == 1 { i += 1 }
+        if i >= close || s[i] != '=' { continue }
+        i += 1
+        while i < close && docling.text.space_len(s, i) == 1 { i += 1 }
+        if i < close && is_quote(s[i]) { i += 1 }
+        let to = i
+        while to < close && !(s[to] == ' ' || s[to] == '/' || s[to] == ';' || is_quote(s[to])) { to += 1 }
+        if to < s.len() { return s[i..to] }
+    }
+    s[0..0]
+}
+
+/// The encoding with a name.
+priv fn charset(name: [u8]) -> Charset {
+    let key = std.bytes.Bytes.new()
+    for b in name {
+        if key.len() > 24 { return .Unknown }
+        if b != '-' && b != '_' && b != ' ' && b != ':' && b != '.' { key.push_byte(lower(b)) }
+    }
+    let k = key.view_of()
+    let page = page_of(k)
+    if page >= 0 { return .Page { at: page.to_u64() } }
+    match std.text.from_utf8_slice(k) ?? "" {
+        "utf8" | "u8" | "cp65001" => .Utf8,
+        "ascii" | "usascii" | "646" | "ansix341968" => .Ascii,
+        "latin1" | "iso88591" | "latin" | "l1" | "8859" | "cp819" => .Latin1,
+        _ => match docling.cjk.named(std.text.from_utf8_slice(k) ?? "") {
+            .Some(set) => .Cjk { set },
+            .None => .Unknown,
+        },
+    }
+}
+
+/// Decode everything, or return false if some bytes don't fit.
+priv fn read_as(mut out: std.bytes.Bytes, s: [u8], c: Charset) -> bool {
+    match c {
+        .Utf8 => {
+            if (try std.bytes.validate_utf8(s)) is .Err(_) { return false }
+            out.push_bytes(s)
+        },
+        .Ascii => {
+            if !std.bytes.is_ascii(s) { return false }
+            out.push_bytes(s)
+        },
+        .Latin1 => for b in s { let _ = out.push_scalar(b.to_u32()) },
+        .Page { at } => for b in s {
+            if b < 0x80 { out.push_byte(b); continue }
+            let x = PAGES[at * 128 + (b - 0x80).to_u64()]
+            if x == 0xFFFF { return false }
+            let _ = out.push_scalar(x.to_u32())
+        },
+        .Utf16 { big } => {
+            if s.len() % 2 != 0 { return false }
+            let i: u64 = 0
+            while i < s.len() {
+                let u = pair(s, i, big)
+                i += 2
+                if u >= 0xD800 && u < 0xE000 {
+                    if u >= 0xDC00 || i >= s.len() { return false }
+                    let v = pair(s, i, big)
+                    if v < 0xDC00 || v >= 0xE000 { return false }
+                    u = 0x1_0000 + ((u - 0xD800) << 10) + (v - 0xDC00)
+                    i += 2
+                }
+                let _ = out.push_scalar(u)
+            }
+        },
+        .Utf32 { big } => {
+            if s.len() % 4 != 0 { return false }
+            let i: u64 = 0
+            while i < s.len() {
+                let a = pair(s, i, big)
+                let b = pair(s, i + 2, big)
+                let u = if big { (a << 16) | b } else { (b << 16) | a }
+                if u > 0x10_FFFF || (u >= 0xD800 && u < 0xE000) { return false }
+                let _ = out.push_scalar(u)
+                i += 4
+            }
+        },
+        .Cjk { set } => return docling.cjk.decode(mut out, s, set, false),
+        .Unknown => return false,
+    }
+    true
+}
+
+/// Decode `data` with a named character set into UTF-8.
+/// Returns `.None` if the charset name is unknown/unsupported, or if `!replace` and invalid bytes are found.
+/// When `replace` is true, invalid byte sequences are replaced with U+FFFD (matching Python's `errors="replace"`).
+pub fn decode_charset(data: [u8], name: [u8], replace: bool) -> Option<std.bytes.Bytes> {
+    let key = std.bytes.Bytes.new()
+    for b in name {
+        if key.len() > 24 { return .None }
+        if b != '-' && b != '_' && b != ' ' && b != ':' && b != '.' { key.push_byte(lower(b)) }
+    }
+    let k = key.view_of()
+    let ks = std.text.from_utf8_slice(k) ?? ""
+    if ks == "utf8sig" {
+        let body = if data.len() >= 3 && data[0] == 0xEF && data[1] == 0xBB && data[2] == 0xBF { data[3..] } else { data }
+        return decode_utf8(body, replace)
+    }
+    if ks == "utf16" || ks == "u16" {
+        if data.len() >= 2 && data[0] == 0xFE && data[1] == 0xFF { return decode_utf16(data[2..], true, replace) }
+        if data.len() >= 2 && data[0] == 0xFF && data[1] == 0xFE { return decode_utf16(data[2..], false, replace) }
+        return decode_utf16(data, false, replace)
+    }
+    if ks == "utf16be" { return decode_utf16(data, true, replace) }
+    if ks == "utf16le" { return decode_utf16(data, false, replace) }
+    if ks == "utf32" || ks == "u32" {
+        if data.len() >= 4 && data[0] == 0 && data[1] == 0 && data[2] == 0xFE && data[3] == 0xFF {
+            return decode_utf32(data[4..], true, replace)
+        }
+        if data.len() >= 4 && data[0] == 0xFF && data[1] == 0xFE && data[2] == 0 && data[3] == 0 {
+            return decode_utf32(data[4..], false, replace)
+        }
+        return decode_utf32(data, false, replace)
+    }
+    if ks == "utf32be" { return decode_utf32(data, true, replace) }
+    if ks == "utf32le" { return decode_utf32(data, false, replace) }
+
+    let c = charset(name)
+    match c {
+        .Utf8 => decode_utf8(data, replace),
+        .Ascii => {
+            let out = std.bytes.Bytes.new()
+            for b in data {
+                if b < 0x80 {
+                    out.push_byte(b)
+                } else if replace {
+                    let _ = out.push_scalar(0xFFFD)
+                } else {
+                    return .None
+                }
+            }
+            .Some(out)
+        },
+        .Latin1 => {
+            let out = std.bytes.Bytes.new()
+            for b in data { let _ = out.push_scalar(b.to_u32()) }
+            .Some(out)
+        },
+        .Page { at } => {
+            let out = std.bytes.Bytes.new()
+            for b in data {
+                if b < 0x80 { out.push_byte(b); continue }
+                let x = PAGES[at * 128 + (b - 0x80).to_u64()]
+                if x == 0xFFFF {
+                    if replace { let _ = out.push_scalar(0xFFFD); continue }
+                    return .None
+                }
+                let _ = out.push_scalar(x.to_u32())
+            }
+            .Some(out)
+        },
+        .Utf16 { big } => decode_utf16(data, big, replace),
+        .Utf32 { big } => decode_utf32(data, big, replace),
+        .Cjk { set } => {
+            let out = std.bytes.Bytes.new()
+            if docling.cjk.decode(mut out, data, set, replace) { .Some(out) } else { .None }
+        },
+        .Unknown => .None,
+    }
+}
+
+priv fn decode_utf8(data: [u8], replace: bool) -> Option<std.bytes.Bytes> {
+    if (try std.bytes.validate_utf8(data)) is .Ok(_) {
+        let out = std.bytes.Bytes.new()
+        out.push_bytes(data)
+        return .Some(out)
+    }
+    if !replace { return .None }
+    let out = std.bytes.Bytes.new()
+    out.push_str(std.text.from_utf8_lossy(data))
+    .Some(out)
+}
+
+priv fn decode_utf16(s: [u8], big: bool, replace: bool) -> Option<std.bytes.Bytes> {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i + 1 < s.len() {
+        let u = pair(s, i, big)
+        i += 2
+        if u >= 0xD800 && u < 0xE000 {
+            if u < 0xDC00 && i + 1 < s.len() {
+                let v = pair(s, i, big)
+                if v >= 0xDC00 && v < 0xE000 {
+                    let _ = out.push_scalar(0x1_0000 + ((u - 0xD800) << 10) + (v - 0xDC00))
+                    i += 2
+                    continue
+                }
+            }
+            if !replace { return .None }
+            let _ = out.push_scalar(0xFFFD)
+            continue
+        }
+        let _ = out.push_scalar(u)
+    }
+    if i < s.len() {
+        if !replace { return .None }
+        let _ = out.push_scalar(0xFFFD)
+    }
+    .Some(out)
+}
+
+priv fn decode_utf32(s: [u8], big: bool, replace: bool) -> Option<std.bytes.Bytes> {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i + 3 < s.len() {
+        let a = pair(s, i, big)
+        let b = pair(s, i + 2, big)
+        let u = if big { (a << 16) | b } else { (b << 16) | a }
+        i += 4
+        if u > 0x10_FFFF || (u >= 0xD800 && u < 0xE000) {
+            if !replace { return .None }
+            let _ = out.push_scalar(0xFFFD)
+        } else {
+            let _ = out.push_scalar(u)
+        }
+    }
+    if i < s.len() {
+        if !replace { return .None }
+        let _ = out.push_scalar(0xFFFD)
+    }
+    .Some(out)
+}
+
+@inline
+priv fn pair(s: [u8], i: u64, big: bool) -> u32 {
+    if big { (s[i].to_u32() << 8) | s[i + 1].to_u32() } else { (s[i + 1].to_u32() << 8) | s[i].to_u32() }
+}
+
+/// Decode text that starts with a byte order mark, or that is Windows-1252. Return false if it can't be.
+pub fn push_marked(mut out: std.bytes.Bytes, s: [u8]) -> bool {
+    let n = s.len()
+    if n >= 4 && s[0] == 0xFF && s[1] == 0xFE && s[2] == 0 && s[3] == 0 {
+        return read_as(mut out, s[4..], .Utf32 { big: false })
+    }
+    if n >= 4 && s[0] == 0 && s[1] == 0 && s[2] == 0xFE && s[3] == 0xFF {
+        return read_as(mut out, s[4..], .Utf32 { big: true })
+    }
+    if n >= 3 && s[0] == 0xEF && s[1] == 0xBB && s[2] == 0xBF { return read_as(mut out, s[3..], .Utf8) }
+    if n >= 2 && s[0] == 0xFF && s[1] == 0xFE { return read_as(mut out, s[2..], .Utf16 { big: false }) }
+    if n >= 2 && s[0] == 0xFE && s[1] == 0xFF { return read_as(mut out, s[2..], .Utf16 { big: true }) }
+    read_as(mut out, s, .Page { at: page_of("cp1252").to_u64() })
+}
+
+/// Decode UTF-16 without a byte order mark. Return false if it is none.
+pub fn push_utf16(mut out: std.bytes.Bytes, s: [u8], big: bool) -> bool { read_as(mut out, s, .Utf16 { big }) }
+
+/// Decode code page 437, which old ZIP programs write names in.
+pub fn push_cp437(mut out: std.bytes.Bytes, s: [u8]) -> bool {
+    read_as(mut out, s, .Page { at: page_of("cp437").to_u64() })
+}

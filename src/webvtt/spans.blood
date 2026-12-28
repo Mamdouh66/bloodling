@@ -1,0 +1,137 @@
+// SPDX-FileCopyrightText: The Docling Contributors
+// SPDX-License-Identifier: MIT
+namespace docling.webvtt
+
+@derive(Copy, Eq)
+priv enum Tag { Root, Class, Bold, Italic, Underline, Voice, Language, Ruby, Reading }
+
+@derive(Copy)
+priv struct Frame {
+    priv tag: Tag = .Root
+    priv voice: docling.doc.Span = docling.doc.NO_SPAN
+    priv fmt: u8 = 0
+    priv hidden: bool = false
+    priv content: bool = false
+}
+
+priv fn tag(s: [u8]) -> Tag {
+    if s.len() == 1 {
+        return match s[0] {
+            'b' => .Bold, 'i' => .Italic, 'u' => .Underline, 'v' => .Voice, 'c' => .Class, _ => .Root,
+        }
+    }
+    if std.bytes.eq(s, "lang") { return .Language }
+    if std.bytes.eq(s, "ruby") { return .Ruby }
+    if std.bytes.eq(s, "rt") { return .Reading }
+    .Root
+}
+
+priv fn language(s: [u8]) -> bool {
+    let first = true
+    let n: u64 = 0
+    for c in s {
+        if c == '-' {
+            if n < 2 { return false }
+            first = false
+            n = 0
+        } else {
+            if !std.text.is_ascii_alpha(c) && (first || c < '0' || c > '9') { return false }
+            n += 1
+            if n > 8 || (first && n > 3) { return false }
+        }
+    }
+    n >= 2
+}
+
+/// The raw bytes have already been validated. References cannot introduce
+/// a line ending or a cue arrow.
+priv fn decode(mut doc: docling.doc.Doc, s: [u8]) -> docling.doc.Span {
+    let from = doc.pool.len()
+    html.decode_entities_into(s, .Data, mut doc.pool)
+    let out = doc.pool.view_range(from, doc.pool.len())
+    if out.find_byte2(0, out.len(), '\n', '\r') < out.len() || arrow(out) { return docling.doc.NO_SPAN }
+    docling.doc.Span { off: from.to_u32(), len: out.len().to_u32() }
+}
+
+priv fn flush(mut doc: docling.doc.Doc, mut pieces: Vec<Piece>, mut text: std.bytes.Bytes, frame: Frame, line: u64) -> bool {
+    if text.len() == 0 { return true }
+    let value = decode(mut doc, text.view_of())
+    text.clear()
+    if !value.is_some() { return false }
+    if !frame.hidden {
+        pieces.push(Piece { text: value, fmt: frame.fmt, voice: frame.voice, line })
+    }
+    true
+}
+
+priv fn payload(s: [u8], mut doc: docling.doc.Doc, mut pieces: Vec<Piece>) -> bool fails { docling.Error } {
+    let stack = [Frame {}; 201]
+    let depth: u64 = 0
+    let line: u64 = 0
+    let text = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < s.len() {
+        if pieces.len() >= 1000000 { fail .TooLarge { what: "WebVTT text spans" } }
+        let end = s.find_byte2(i, s.len(), '<', '\n')
+        if i < end {
+            text.push_bytes(s[i..end])
+            stack[depth].content = true
+        }
+        if end == s.len() { break }
+        i = end + 1
+        if s[end] == '\n' {
+            if !flush(mut doc, mut pieces, mut text, stack[depth], line) { return false }
+            if !stack[depth].hidden && stack[depth].content { line += 1 }
+            continue
+        }
+        let close = s.find_byte3(i, s.len(), '>', '<', '\n')
+        if close == s.len() || s[close] != '>' { return false }
+        let closing = i < close && s[i] == '/'
+        if closing { i += 1 }
+        let inside = s[i..close]
+        i = close + 1
+        if inside.len() == 0 { return false }
+        if !std.text.is_ascii_alpha(inside[0]) {
+            if !closing && timestamp(inside) >= 0.0 { continue }
+            return false
+        }
+        let name_end = inside.find_byte3(0, inside.len(), '.', ' ', '\t')
+        let kind = tag(inside[..name_end])
+        // Unrecognized tags and time markers vanish before text is split.
+        if kind == .Root { continue }
+        let annotation = inside.find_byte2(name_end, inside.len(), ' ', '\t')
+        let classes = inside[name_end..annotation]
+        if classes.len() != 0 && (classes[classes.len()-1] == '.' ||
+            classes.find(0, classes.len(), "..") < classes.len() ||
+            classes.find_byte(0, classes.len(), '&') < classes.len()) { continue }
+        if !flush(mut doc, mut pieces, mut text, stack[depth], line) { return false }
+        if closing {
+            if kind == .Ruby && depth > 0 && stack[depth].tag == .Reading { depth -= 1 }
+            if depth > 0 && stack[depth].tag == kind { depth -= 1 }
+            continue
+        }
+        if kind == .Reading && stack[depth].tag != .Ruby { continue }
+        if depth >= docling.MAX_DEPTH.to_u64() { fail .TooLarge { what: "WebVTT nesting" } }
+        let note = docling.doc.NO_SPAN
+        if annotation + 1 < inside.len() {
+            let value = docling.text.strip(inside[annotation+1..])
+            if value.len() == 0 { return false }
+            if kind == .Language && !language(value) { return false }
+            note = decode(mut doc, value)
+            if !note.is_some() { return false }
+        } else if kind == .Voice || kind == .Language { return false }
+        stack[depth].content = true
+        let frame = Frame { tag: kind, content: false, ..stack[depth] }
+        match kind {
+            .Bold => { frame.fmt |= docling.doc.PLAIN | docling.doc.BOLD },
+            .Italic => { frame.fmt |= docling.doc.PLAIN | docling.doc.ITALIC },
+            .Underline => { frame.fmt |= docling.doc.PLAIN | docling.doc.UNDERLINE },
+            .Reading => { frame.hidden = true },
+            .Voice => { frame.voice = note },
+            _ => (),
+        }
+        depth += 1
+        stack[depth] = frame
+    }
+    flush(mut doc, mut pieces, mut text, stack[depth], line)
+}

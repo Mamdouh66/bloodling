@@ -1,0 +1,181 @@
+// SPDX-FileCopyrightText: The Docling Contributors
+// SPDX-License-Identifier: MIT
+namespace docling.pptx
+
+priv fn date_format(code: [u8]) -> bool {
+    let month = false
+    let time = false
+    let i: u64 = 0
+    while i < code.len() {
+        let c = std.text.ascii_lower(code[i])
+        i += 1
+        if c == '"' || c == '[' {
+            let end: u8 = if c == '[' { ']' } else { '"' }
+            i = code.find_byte(i, code.len(), end) + 1
+        } else if c == '\\' || c == '_' || c == '*' { i += 1 }
+        else if c == 'y' || c == 'd' { return true }
+        else if c == 'm' { month = true }
+        else if c == 'h' || c == 's' { time = true }
+    }
+    month && !time
+}
+
+priv fn date_axis(x: docling.office.Part, axis: u32, cat: u32) -> bool {
+    if axis == NONE { return false }
+    if std.bytes.eq(x.local(axis), "dateAx") { return true }
+    let fmt = x.child(axis, "c:numFmt")
+    if fmt != NONE && !docling.office.truth(x.attr(fmt, "sourceLinked")) {
+        return date_format(x.attr(fmt, "formatCode"))
+    }
+    date_format(x.text(x.child(x.find(cat, "c:numCache"), "c:formatCode")))
+}
+
+priv fn pair(mut out: std.bytes.Bytes, n: u64) {
+    if n < 10 { out.push_byte('0') }
+    out.push_u64(n)
+}
+
+priv fn chart_date(mut out: std.bytes.Bytes, value: f64, mac: bool) -> bool {
+    if value < 0.0 || value > 3000000.0 { return false }
+    let seconds = std.f64.round_ties_even(value * 86400.0).to_u64()
+    let offset: i64 = if mac { 24107 } else if value < 60.0 { 25568 } else { 25569 }
+    let days = (seconds / 86400).to_i64() - offset
+    if days > 2932896 { return false }
+    let dt = std.time.civil_from_days(days)
+    out.push_u64(dt.year.to_u64())
+    out.push_byte('-')
+    pair(mut out, dt.month.to_u64())
+    out.push_byte('-')
+    pair(mut out, dt.day.to_u64())
+    if seconds % 86400 != 0 {
+        out.push_byte('T')
+        pair(mut out, seconds / 3600 % 24)
+        out.push_byte(':')
+        pair(mut out, seconds / 60 % 60)
+        out.push_byte(':')
+        pair(mut out, seconds % 60)
+    }
+    true
+}
+
+priv fn value_text(mut d: docling.doc.Doc, mut buf: std.bytes.Bytes, text: [u8], date: bool, mac: bool) -> docling.doc.Span {
+    let n = std.num.parse_f64_bytes(text) ?? return d.put(text)
+    if !std.f64.is_finite(n) { return d.put(text) }
+    buf.clear()
+    if date {
+        if !chart_date(mut buf, n, mac) { return d.put(text) }
+    } else if n == n.trunc() && n > -9e18 && n < 9e18 {
+        buf.push_i64(n.to_i64())
+    } else { docling.text.push_float(mut buf, n) }
+    d.put(buf)
+}
+
+priv fn points(mut d: docling.doc.Doc, x: docling.office.Part, source: u32, max: u64, numeric: bool, date: bool) -> docling.office.Column {
+    let column = docling.office.Column {}
+    if source == NONE { return column }
+    let raw = x.attr(x.find(source, "c:ptCount"), "val")
+    let count: u64 = 0
+    for c in raw {
+        if c < '0' || c > '9' { return column }
+        if count < max { count = count * 10 + (c-'0').to_u64() }
+    }
+    let mac = docling.office.truth(x.attr(x.child(0, "c:date1904"), "val"))
+    let buf = std.bytes.Bytes.new()
+    let pt = x.find(source, "c:pt")
+    while pt != NONE {
+        let index = x.number(pt, "idx", NONE).to_u64()
+        if index < max && index < count {
+            column.pad(index + 1, docling.doc.NO_SPAN)
+            let text = x.text(x.child(pt, "c:v"))
+            if !numeric || !column.values[index].is_some() {
+                column.values[index] = if numeric || date { value_text(mut d, mut buf, text, date, mac) } else { d.put(text) }
+            }
+        }
+        pt = x.same(pt)
+    }
+    column
+}
+
+@derive(Copy)
+priv struct Series {
+    priv node: u32
+    priv order: u32
+    priv plot: u32
+}
+
+priv fn chart_data(mut d: docling.doc.Doc, x: docling.office.Part, plots: [u32]) -> u32 fails { docling.Error } {
+    let series: Vec<Series> = []
+    for plot in plots {
+        let s = x.child(plot, "c:ser")
+        while s != NONE {
+            let order = x.number(x.child(s, "c:order"), "val", NONE)
+            if order == NONE { return NONE }
+            series.push(Series { node: s, order, plot })
+            s = x.same(s)
+        }
+    }
+    if series.len() == 0 { return NONE }
+    series.sort_by { a,b =>
+        if a.plot != b.plot { if a.plot < b.plot { Ordering.Less } else { Ordering.Greater } }
+        else { by_coordinate(a.order.to_f64(), b.order.to_f64(), a.node, b.node) }
+    }
+    let limit = docling.office.max_rows(1 + series.len())
+    let columns: Vec<docling.office.Column> = []
+    let corner = docling.doc.EMPTY
+    let attempts: u64 = 0
+    for plot in plots {
+        attempts += 1
+        if attempts > 256 { fail .TooLarge { what: "PowerPoint chart plots" } }
+        let cat = x.child(x.child(plot, "c:ser"), "c:cat")
+        let axis = docling.office.axis(x, plot, false)
+        corner = docling.office.title(mut d, x, axis, " ")
+        columns = docling.office.levels(mut d, x, cat, limit)
+        if columns.len() > 0 { break }
+        let values = points(mut d, x, cat, limit, false, date_axis(x, axis, cat))
+        if values.values.len() > 0 {
+            columns.push(values)
+            break
+        }
+    }
+    if columns.len() == 0 { columns.push(docling.office.Column {}) }
+    columns[0].name = corner
+    let categories = columns.len()
+    for item in series {
+        let tag = x.local(item.plot)
+        let xy = std.bytes.eq(tag, "scatterChart") || std.bytes.eq(tag, "bubbleChart")
+        let val = x.child(item.node, if xy { "c:yVal" } else { "c:val" })
+        let c = points(mut d, x, val, limit, true, false)
+        c.name = d.put(x.text(x.find(x.child(item.node, "c:tx"), "c:v")))
+        columns.push(c)
+    }
+    docling.office.chart_table(mut d, columns, categories)?
+}
+
+priv fn chart_picture(mut d: docling.doc.Doc, parent: u32, box: docling.doc.Prov, title: docling.doc.Span, table: u32) -> u32 {
+    let caption = NONE
+    if title.len > 0 {
+        caption = d.add(docling.doc.Node { kind: .Text, label: .Caption, layer: .Body, text: title, orig: title }, parent)
+        let prov = with_text(box, d.get(title))
+        d.add_prov(caption, prov)
+    }
+    let picture = d.picture(parent)
+    if caption != NONE { d.add_caption(picture, caption) }
+    d.add_prov(picture, box)
+    let at = d.meta(picture)
+    d.metas[at].chart = table
+    picture
+}
+
+priv fn chart(mut d: docling.doc.Doc, x: docling.office.Part, parent: u32, box: docling.doc.Prov) fails { docling.Error } {
+    let plots = docling.office.plots(x)
+    let root = x.child(0, "c:chart")
+    let body = x.child(x.child(x.child(root, "c:title"), "c:tx"), "c:rich")
+    let text = std.bytes.Bytes.new()
+    frame_text(mut text, x, body)
+    let title = if docling.text.strip(text).len() != 0 { d.put(docling.text.strip(text)) }
+        else { docling.office.title(mut d, x, root, "\n") }
+    let data = chart_data(mut d, x, plots)?
+    let pic = chart_picture(mut d, parent, box, title, data)
+    if plots.len() == 0 { docling.office.classify(mut d, pic, "") }
+    for plot in plots { docling.office.classify(mut d, pic, x.local(plot)) }
+}

@@ -1,0 +1,154 @@
+// SPDX-FileCopyrightText: The Docling Contributors
+// SPDX-License-Identifier: MIT
+namespace docling.csv
+
+@derive(Copy)
+priv struct Dialect {
+    priv sep: u8 = ','
+    priv quote: u8 = '"'
+    priv skip_space: bool = false
+    // A sep= line can specify a multi-byte character.
+    priv scalar: u32 = 0
+}
+
+priv fn sep_hint(head: [u8]) -> Option<Dialect> {
+    if head.len() < 5 || (head[0] | 32) != 's' || (head[1] | 32) != 'e' ||
+        (head[2] | 32) != 'p' || head[3] != '=' { return .None }
+    let .Ok(ch) = try std.bytes.decode_utf8_at(head, 4) else { return .None }
+    let c = ch.c
+    if docling.unicode.is_alnum(c) || c == 34 || (c < 32 && c != 9) ||
+        (c >= 127 && c <= 160) || (c > 127 && std.text.is_whitespace(c)) ||
+        (c >= 0x200b && c <= 0x200f) || c == 0xfeff { return .None }
+    for b in head[4 + ch.len..] {
+        if b != ' ' && b != '\t' { return .None }
+    }
+    .Some(Dialect { sep: head[4], scalar: if c > 127 { c } else { 0 } })
+}
+
+@inline
+priv fn separator(s: [u8], i: u64, d: Dialect) -> u64 {
+    if i == s.len() || s[i] != d.sep { return 0 }
+    if d.scalar == 0 { return 1 }
+    let .Ok(ch) = try std.bytes.decode_utf8_at(s, i) else { return 0 }
+    if ch.c == d.scalar { ch.len } else { 0 }
+}
+
+@inline
+priv fn plain_end(s: [u8], start: u64, d: Dialect) -> u64 {
+    let i = start
+    while i < s.len() {
+        i = s.find_byte2(i, s.len(), d.sep, '\n')
+        if i == s.len() || s[i] == '\n' || d.scalar == 0 || separator(s, i, d) != 0 { break }
+        i += 1
+    }
+    i
+}
+
+/// Strict CSV. Quoting is special only at the start of a field. The only
+/// accepted escape is a doubled quote, even if the sample has none.
+priv fn quoted(s: [u8], mut pos: u64, d: Dialect, mut buf: std.bytes.Bytes) -> bool {
+    let start = pos + 1
+    while start < s.len() {
+        let end = s.find_byte(start, s.len(), d.quote)
+        if end == s.len() { return false }
+        pos = end + 1
+        if pos == s.len() || s[pos] != d.quote {
+            buf.push_bytes(s[start..end])
+            return pos == s.len() || s[pos] == '\n' || separator(s, pos, d) != 0
+        }
+        buf.push_bytes(s[start..pos])
+        start = pos + 1
+    }
+    false
+}
+
+/// Sniffer validates the first physical line strictly. When a sample
+/// suggests a colon it counts fields with Python's permissive reader.
+priv fn header_fields(s: [u8], d: Dialect, strict: bool) -> u64 {
+    let i: u64 = 0
+    let count: u64 = 1
+    while i < s.len() {
+        if d.skip_space { while i < s.len() && s[i] == ' ' { i += 1 } }
+        if i < s.len() && s[i] == d.quote {
+            i += 1
+            loop {
+                let q = s.find_byte(i, s.len(), d.quote)
+                if q == s.len() { return if strict { 0 } else { count } }
+                i = q + 1
+                if i == s.len() || s[i] != d.quote { break }
+                i += 1
+            }
+            if strict && i < s.len() && s[i] != d.sep && s[i] != '\n' { return 0 }
+        }
+        i = plain_end(s, i, d)
+        if i == s.len() || s[i] == '\n' { break }
+        i += 1
+        count += 1
+    }
+    count
+}
+
+priv fn parse(s: [u8], info: docling.Info) -> docling.doc.Doc fails { docling.Error } {
+    let filename = if info.filename.is_empty() { "file.csv" } else { info.filename.clone() }
+    let doc = docling.doc.Doc.new(if info.filename.is_empty() { "file.csv" } else { info.stem() })
+    doc.origin = .Some(docling.doc.Origin { filename, hash: 0, mime: "text/csv" })
+    let i: u64 = 0
+    while i < s.len() && s[i] == '\n' { i += 1 }
+    let end = s.find_byte(i, s.len(), '\n')
+    let d = if sep_hint(s[i..end]) is .Some(hint) {
+        i = end
+        hint
+    } else {
+        sniff(s[i..], end - i)
+    }
+    // Estimate only from a short prefix. Quoted separators may inflate the
+    // estimate, so cap the hint even when the source is very large.
+    if s.len() >= 65536 {
+        let sample = s[..16384]
+        let count = std.bytes.count_byte(sample, d.sep) + std.bytes.count_byte(sample, '\n')
+        let hint = (count + 1) * s.len() / sample.len()
+        doc.cells.reserve(std.num.min(hint + hint / 16, 2000000))
+        doc.pool.reserve(std.num.min(s.len(), 33554432))
+    }
+    let row: u32 = 0
+    let cols: u32 = 0
+    while i < s.len() {
+        if s[i] == '\n' {
+            i += 1
+            continue
+        }
+        let col: u32 = 0
+        loop {
+            if d.skip_space { while i < s.len() && s[i] == ' ' { i += 1 } }
+            let off = doc.pool.len()
+            if i < s.len() && s[i] == d.quote {
+                if !quoted(s, mut i, d, mut doc.pool) {
+                    fail .Malformed { what: "invalid quoted CSV field" }
+                }
+            } else {
+                let start = i
+                i = plain_end(s, i, d)
+                doc.pool.push_bytes(s[start..i])
+            }
+            let text = docling.doc.Span { off: off.to_u32(), len: (doc.pool.len() - off).to_u32() }
+            if doc.cells.len() >= 10_000_000 { fail .TooLarge { what: "CSV cell count" } }
+            doc.cells.push(docling.doc.Cell {
+                row, row_end: row + 1, col, col_end: col + 1, text,
+                flags: if row == 0 { docling.doc.COL_HEADER } else { 0 }
+            })
+            col += 1
+            if i == s.len() || s[i] == '\n' { break }
+            i += separator(s, i, d)
+        }
+        cols = std.num.max(cols, col)
+        row += 1
+    }
+    if row > 0 {
+        // Bound the dense grid a downstream exporter might materialize.
+        let positions = row.to_u64() * cols.to_u64()
+        if positions > doc.cells.len() + docling.doc.MAX_GRID { fail .TooLarge { what: "CSV grid" } }
+        let _ = doc.open_table(docling.doc.BODY)
+        doc.tables[0] = docling.doc.Table { start: 0, count: doc.cells.len().to_u32(), rows: row, cols }
+    }
+    doc
+}

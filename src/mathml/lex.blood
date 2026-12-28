@@ -1,0 +1,286 @@
+/// Splits LaTeX into tokens, the way latex2mathml's regular expression does.
+namespace docling.mathml
+
+/// Not in `COMMANDS`.
+const C_NONE: u16 = 0xFFFF
+/// Reading this token is an error.
+const C_BROKEN: u16 = 0xFFFE
+
+/// A token: a piece of `Tree.pool`, and its place in `COMMANDS` if it is there.
+@derive(Copy, Eq)
+struct Token { at: u32, len: u32, cmd: u16 }
+
+/// Whether `a` sorts before `b`, byte by byte.
+priv fn less(a: [u8], b: [u8]) -> bool {
+    let n = std.num.min(a.len(), b.len())
+    for i in 0..n { if a[i] != b[i] { return a[i] < b[i] } }
+    a.len() < b.len()
+}
+
+/// The place of a name in `COMMANDS`, or `C_NONE`.
+fn command(s: [u8]) -> u16 {
+    let low: u64 = 0
+    let high = COMMANDS.len()
+    while low < high {
+        let mid = (low + high) / 2
+        let name: [u8] = COMMANDS[mid].name
+        if less(name, s) { low = mid + 1 } else { high = mid }
+    }
+    if low < COMMANDS.len() && std.bytes.eq(COMMANDS[low].name, s) { low.to_u16() } else { C_NONE }
+}
+
+/// The character with a LaTeX name, or 0.
+fn symbol(s: [u8]) -> u32 {
+    let low: u64 = 0
+    let high = SYMBOLS.len()
+    while low < high {
+        let mid = (low + high) / 2
+        let name: [u8] = SYMBOLS[mid]
+        if less(name, s) { low = mid + 1 } else { high = mid }
+    }
+    if low < SYMBOLS.len() && std.bytes.eq(SYMBOLS[low], s) { SYMBOL_CODES[low] } else { 0 }
+}
+
+/// Append `&#x0222B;`.
+fn push_code(mut out: std.bytes.Bytes, c: u32) {
+    out.push_str("&#x")
+    out.push_hex(c.to_u64(), 5, .Upper)
+    out.push_byte(';')
+}
+
+/// The length of the decimal digit at `i`, or 0.
+priv fn digit_len(s: [u8], i: u64) -> u64 {
+    if i >= s.len() { return 0 }
+    if s[i] < 0x80 { return if s[i] >= '0' && s[i] <= '9' { 1u64 } else { 0u64 } }
+    if docling.unicode.is_decimal(docling.text.char_at(s, i)) { docling.text.char_len(s, i) } else { 0 }
+}
+
+fn starts_with_digit(s: [u8]) -> bool { digit_len(s, 0) > 0 }
+
+priv fn digits_end(s: [u8], from: u64) -> u64 {
+    let i = from
+    while digit_len(s, i) > 0 { i += digit_len(s, i) }
+    i
+}
+
+/// The end of `\d+(\.\d+)?`, or `from`.
+priv fn number_end(s: [u8], from: u64) -> u64 {
+    let i = digits_end(s, from)
+    if i == from || i >= s.len() || s[i] != '.' { return i }
+    let k = digits_end(s, i + 1)
+    if k > i + 1 { k } else { i }
+}
+
+priv fn blank_end(s: [u8], from: u64) -> u64 {
+    let i = from
+    while i < s.len() && docling.text.is_space(docling.text.char_at(s, i)) { i += docling.text.char_len(s, i) }
+    i
+}
+
+priv fn letters_end(s: [u8], from: u64) -> u64 {
+    let i = from
+    while i < s.len() && std.text.is_ascii_alpha(s[i]) { i += 1 }
+    i
+}
+
+priv const UNITS: [str; 12] = ["in", "mm", "cm", "pt", "em", "ex", "pc", "bp", "dd", "cc", "sp", "mu"]
+
+priv fn is_unit(s: [u8], i: u64) -> bool {
+    if i + 2 > s.len() { return false }
+    for u in UNITS { if std.bytes.eq(s[i..i + 2], u) { return true } }
+    false
+}
+
+priv const TEXT_COMMANDS: [str; 22] = ["\\clap", "\\class", "\\color", "\\emph", "\\fbox", "\\hbox", "\\href", "\\llap",
+    "\\mbox", "\\rlap", "\\style", "\\tag", "\\text", "\\textbf", "\\textcolor", "\\textit", "\\textmd", "\\textnormal",
+    "\\textrm", "\\textsf", "\\texttt", "\\textup"]
+
+/// Read all tokens. They go to `tokens` in reverse, so that the next one is the last.
+fn Tree.lex(mut t: Tree, s: [u8]) -> Vec<Token> {
+    let out: Vec<Token> = []
+    let i: u64 = 0
+    while i < s.len() { i = t.lex_one(mut out, s, i) }
+    out.reverse()
+    out
+}
+
+/// Add a token, with the changes that the tokenizer makes to some.
+priv fn Tree.emit(mut t: Tree, mut out: Vec<Token>, s: [u8]) {
+    let measure = s.len() >= 2 && is_unit(s, s.len() - 2) && starts_with_digit(s)
+    if measure || s.starts_with("\\begin") || s.starts_with("\\end") || s.starts_with("\\operatorname") {
+        let at = t.pool.len()
+        for c in s { if c != ' ' { t.pool.push_byte(c) } }
+        out.push(t.token_from(at))
+    } else {
+        out.push(t.token(s))
+    }
+}
+
+/// Read what starts at `i`, and return where it ends.
+priv fn Tree.lex_one(mut t: Tree, mut out: Vec<Token>, s: [u8], i: u64) -> u64 {
+    let c = s[i]
+    if c == '%' {
+        let end = std.bytes.find_byte(s, i, s.len(), '\n')
+        return std.num.max(end, i + 1)
+    }
+    if std.text.is_ascii_alpha(c) {
+        out.push(t.token(s[i..i + 1]))
+        return i + 1
+    }
+    if (c == '_' || c == '^') && digit_len(s, i + 1) > 0 {
+        let end = i + 1 + digit_len(s, i + 1)
+        out.push(t.token(s[i..i + 1]))
+        out.push(t.token(s[i + 1..end]))
+        return end
+    }
+    if c == '-' || digit_len(s, i) > 0 {
+        // The number may also end in front of its fraction, but no unit follows there.
+        let end = number_end(s, if c == '-' { i + 1 } else { i })
+        if end > i + 1 || c != '-' {
+            let unit = blank_end(s, end)
+            if end > (if c == '-' { i + 1 } else { i }) && is_unit(s, unit) {
+                t.emit(mut out, s[i..unit + 2])
+                return unit + 2
+            }
+            if c != '-' {
+                out.push(t.token(s[i..end]))
+                return end
+            }
+        }
+    }
+    if c == '.' {
+        let end = digits_end(s, i + 1)
+        out.push(t.token(s[i..end]))
+        return end
+    }
+    if c == '\\' && i + 1 < s.len() { return t.lex_command(mut out, s, i) }
+    let len = docling.text.char_len(s, i)
+    if !docling.text.is_space(docling.text.char_at(s, i)) { out.push(t.token(s[i..i + len])) }
+    i + len
+}
+
+priv fn Tree.lex_command(mut t: Tree, mut out: Vec<Token>, s: [u8], i: u64) -> u64 {
+    let n = s[i + 1]
+    let space = docling.text.is_space(docling.text.char_at(s, i + 1))
+    if space || n == '\\' || n == '[' || n == ']' || n == '{' || n == '}' || n == '!' || n == ',' || n == ':' || n == '>'
+        || n == ';' || n == '|' || n == '_' || n == '%' || n == '#' || n == '$' || n == '&' {
+        let end = i + 1 + docling.text.char_len(s, i + 1)
+        out.push(t.token(s[i..end]))
+        return end
+    }
+    let word = letters_end(s, i + 1)
+    if word == i + 1 {
+        // A backslash by itself.
+        out.push(t.token(s[i..i + 1]))
+        return i + 1
+    }
+    let name = s[i..word]
+    let open = blank_end(s, word)
+    if std.bytes.eq(name, "\\begin") || std.bytes.eq(name, "\\end") {
+        if open < s.len() && s[open] == '{' {
+            let k = letters_end(s, open + 1)
+            if k > open + 1 {
+                if k < s.len() && s[k] == '*' { k += 1 }
+                if k < s.len() && s[k] == '}' {
+                    t.emit(mut out, s[i..k + 1])
+                    return k + 1
+                }
+            }
+        }
+    }
+    if std.bytes.eq(name, "\\operatorname") || std.bytes.eq(name, "\\operatornamewithlimits") {
+        let star = std.bytes.eq(name, "\\operatorname") && word < s.len() && s[word] == '*'
+        let from = if star { blank_end(s, word + 1) } else { open }
+        if from < s.len() && s[from] == '{' {
+            let k = from + 1
+            while k < s.len() && (std.text.is_ascii_alpha(s[k]) || s[k] == '*' || docling.text.is_space(docling.text.char_at(s, k))) {
+                k += docling.text.char_len(s, k)
+            }
+            if k > from + 1 && k < s.len() && s[k] == '}' {
+                t.emit(mut out, s[i..k + 1])
+                return k + 1
+            }
+        }
+    }
+    let takes_text = std.bytes.eq(name, "\\underbar")
+    for x in TEXT_COMMANDS { if std.bytes.eq(name, x) { takes_text = true } }
+    if takes_text {
+        let end = word
+        if std.bytes.eq(name, "\\tag") && word < s.len() && s[word] == '*' {
+            end = word + 1
+            open = blank_end(s, end)
+        }
+        if open < s.len() && s[open] == '{' {
+            let close = std.bytes.find_byte(s, open, s.len(), '}')
+            if close < s.len() {
+                let content = s[open + 1..close]
+                out.push(t.token(s[i..end]))
+                if content.len() == 0 || content[0] != '%' { t.emit(mut out, content) }
+                return close + 1
+            }
+        }
+        open = blank_end(s, word)
+    }
+    if word - i <= 6 && (std.bytes.eq(name, "\\frac") || std.bytes.eq(name, "\\cfrac") || std.bytes.eq(name, "\\dfrac")
+        || std.bytes.eq(name, "\\tfrac")) {
+        let first = if open < s.len() && s[open] == '.' { 1u64 } else { digit_len(s, open) }
+        if first > 0 {
+            out.push(t.token(name))
+            out.push(t.token(s[open..open + first]))
+            let k = blank_end(s, open + first)
+            let second = if k < s.len() && s[k] == '.' { 1u64 } else { digit_len(s, k) }
+            // Without a second argument the match still takes the space.
+            if second > 0 { out.push(t.token(s[k..k + second])) }
+            return k + second
+        }
+    }
+    if name.starts_with("\\math") {
+        if t.lex_font(mut out, s, i, word) { return word + 3 }
+    }
+    if name.starts_with("\\verb") {
+        // `\verb|text|`, where the delimiter can be a letter.
+        let from = i + 5
+        if from < s.len() && s[from] != '\n' {
+            let len = docling.text.char_len(s, from)
+            let line = std.bytes.find_byte(s, from, s.len(), '\n')
+            let close = std.bytes.find(s, from + len, line, s[from..from + len])
+            if close < line {
+                out.push(t.token("\\verb"))
+                out.push(t.token(s[from + len..close]))
+                return close + len
+            }
+        }
+        out.push(Token { at: 0, len: 0, cmd: C_BROKEN })
+        return word
+    }
+    // A few commands of the `\math` family name a character.
+    let c = if name.starts_with("\\math") && !t.is_not_font(name) { symbol(name) } else { 0u32 }
+    if c != 0 { out.push(t.code(c)) } else { t.emit(mut out, name) }
+    word
+}
+
+priv fn Tree.is_not_font(t: Tree, name: [u8]) -> bool {
+    let c = command(name)
+    c != C_NONE && COMMANDS[c.to_u64()].flags & NOT_FONT != 0
+}
+
+priv const NOT_FONTS: [str; 10] = ["ring", "bin", "close", "inner", "op", "open", "ord", "punct", "rel", "strut"]
+
+/// `\mathbb{R}`: one token if the character exists, else four.
+priv fn Tree.lex_font(mut t: Tree, mut out: Vec<Token>, s: [u8], i: u64, word: u64) -> bool {
+    let rest = s[i + 5..word]
+    if rest.len() == 0 { return false }
+    for c in rest { if !std.text.is_ascii_lower(c) { return false } }
+    for x in NOT_FONTS { if rest.starts_with(x) { return false } }
+    if word + 3 > s.len() || s[word] != '{' || !std.text.is_ascii_alpha(s[word + 1]) || s[word + 2] != '}' { return false }
+    let c = symbol(s[i..word + 3])
+    if c != 0 {
+        out.push(t.code(c))
+        return true
+    }
+    out.push(t.token(s[i..word]))
+    out.push(t.token("{"))
+    out.push(t.token(s[word + 1..word + 2]))
+    out.push(t.token("}"))
+    true
+}

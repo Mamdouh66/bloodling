@@ -1,0 +1,114 @@
+// SPDX-FileCopyrightText: The Docling Contributors
+// SPDX-License-Identifier: MIT
+/// Common chart tables for Excel and PowerPoint.
+namespace docling.office
+
+pub const MAX_CELLS: u64 = 100000
+pub const MAX_LEVELS: u64 = 16
+
+pub struct Column {
+    pub name: docling.doc.Span = docling.doc.EMPTY
+    pub values: Vec<docling.doc.Span> = []
+}
+
+/// A sparse chart cache can jump directly to the last row.
+pub fn Column.pad(mut column: Column, n: u64, blank: docling.doc.Span) {
+    if column.values.len() < n {
+        column.values.reserve(n - column.values.len())
+        while column.values.len() < n { column.values.push(blank) }
+    }
+}
+
+pub fn classification(plot: [u8]) -> view str {
+    if std.bytes.eq(plot, "barChart") || std.bytes.eq(plot, "bar3DChart") { return "bar_chart" }
+    if std.bytes.eq(plot, "lineChart") || std.bytes.eq(plot, "line3DChart") { return "line_chart" }
+    if std.bytes.eq(plot, "pieChart") || std.bytes.eq(plot, "pie3DChart") ||
+        std.bytes.eq(plot, "doughnutChart") { return "pie_chart" }
+    if std.bytes.eq(plot, "scatterChart") { return "scatter_chart" }
+    "other_chart"
+}
+
+pub fn classify(mut doc: docling.doc.Doc, picture: u32, plot: [u8]) {
+    add_class(mut doc, picture, classification(plot))
+}
+
+pub fn add_class(mut doc: docling.doc.Doc, picture: u32, label: [u8]) {
+    let at = doc.meta(picture)
+    let meta = doc.metas[at]
+    if !meta.classification.is_some() {
+        let value = doc.put(label)
+        doc.metas[at].classification = value
+        return
+    }
+    if std.bytes.eq(doc.get(meta.classification), label) { return }
+    for i in 0..4 {
+        let item = meta.other_classes[i]
+        if !item.is_some() {
+            let value = doc.put(label)
+            doc.metas[at].other_classes[i] = value
+            return
+        }
+        if std.bytes.eq(doc.get(item), label) { return }
+    }
+}
+
+pub fn max_rows(cols: u64) -> u64 {
+    let n = MAX_CELLS / std.num.max(cols, 1)
+    if n > 1 { n - 1 } else { 1 }
+}
+
+/// Each parent applies to subsequent children until the next parent label.
+pub fn fill_levels(mut levels: Vec<Column>) {
+    let n: u64 = 0
+    for level in levels { n = std.num.max(n, level.values.len()) }
+    for level in mut levels {
+        level.pad(n, docling.doc.EMPTY)
+    }
+    for row in 1..n {
+        let first: u64 = 0
+        for i in 0..levels.len() {
+            if levels[i].values[row].len > 0 {
+                first = i
+                break
+            }
+        }
+        for i in 0..first {
+            let previous = levels[i].values[row-1]
+            levels[i].values[row] = previous
+        }
+    }
+}
+
+pub fn chart_table(mut doc: docling.doc.Doc, columns: [Column], categories: u64) -> u32 fails { docling.Error } {
+    let cols = columns.len()
+    if cols == 0 { return docling.doc.NONE }
+    if cols > MAX_CELLS / 2 { fail .TooLarge { what: "chart columns" } }
+    let rows: u64 = 0
+    for column in columns {
+        let n = column.values.len()
+        while n > rows && column.values[n-1].len == 0 { n -= 1 }
+        rows = std.num.max(rows, n)
+    }
+    if rows == 0 { return docling.doc.NONE }
+    rows = std.num.min(rows, max_rows(cols)) + 1
+    let start = doc.cells.len()
+    if start + rows * cols > 10000000 { fail .TooLarge { what: "chart data" } }
+    doc.cells.reserve(rows * cols)
+    for y in 0..rows {
+        for x in 0..cols {
+            let column = columns[x]
+            let text = if y == 0 { column.name }
+                else if y <= column.values.len() { column.values[y-1] } else { docling.doc.EMPTY }
+            let flags = if y == 0 { docling.doc.COL_HEADER }
+                else if x < categories { docling.doc.ROW_HEADER } else { 0u8 }
+            doc.cells.push(docling.doc.Cell {
+                row: y.to_u32(), row_end: y.to_u32() + 1,
+                col: x.to_u32(), col_end: x.to_u32() + 1, flags, text
+            })
+        }
+    }
+    let at = doc.tables.len().to_u32()
+    doc.tables.push(docling.doc.Table { start: start.to_u32(), count: (rows * cols).to_u32(),
+        rows: rows.to_u32(), cols: cols.to_u32() })
+    at
+}

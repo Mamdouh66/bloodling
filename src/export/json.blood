@@ -1,0 +1,948 @@
+/// Writes a document as DoclingDocument JSON, with the layout of upstream's `save_as_json`: keys in
+/// the schema's order, two spaces of indentation, no escaping of non-ASCII text.
+namespace docling.json
+
+pub const SCHEMA_VERSION: str = "1.13.0"
+
+@derive(Copy)
+pub struct Options {
+    /// Round page coordinates to two decimals, as upstream does in its ground truth files.
+    pub round: bool = false
+    /// Write every character outside ASCII as `\uXXXX`, as upstream's `save_as_json` does.
+    pub ascii: bool = false
+    /// A longer output is an error.
+    pub max_bytes: u64 = docling.MAX_OUTPUT
+    /// Everything on one line.
+    compact: bool = false
+}
+
+/// `stream` gives its output away in pieces of about this size.
+priv const PIECE: u64 = 1_048_576
+
+struct Writer {
+    out: std.bytes.Bytes
+    opts: Options
+    /// What `stream` has given away already.
+    written: u64 = 0
+    /// Collect everything in `out`.
+    whole: bool = true
+    /// The output went over the limit, or its receiver wants no more.
+    over: bool = false
+    stopped: bool = false
+}
+
+priv const SPACES: [u8; 64] = b"                                                                "
+
+@inline
+priv fn Writer.line(mut w: Writer, depth: u64) {
+    if w.opts.compact { return }
+    w.out.push_byte('\n')
+    w.out.push_bytes(SPACES[0..depth * 2])
+}
+
+@inline
+priv fn Writer.key(mut w: Writer, depth: u64, key: [u8]) {
+    w.line(depth)
+    w.out.push_byte('"')
+    w.out.push_bytes(key)
+    w.out.push_str("\": ")
+}
+
+@inline
+priv fn Writer.comma(mut w: Writer) { w.out.push_byte(',') }
+
+/// Bytes that a JSON string escapes: controls, the quote and the backslash.
+priv fn next_escape(s: [u8], from: u64) -> u64 {
+    let i = from
+    while i + 16 <= s.len() {
+        let v = std.simd.u8x16.load(s, i)
+        let m = ((v < std.simd.u8x16.splat(0x20)) | (v == std.simd.u8x16.splat(0x22))
+            | (v == std.simd.u8x16.splat(0x5C))).bitmask()
+        if m != 0 { return i + m.trailing_zeros().to_u64() }
+        i += 16
+    }
+    while i < s.len() {
+        let c = s[i]
+        if c < 0x20 || c == '"' || c == '\\' { return i }
+        i += 1
+    }
+    s.len()
+}
+
+/// Append a JSON string.
+pub fn push_string(mut out: std.bytes.Bytes, s: [u8]) {
+    out.push_byte('"')
+    let i: u64 = 0
+    while true {
+        let e = next_escape(s, i)
+        out.push_bytes(s[i..e])
+        if e == s.len() { break }
+        let c = s[e]
+        if c == '"' { out.push_str("\\\"") }
+        else if c == '\\' { out.push_str("\\\\") }
+        else if c == '\n' { out.push_str("\\n") }
+        else if c == '\r' { out.push_str("\\r") }
+        else if c == '\t' { out.push_str("\\t") }
+        else if c == 8 { out.push_str("\\b") }
+        else if c == 12 { out.push_str("\\f") }
+        else {
+            out.push_str("\\u")
+            out.push_hex(c.to_u64(), 4, .Lower)
+        }
+        i = e + 1
+    }
+    out.push_byte('"')
+}
+
+priv fn Writer.str_field(mut w: Writer, depth: u64, key: [u8], s: [u8]) {
+    w.key(depth, key)
+    push_string(mut w.out, s)
+}
+
+priv fn Writer.bool_field(mut w: Writer, depth: u64, key: [u8], x: bool) {
+    w.key(depth, key)
+    w.out.push_str(if x { "true" } else { "false" })
+}
+
+priv fn Writer.int_field(mut w: Writer, depth: u64, key: [u8], x: u64) {
+    w.key(depth, key)
+    w.out.push_u64(x)
+}
+
+priv fn Writer.float_field(mut w: Writer, depth: u64, key: [u8], x: f64) {
+    w.key(depth, key)
+    docling.text.push_float(mut w.out, if w.opts.round { docling.text.round2(x) } else { x })
+}
+
+/// Append `#/texts/3`.
+pub fn push_ref(mut out: std.bytes.Bytes, d: docling.doc.Doc, id: u32) {
+    let n = d.nodes[id.to_u64()]
+    out.push_str("#/")
+    out.push_str(n.kind.list())
+    if n.kind is .Body | .Furniture { return }
+    out.push_byte('/')
+    out.push_u64(n.ord.to_u64())
+}
+
+priv fn Writer.ref_object(mut w: Writer, d: docling.doc.Doc, depth: u64, id: u32) {
+    w.out.push_byte('{')
+    w.key(depth + 1, "$$ref")
+    w.out.push_byte('"')
+    push_ref(mut w.out, d, id)
+    w.out.push_byte('"')
+    w.line(depth)
+    w.out.push_byte('}')
+}
+
+/// A list of references from `Doc.links`.
+priv fn Writer.links(mut w: Writer, d: docling.doc.Doc, depth: u64, key: [u8], head: u32) {
+    w.key(depth, key)
+    w.out.push_byte('[')
+    let i = head
+    let any = false
+    while i != docling.doc.NONE {
+        let l = d.links[i.to_u64()]
+        i = l.next
+        if d.nodes[l.node.to_u64()].dead { continue }
+        if any { w.comma() }
+        any = true
+        w.line(depth + 1)
+        if !l.ranged {
+            w.ref_object(d, depth + 1, l.node)
+            continue
+        }
+        w.out.push_byte('{')
+        w.key(depth + 2, "$$ref")
+        w.out.push_byte('"')
+        push_ref(mut w.out, d, l.node)
+        w.out.push_str("\",")
+        w.key(depth + 2, "range")
+        w.pair(depth + 2, l.from, l.to)
+        w.line(depth + 1)
+        w.out.push_byte('}')
+    }
+    if any { w.line(depth) }
+    w.out.push_byte(']')
+}
+
+priv fn Writer.pair(mut w: Writer, depth: u64, a: u32, b: u32) {
+    w.out.push_byte('[')
+    w.line(depth + 1)
+    w.out.push_u64(a.to_u64())
+    w.comma()
+    w.line(depth + 1)
+    w.out.push_u64(b.to_u64())
+    w.line(depth)
+    w.out.push_byte(']')
+}
+
+priv fn Writer.children(mut w: Writer, d: docling.doc.Doc, depth: u64, id: u32) {
+    w.key(depth, "children")
+    let c = d.nodes[id.to_u64()].first
+    if c == docling.doc.NONE {
+        w.out.push_str("[]")
+        return
+    }
+    w.out.push_byte('[')
+    while c != docling.doc.NONE {
+        w.line(depth + 1)
+        w.ref_object(d, depth + 1, c)
+        c = d.nodes[c.to_u64()].next
+        if c != docling.doc.NONE { w.comma() }
+    }
+    w.line(depth)
+    w.out.push_byte(']')
+}
+
+/// The fields every node starts with.
+priv fn Writer.node_head(mut w: Writer, d: docling.doc.Doc, depth: u64, id: u32) {
+    let n = d.nodes[id.to_u64()]
+    w.key(depth, "self_ref")
+    w.out.push_byte('"')
+    push_ref(mut w.out, d, id)
+    w.out.push_str("\",")
+    if n.parent != docling.doc.NONE {
+        w.key(depth, "parent")
+        w.ref_object(d, depth, n.parent)
+        w.comma()
+    }
+    w.children(d, depth, id)
+    w.comma()
+    w.str_field(depth, "content_layer", n.layer.name())
+    w.comma()
+    if n.meta != docling.doc.NONE {
+        w.meta(d, depth, d.metas[n.meta.to_u64()])
+        w.comma()
+    }
+}
+
+priv fn Writer.meta(mut w: Writer, d: docling.doc.Doc, depth: u64, m: docling.doc.Meta) {
+    w.key(depth, "meta")
+    w.out.push_byte('{')
+    let any = false
+    if m.description.is_some() {
+        w.key(depth + 1, "description")
+        w.out.push_byte('{')
+        w.str_field(depth + 2, "text", d.get(m.description))
+        w.line(depth + 1)
+        w.out.push_byte('}')
+        any = true
+    }
+    if m.code.is_some() {
+        if any { w.comma() }
+        w.key(depth + 1, "code")
+        w.out.push_byte('{')
+        w.str_field(depth + 2, "text", d.get(m.code))
+        w.comma()
+        w.str_field(depth + 2, "language", d.get(m.code_language))
+        w.line(depth + 1)
+        w.out.push_byte('}')
+        any = true
+    }
+    if m.classification.is_some() {
+        if any { w.comma() }
+        w.key(depth + 1, "classification")
+        w.out.push_byte('{')
+        w.key(depth + 2, "predictions")
+        w.out.push_byte('[')
+        w.line(depth + 3)
+        w.out.push_byte('{')
+        w.str_field(depth + 4, "class_name", d.get(m.classification))
+        for label in m.other_classes {
+            if !label.is_some() { break }
+            w.line(depth + 3)
+            w.out.push_byte('}')
+            w.comma()
+            w.line(depth + 3)
+            w.out.push_byte('{')
+            w.str_field(depth + 4, "class_name", d.get(label))
+        }
+        w.line(depth + 3)
+        w.out.push_byte('}')
+        w.line(depth + 2)
+        w.out.push_byte(']')
+        w.line(depth + 1)
+        w.out.push_byte('}')
+        any = true
+    }
+    if m.chart != docling.doc.NONE {
+        if any { w.comma() }
+        w.key(depth + 1, "tabular_chart")
+        w.out.push_byte('{')
+        if m.chart_title.is_some() {
+            w.str_field(depth + 2, "title", d.get(m.chart_title))
+            w.comma()
+        }
+        w.key(depth + 2, "chart_data")
+        // The callers of this function have no sink, so the table of a chart stays in `out` for now.
+        let whole = std.mem.replace(mut w.whole, true)
+        w.table_data(d, depth + 2, m.chart, |_piece| true)
+        w.whole = whole
+        w.line(depth + 1)
+        w.out.push_byte('}')
+    }
+    w.line(depth)
+    w.out.push_byte('}')
+}
+
+priv fn Writer.group(mut w: Writer, d: docling.doc.Doc, depth: u64, id: u32) {
+    let n = d.nodes[id.to_u64()]
+    w.out.push_byte('{')
+    w.node_head(d, depth + 1, id)
+    w.str_field(depth + 1, "name", d.get(n.text))
+    w.comma()
+    w.str_field(depth + 1, "label", n.label.name())
+    w.line(depth)
+    w.out.push_byte('}')
+}
+
+priv fn Writer.provs(mut w: Writer, d: docling.doc.Doc, depth: u64, head: u32) {
+    w.key(depth, "prov")
+    if head == docling.doc.NONE {
+        w.out.push_str("[]")
+        return
+    }
+    w.out.push_byte('[')
+    let i = head
+    while i != docling.doc.NONE {
+        let p = d.provs[i.to_u64()]
+        w.line(depth + 1)
+        w.out.push_byte('{')
+        w.int_field(depth + 2, "page_no", p.page.to_u64())
+        w.comma()
+        w.key(depth + 2, "bbox")
+        w.out.push_byte('{')
+        w.float_field(depth + 3, "l", p.l)
+        w.comma()
+        w.float_field(depth + 3, "t", p.t)
+        w.comma()
+        w.float_field(depth + 3, "r", p.r)
+        w.comma()
+        w.float_field(depth + 3, "b", p.b)
+        w.comma()
+        w.str_field(depth + 3, "coord_origin", if p.bottom_left { "BOTTOMLEFT" } else { "TOPLEFT" })
+        w.line(depth + 2)
+        w.out.push_str("},")
+        w.key(depth + 2, "charspan")
+        w.pair(depth + 2, p.from, p.to)
+        w.line(depth + 1)
+        w.out.push_byte('}')
+        i = p.next
+        if i != docling.doc.NONE { w.comma() }
+    }
+    w.line(depth)
+    w.out.push_byte(']')
+}
+
+/// Label, provenance, media source and comments: the fields every document item has.
+priv fn Writer.item_head(mut w: Writer, d: docling.doc.Doc, depth: u64, id: u32) {
+    let n = d.nodes[id.to_u64()]
+    w.node_head(d, depth, id)
+    w.str_field(depth, "label", n.label.name())
+    w.comma()
+    w.provs(d, depth, n.prov)
+    if n.source != docling.doc.NONE {
+        let s = d.sources[n.source.to_u64()]
+        w.comma()
+        w.key(depth, "source")
+        w.out.push_byte('[')
+        w.line(depth + 1)
+        w.out.push_byte('{')
+        w.str_field(depth + 2, "kind", "track")
+        w.comma()
+        // Coordinate precision does not apply to media timestamps.
+        w.key(depth + 2, "start_time")
+        docling.text.push_float(mut w.out, s.start)
+        w.comma()
+        w.key(depth + 2, "end_time")
+        docling.text.push_float(mut w.out, s.end)
+        if s.identifier.is_some() {
+            w.comma()
+            w.str_field(depth + 2, "identifier", d.get(s.identifier))
+        }
+        if s.voice.is_some() {
+            w.comma()
+            w.str_field(depth + 2, "voice", d.get(s.voice))
+        }
+        w.line(depth + 1)
+        w.out.push_byte('}')
+        w.line(depth)
+        w.out.push_byte(']')
+    }
+    if n.comments != docling.doc.NONE {
+        w.comma()
+        w.links(d, depth, "comments", n.comments)
+    }
+}
+
+/// Captions, references, footnotes and the image: the fields of floating items.
+priv fn Writer.floating(mut w: Writer, d: docling.doc.Doc, depth: u64, id: u32) {
+    let n = d.nodes[id.to_u64()]
+    w.comma()
+    w.links(d, depth, "captions", n.captions)
+    w.comma()
+    w.links(d, depth, "references", n.references)
+    w.comma()
+    w.links(d, depth, "footnotes", n.footnotes)
+    if n.image != docling.doc.NONE {
+        w.comma()
+        w.key(depth, "image")
+        w.image(d, depth, n.image)
+    }
+}
+
+priv fn Writer.image(mut w: Writer, d: docling.doc.Doc, depth: u64, at: u32) {
+    let im = d.images[at.to_u64()]
+    w.out.push_byte('{')
+    w.str_field(depth + 1, "mimetype", d.get(im.mime))
+    w.comma()
+    w.int_field(depth + 1, "dpi", im.dpi.to_u64())
+    w.comma()
+    w.key(depth + 1, "size")
+    w.size(depth + 1, im.width, im.height)
+    w.comma()
+    w.key(depth + 1, "uri")
+    if im.blob == docling.doc.NONE {
+        push_string(mut w.out, d.get(im.uri))
+    } else {
+        w.out.push_byte('"')
+        docling.image.push_data_uri(mut w.out, d.blobs[im.blob.to_u64()])
+        w.out.push_byte('"')
+    }
+    w.line(depth)
+    w.out.push_byte('}')
+}
+
+priv fn Writer.size(mut w: Writer, depth: u64, width: f64, height: f64) {
+    w.out.push_byte('{')
+    w.float_field(depth + 1, "width", width)
+    w.comma()
+    w.float_field(depth + 1, "height", height)
+    w.line(depth)
+    w.out.push_byte('}')
+}
+
+priv fn Writer.text(mut w: Writer, d: docling.doc.Doc, depth: u64, id: u32) {
+    let n = d.nodes[id.to_u64()]
+    let k = depth + 1
+    w.out.push_byte('{')
+    w.item_head(d, k, id)
+    w.comma()
+    w.str_field(k, "orig", d.get(n.orig))
+    w.comma()
+    w.str_field(k, "text", d.get(n.text))
+    if n.fmt != 0 {
+        w.comma()
+        w.key(k, "formatting")
+        w.out.push_byte('{')
+        w.bool_field(k + 1, "bold", n.fmt & docling.doc.BOLD != 0)
+        w.comma()
+        w.bool_field(k + 1, "italic", n.fmt & docling.doc.ITALIC != 0)
+        w.comma()
+        w.bool_field(k + 1, "underline", n.fmt & docling.doc.UNDERLINE != 0)
+        w.comma()
+        w.bool_field(k + 1, "strikethrough", n.fmt & docling.doc.STRIKE != 0)
+        w.comma()
+        let script = if n.fmt & docling.doc.SUB != 0 { "sub" }
+            else if n.fmt & docling.doc.SUPER != 0 { "super" } else { "baseline" }
+        w.str_field(k + 1, "script", script)
+        w.line(k)
+        w.out.push_byte('}')
+    }
+    if n.href.is_some() {
+        w.comma()
+        w.str_field(k, "hyperlink", d.get(n.href))
+    }
+    match n.label {
+        .SectionHeader | .FieldHeading => {
+            w.comma()
+            w.int_field(k, "level", n.level.to_u64())
+        },
+        .ListItem => {
+            w.comma()
+            w.bool_field(k, "enumerated", n.enumerated)
+            w.comma()
+            w.str_field(k, "marker", d.get(n.marker))
+        },
+        .Code => {
+            w.floating(d, k, id)
+            w.comma()
+            w.str_field(k, "code_language", if n.lang.is_some() { d.get(n.lang) } else { "unknown" })
+        },
+        .FieldValue => {
+            w.comma()
+            w.str_field(k, "kind", if n.lang.is_some() { d.get(n.lang) } else { "read_only" })
+        },
+        _ => {},
+    }
+    w.line(depth)
+    w.out.push_byte('}')
+}
+
+/// `with_ref` adds the content of a rich cell. The grid leaves it out.
+priv fn Writer.cell(mut w: Writer, d: docling.doc.Doc, depth: u64, c: docling.doc.Cell, with_ref: bool) {
+    let k = depth + 1
+    w.out.push_byte('{')
+    if c.bbox != docling.doc.NONE {
+        let bb = d.bboxes[c.bbox.to_u64()]
+        w.key(k, "bbox")
+        w.out.push_byte('{')
+        w.float_field(k + 1, "l", bb.l)
+        w.comma()
+        w.float_field(k + 1, "t", bb.t)
+        w.comma()
+        w.float_field(k + 1, "r", bb.r)
+        w.comma()
+        w.float_field(k + 1, "b", bb.b)
+        w.comma()
+        w.str_field(k + 1, "coord_origin", if bb.bottom_left { "BOTTOMLEFT" } else { "TOPLEFT" })
+        w.line(k)
+        w.out.push_str("},")
+    }
+    w.int_field(k, "row_span", c.row_span.to_u64())
+    w.comma()
+    w.int_field(k, "col_span", c.col_span.to_u64())
+    w.comma()
+    w.int_field(k, "start_row_offset_idx", c.row.to_u64())
+    w.comma()
+    w.int_field(k, "end_row_offset_idx", c.row_end.to_u64())
+    w.comma()
+    w.int_field(k, "start_col_offset_idx", c.col.to_u64())
+    w.comma()
+    w.int_field(k, "end_col_offset_idx", c.col_end.to_u64())
+    w.comma()
+    w.str_field(k, "text", d.get(c.text))
+    w.comma()
+    w.bool_field(k, "column_header", c.flags & docling.doc.COL_HEADER != 0)
+    w.comma()
+    w.bool_field(k, "row_header", c.flags & docling.doc.ROW_HEADER != 0)
+    w.comma()
+    w.bool_field(k, "row_section", c.flags & docling.doc.ROW_SECTION != 0)
+    w.comma()
+    w.bool_field(k, "fillable", c.flags & docling.doc.FILLABLE != 0)
+    if with_ref && c.rich != docling.doc.NONE {
+        w.comma()
+        w.key(k, "ref")
+        w.ref_object(d, k, c.rich)
+    }
+    w.line(depth)
+    w.out.push_byte('}')
+}
+
+priv fn Writer.table_data(mut w: Writer, d: docling.doc.Doc, depth: u64, at: u32, sink: |[u8]| -> bool) {
+    let t = d.tables[at.to_u64()]
+    let k = depth + 1
+    w.out.push_byte('{')
+    w.key(k, "table_cells")
+    w.out.push_byte('[')
+    for i in 0..t.count {
+        if i > 0 { w.comma() }
+        if !w.flush(sink) { return }
+        w.line(k + 1)
+        w.cell(d, k + 1, d.cells[(t.start + i).to_u64()], true)
+    }
+    if t.count > 0 { w.line(k) }
+    w.out.push_str("],")
+    w.int_field(k, "num_rows", t.rows.to_u64())
+    w.comma()
+    w.int_field(k, "num_cols", t.cols.to_u64())
+    w.comma()
+    let orient: view str = match t.orientation {
+        1 => "rot_90",
+        2 => "rot_180",
+        3 => "rot_270",
+        _ => "rot_0",
+    }
+    w.str_field(k, "orientation", orient)
+    w.comma()
+    w.key(k, "grid")
+    w.out.push_byte('[')
+    let grid = docling.doc.Grid.new(d, at)
+    let cols = t.cols.to_u64()
+    for r in 0..t.rows.to_u64() {
+        if r > 0 { w.comma() }
+        w.line(k + 1)
+        w.out.push_byte('[')
+        for c in 0..cols {
+            if c > 0 { w.comma() }
+            if !w.flush(sink) { return }
+            w.line(k + 2)
+            w.cell(d, k + 2, grid.cell(d, r, c), false)
+        }
+        if cols > 0 { w.line(k + 1) }
+        w.out.push_byte(']')
+    }
+    if t.rows > 0 { w.line(k) }
+    w.out.push_byte(']')
+    w.line(depth)
+    w.out.push_byte('}')
+}
+
+priv fn Writer.node(mut w: Writer, d: docling.doc.Doc, depth: u64, id: u32, sink: |[u8]| -> bool) {
+    let n = d.nodes[id.to_u64()]
+    let k = depth + 1
+    match n.kind {
+        .Body | .Furniture | .Group => w.group(d, depth, id),
+        .Text => w.text(d, depth, id),
+        .Picture => {
+            w.out.push_byte('{')
+            w.item_head(d, k, id)
+            w.floating(d, k, id)
+            w.comma()
+            w.key(k, "annotations")
+            w.out.push_str("[]")
+            w.line(depth)
+            w.out.push_byte('}')
+        },
+        .Table => {
+            w.out.push_byte('{')
+            w.item_head(d, k, id)
+            w.floating(d, k, id)
+            w.comma()
+            w.key(k, "data")
+            w.table_data(d, k, n.table, sink)
+            w.comma()
+            w.key(k, "annotations")
+            w.out.push_str("[]")
+            w.line(depth)
+            w.out.push_byte('}')
+        },
+        .Track => {
+            w.out.push_byte('{')
+            w.item_head(d, k, id)
+            w.floating(d, k, id)
+            if n.lang.is_some() && n.href.is_some() {
+                let mime = d.get(n.lang)
+                w.comma()
+                w.key(k, if mime.starts_with("video/") { "video" } else { "audio" })
+                w.out.push_byte('{')
+                w.str_field(k + 1, "mimetype", mime)
+                w.comma()
+                w.str_field(k + 1, "uri", d.get(n.href))
+                w.line(k)
+                w.out.push_byte('}')
+            }
+            w.line(depth)
+            w.out.push_byte('}')
+        },
+        .KeyValue | .Form => {
+            w.out.push_byte('{')
+            w.item_head(d, k, id)
+            w.floating(d, k, id)
+            // docling-core requires the graph, even one without cells and links.
+            w.comma()
+            w.key(k, "graph")
+            w.graph_data(d, k, n.graph)
+            w.line(depth)
+            w.out.push_byte('}')
+        },
+        .FieldRegion | .FieldItem => {
+            w.out.push_byte('{')
+            w.item_head(d, k, id)
+            w.line(depth)
+            w.out.push_byte('}')
+        },
+    }
+}
+
+priv fn Writer.graph_data(mut w: Writer, d: docling.doc.Doc, depth: u64, at: u32) {
+    let g = if at == docling.doc.NONE { docling.doc.Graph { cell_start: 0, cell_count: 0, link_start: 0, link_count: 0 } } else { d.graphs[at.to_u64()] }
+    let k = depth + 1
+    w.out.push_byte('{')
+    w.key(k, "cells")
+    w.out.push_byte('[')
+    for i in 0..g.cell_count {
+        if i > 0 { w.comma() }
+        w.line(k + 1)
+        let c = d.graph_cells[(g.cell_start + i).to_u64()]
+        let lbl: view str = match c.label {
+            0 => "key",
+            1 => "value",
+            2 => "checkbox",
+            _ => "unspecified",
+        }
+        w.out.push_byte('{')
+        w.str_field(k + 2, "label", lbl)
+        w.comma()
+        w.int_field(k + 2, "cell_id", c.cell_id.to_u64())
+        w.comma()
+        w.str_field(k + 2, "text", d.get(c.text))
+        w.comma()
+        w.str_field(k + 2, "orig", d.get(c.orig))
+        if c.prov != docling.doc.NONE {
+            w.comma()
+            let pv = d.provs[c.prov.to_u64()]
+            w.key(k + 2, "prov")
+            w.out.push_byte('{')
+            w.int_field(k + 3, "page_no", pv.page.to_u64())
+            w.comma()
+            w.key(k + 3, "bbox")
+            w.out.push_byte('{')
+            w.float_field(k + 4, "l", pv.l)
+            w.comma()
+            w.float_field(k + 4, "t", pv.t)
+            w.comma()
+            w.float_field(k + 4, "r", pv.r)
+            w.comma()
+            w.float_field(k + 4, "b", pv.b)
+            w.comma()
+            w.str_field(k + 4, "coord_origin", if pv.bottom_left { "BOTTOMLEFT" } else { "TOPLEFT" })
+            w.line(k + 3)
+            w.out.push_str("},")
+            w.key(k + 3, "charspan")
+            w.pair(k + 3, pv.from, pv.to)
+            w.line(k + 2)
+            w.out.push_byte('}')
+        }
+        if c.item_ref != docling.doc.NONE {
+            w.comma()
+            w.key(k + 2, "item_ref")
+            w.ref_object(d, k + 2, c.item_ref)
+        }
+        w.line(k + 1)
+        w.out.push_byte('}')
+    }
+    if g.cell_count > 0 { w.line(k) }
+    w.out.push_str("],")
+    w.key(k, "links")
+    w.out.push_byte('[')
+    for i in 0..g.link_count {
+        if i > 0 { w.comma() }
+        w.line(k + 1)
+        let l = d.graph_links[(g.link_start + i).to_u64()]
+        let lbl: view str = match l.label {
+            0 => "to_value",
+            1 => "to_key",
+            2 => "to_parent",
+            3 => "to_child",
+            _ => "unspecified",
+        }
+        w.out.push_byte('{')
+        w.str_field(k + 2, "label", lbl)
+        w.comma()
+        w.int_field(k + 2, "source_cell_id", l.source.to_u64())
+        w.comma()
+        w.int_field(k + 2, "target_cell_id", l.target.to_u64())
+        w.line(k + 1)
+        w.out.push_byte('}')
+    }
+    if g.link_count > 0 { w.line(k) }
+    w.out.push_byte(']')
+    w.line(depth)
+    w.out.push_byte('}')
+}
+
+/// One top-level list of nodes. Lists marked `optional` are left out when empty, as upstream does.
+priv fn Writer.list(mut w: Writer, d: docling.doc.Doc, kind: docling.doc.Kind, optional: bool, sink: |[u8]| -> bool) {
+    let empty = d.count(kind) == 0
+    if empty && optional { return }
+    w.comma()
+    w.key(1, kind.list())
+    w.out.push_byte('[')
+    let any = false
+    if !empty {
+        for i in 0..d.nodes.len() {
+            if d.nodes[i].kind != kind || d.nodes[i].dead { continue }
+            if any { w.comma() }
+            any = true
+            if !w.flush(sink) { return }
+            w.line(2)
+            w.node(d, 2, i.to_u32(), sink)
+        }
+    }
+    if any { w.line(1) }
+    w.out.push_byte(']')
+}
+
+priv fn Writer.origin(mut w: Writer, depth: u64, o: docling.doc.Origin) {
+    w.key(depth, "origin")
+    w.out.push_byte('{')
+    w.str_field(depth + 1, "mimetype", o.mime)
+    w.comma()
+    w.int_field(depth + 1, "binary_hash", o.hash)
+    w.comma()
+    w.str_field(depth + 1, "filename", o.filename)
+    if o.uri.len() > 0 {
+        w.comma()
+        w.str_field(depth + 1, "uri", o.uri)
+    }
+    w.line(depth)
+    w.out.push_byte('}')
+}
+
+/// Append one chunk as JSON on one line, with the fields of docling-core's `DocChunk`.
+fn push_chunk(mut out: std.bytes.Bytes, d: docling.doc.Doc, all: docling.chunk.Chunks, i: u64) {
+    let w = Writer { out: std.bytes.Bytes.new(), opts: Options { compact: true } }
+    let c = all.list[i]
+    w.out.push_byte('{')
+    w.str_field(0, "text", all.get(c.text))
+    w.comma()
+    w.key(0, "meta")
+    w.out.push_byte('{')
+    w.str_field(0, "schema_name", "docling_core.transforms.chunker.DocMeta")
+    w.comma()
+    w.str_field(0, "version", "1.0.0")
+    w.comma()
+    w.key(0, "doc_items")
+    w.out.push_byte('[')
+    for k in c.first_item..c.first_item + c.items {
+        if k > c.first_item { w.comma() }
+        w.out.push_byte('{')
+        w.item_head(d, 0, all.items[k.to_u64()])
+        w.out.push_byte('}')
+    }
+    w.out.push_byte(']')
+    if c.headings > 0 {
+        w.comma()
+        w.key(0, "headings")
+        w.out.push_byte('[')
+        for k in c.first_heading..c.first_heading + c.headings {
+            if k > c.first_heading { w.comma() }
+            push_string(mut w.out, all.get(all.headings[k.to_u64()]))
+        }
+        w.out.push_byte(']')
+    }
+    if d.origin is .Some(o) {
+        w.comma()
+        w.origin(0, o)
+    }
+    w.out.push_str("}}")
+    out.push_bytes(w.out)
+}
+
+/// Give away what is in `out` if it is a full piece. Returns false if the writer has to stop.
+@inline
+priv fn Writer.flush(mut w: Writer, sink: |[u8]| -> bool) -> bool {
+    if w.out.len() < PIECE { return !w.stopped }
+    w.flush_piece(sink)
+}
+
+priv fn Writer.flush_piece(mut w: Writer, sink: |[u8]| -> bool) -> bool {
+    if w.stopped { return false }
+    if w.written + w.out.len() > w.opts.max_bytes {
+        w.over = true
+        w.stopped = true
+        return false
+    }
+    if w.whole { return true }
+    if w.opts.ascii { w.out = to_ascii(std.mem.replace(mut w.out, std.bytes.Bytes.new())) }
+    w.written += w.out.len()
+    if !sink(w.out) { w.stopped = true }
+    w.out.clear()
+    !w.stopped
+}
+
+/// The document as JSON.
+pub fn write(d: docling.doc.Doc, opts: Options) -> std.bytes.Bytes fails { docling.Error } {
+    let w = Writer {
+        out: std.bytes.Bytes.with_capacity(4096 + std.num.min(d.pool.len() * 3 + d.nodes.len() * 512 + d.cells.len() * 1024, 268_435_456))
+        opts
+    }
+    w.document(d, |_piece| true)
+    let _ = w.flush_piece(|_piece| true)
+    if w.over { fail docling.too_long() }
+    let Writer { out, .. } = move w
+    if opts.ascii { to_ascii(move out) } else { out }
+}
+
+/// Write the document as JSON in pieces, without having all of it in memory: the JSON of a large table is about a
+/// hundred times as long as its text. `sink` returns false to stop. The result is false if it did.
+pub fn stream(d: docling.doc.Doc, opts: Options, sink: |[u8]| -> bool) -> bool fails { docling.Error } {
+    let w = Writer { out: std.bytes.Bytes.with_capacity(PIECE + PIECE / 4), opts, whole: false }
+    w.document(d, sink)
+    let done = w.flush_piece(sink)
+    if w.over { fail docling.too_long() }
+    done
+}
+
+priv fn Writer.document(mut w: Writer, d: docling.doc.Doc, sink: |[u8]| -> bool) {
+    w.out.push_byte('{')
+    w.str_field(1, "schema_name", "DoclingDocument")
+    w.comma()
+    w.str_field(1, "version", SCHEMA_VERSION)
+    w.comma()
+    w.str_field(1, "name", d.name)
+    w.comma()
+    if d.origin is .Some(o) {
+        w.origin(1, o)
+        w.comma()
+    }
+    w.key(1, "furniture")
+    w.node(d, 1, docling.doc.FURNITURE, sink)
+    w.comma()
+    w.key(1, "body")
+    w.node(d, 1, docling.doc.BODY, sink)
+    w.list(d, .Group, false, sink)
+    w.list(d, .Text, false, sink)
+    w.list(d, .Picture, false, sink)
+    w.list(d, .Table, false, sink)
+    w.list(d, .KeyValue, false, sink)
+    w.list(d, .Form, false, sink)
+    w.list(d, .FieldRegion, true, sink)
+    w.list(d, .FieldItem, true, sink)
+    w.list(d, .Track, true, sink)
+    w.comma()
+    w.key(1, "pages")
+    w.out.push_byte('{')
+    for i in 0..d.pages.len() {
+        let p = d.pages[i]
+        if i > 0 { w.comma() }
+        w.line(2)
+        w.out.push_byte('"')
+        w.out.push_u64(p.no.to_u64())
+        w.out.push_str("\": {")
+        w.key(3, "size")
+        w.size(3, p.width, p.height)
+        if p.image != docling.doc.NONE {
+            w.comma()
+            w.key(3, "image")
+            w.image(d, 3, p.image)
+        }
+        w.comma()
+        w.int_field(3, "page_no", p.no.to_u64())
+        w.line(2)
+        w.out.push_byte('}')
+    }
+    if d.pages.len() > 0 { w.line(1) }
+    w.out.push_byte('}')
+    w.line(0)
+    w.out.push_byte('}')
+}
+
+/// The same JSON with every character outside ASCII written as `\uXXXX`, which is what upstream's
+/// `save_as_json` writes unless told otherwise.
+pub fn to_ascii(move s: std.bytes.Bytes) -> std.bytes.Bytes {
+    let b = s.view_of()
+    let from = next_wide(b, 0)
+    if from == b.len() { return s }
+    let out = std.bytes.Bytes.with_capacity(b.len() + b.len() / 4)
+    out.push_bytes(b[0..from])
+    while from < b.len() {
+        let c = docling.text.char_at(b, from)
+        from += docling.text.char_len(b, from)
+        out.push_str("\\u")
+        if c >= 0x10000 {
+            out.push_hex((0xD800 + ((c - 0x10000) >> 10)).to_u64(), 4, .Lower)
+            out.push_str("\\u")
+            out.push_hex((0xDC00 + ((c - 0x10000) & 0x3FF)).to_u64(), 4, .Lower)
+        } else {
+            out.push_hex(c.to_u64(), 4, .Lower)
+        }
+        let next = next_wide(b, from)
+        out.push_bytes(b[from..next])
+        from = next
+    }
+    out
+}
+
+/// The next byte at or after `from` that is not ASCII, or is DEL, which Python escapes too.
+priv fn next_wide(s: [u8], from: u64) -> u64 {
+    let i = from
+    while i + 16 <= s.len() {
+        let m = (std.simd.u8x16.load(s, i) >= std.simd.u8x16.splat(0x7F)).bitmask()
+        if m != 0 { return i + m.trailing_zeros().to_u64() }
+        i += 16
+    }
+    while i < s.len() && s[i] < 0x7F { i += 1 }
+    i
+}

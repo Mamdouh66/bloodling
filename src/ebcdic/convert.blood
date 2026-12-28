@@ -1,0 +1,519 @@
+/// Mainframe EBCDIC data file converter, porting `docling/backend/ebcdic_backend.py`.
+/// Pure conversion with no filesystem I/O: pass the copybook JSON layout bytes to `convert_with_layout`.
+namespace docling.ebcdic
+
+@derive(Copy, Eq)
+pub enum FieldType {
+    String
+    Integer
+    UnsignedInteger
+    PackedDecimal
+    ZonedDecimal
+    Skip
+}
+
+pub struct Field {
+    pub name: std.bytes.Bytes
+    pub size: u64
+    pub kind: FieldType
+    pub scale: u64
+}
+
+pub struct RecordLayout {
+    pub name: std.bytes.Bytes
+    pub has_selector: bool
+    pub selector: std.bytes.Bytes
+    pub fields: Vec<Field>
+    pub total_size: u64
+}
+
+pub struct Layout {
+    pub description: std.bytes.Bytes
+    pub header_size: u64
+    pub footer_size: u64
+    pub record_length_field: Option<Field>
+    pub record_type_field: Option<Field>
+    pub prefix_size: u64
+    pub records: Vec<RecordLayout>
+}
+
+pub struct Options {
+    pub encoding: str = "cp037"
+    pub max_records: u64 = 0 // 0 = unlimited
+    pub strip_control_characters: bool = true
+}
+
+priv fn make_bytes(s: [u8]) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    b.push_bytes(s)
+    b
+}
+
+/// Entry point without a layout: fails cleanly like upstream `EbcdicDocumentBackend` without options.
+pub fn convert(data: [u8], info: docling.Info) -> docling.doc.Doc fails { docling.Error } {
+    let _ = data
+    let _ = info
+    fail docling.Error.Unsupported { what: "EBCDIC files need a layout, which only the library takes (docling.ebcdic.convert_with_layout)" }
+}
+
+/// Convert EBCDIC bytes using an explicit JSON copybook layout (`EbcdicLayout`).
+pub fn convert_with_layout(
+    data: [u8],
+    layout_json: [u8],
+    info: docling.Info,
+    opts: Options,
+) -> docling.doc.Doc fails { docling.Error } {
+    let layout = parse_layout(layout_json)?
+    if data.len() == 0 {
+        fail docling.Error.Malformed { what: "empty EBCDIC input" }
+    }
+    let enc_bytes: [u8] = opts.encoding
+    let page = page_index(enc_bytes)
+    if page < 0 {
+        fail docling.Error.Unsupported { what: "unknown or unsupported EBCDIC encoding" }
+    }
+
+    let fname = if info.filename.len() > 0 { info.filename.clone() } else { "file.ebc" }
+    let stem = info.stem()
+    let doc_name = if stem.len() > 0 { stem } else { "file" }
+    let doc = docling.doc.Doc.new(doc_name)
+    doc.origin = .Some(docling.doc.Origin {
+        mime: "application/x-ebcdic",
+        hash: 0,
+        filename: fname,
+    })
+
+    if layout.description.len() > 0 {
+        let _ = doc.text(.Text, layout.description.view_of(), docling.doc.BODY)
+    }
+
+    // Parse all records into per-schema row buckets
+    let buckets: Vec<Vec<Vec<std.bytes.Bytes>>> = []
+    for _ in 0..layout.records.len() { buckets.push([]) }
+
+    let end: u64 = if layout.footer_size >= data.len() { 0 } else { data.len() - layout.footer_size }
+    let offset = layout.header_size
+    let count: u64 = 0
+
+    while offset < end && (opts.max_records == 0 || count < opts.max_records) {
+        let has_len = false
+        let rec_len: i64 = 0
+        if layout.record_length_field is .Some(lf) {
+            if offset + lf.size > end {
+                fail docling.Error.Malformed { what: "EBCDIC input ends inside record_length_field" }
+            }
+            let chunk = data[offset..offset + lf.size]
+            let s = decode_field(chunk, lf, page.to_u64(), opts.strip_control_characters)?
+            rec_len = docling.json.parse_i64_exact(s.view_of())
+                ?? fail docling.Error.Malformed { what: "record_length_field is not an integer" }
+            has_len = true
+            offset += lf.size
+        }
+
+        let has_type = false
+        let rec_type = std.bytes.Bytes.new()
+        if layout.record_type_field is .Some(tf) {
+            if offset + tf.size > end {
+                fail docling.Error.Malformed { what: "EBCDIC input ends inside record_type_field" }
+            }
+            let chunk = data[offset..offset + tf.size]
+            rec_type = decode_field(chunk, tf, page.to_u64(), opts.strip_control_characters)?
+            has_type = true
+            offset += tf.size
+        }
+
+        let rec_idx = select_record(layout, has_type, rec_type.view_of())
+            ?? fail docling.Error.Malformed { what: "no EBCDIC record layout matches record type" }
+
+        let body_size: u64 = if has_len {
+            if rec_len < layout.prefix_size.to_i64() {
+                fail docling.Error.Malformed { what: "EBCDIC record length shorter than record prefix" }
+            }
+            (rec_len - layout.prefix_size.to_i64()).to_u64()
+        } else {
+            layout.records[rec_idx].total_size
+        }
+
+        if offset + body_size > end {
+            fail docling.Error.Malformed { what: "EBCDIC input ends inside record body" }
+        }
+        let body = data[offset..offset + body_size]
+        let row = decode_record(layout.records[rec_idx], body, page.to_u64(), opts.strip_control_characters)?
+        buckets[rec_idx].push(row)
+        offset += body_size
+        count += 1
+    }
+
+    // Emit one table per non-empty schema
+    for ri in 0..layout.records.len() {
+        if buckets[ri].len() == 0 { continue }
+        if layout.records.len() > 1 {
+            let _ = doc.heading(layout.records[ri].name.view_of(), 1, docling.doc.BODY)
+        }
+        let header: Vec<std.bytes.Bytes> = []
+        for fi in 0..layout.records[ri].fields.len() {
+            if !(layout.records[ri].fields[fi].kind is .Skip) {
+                header.push(make_bytes(layout.records[ri].fields[fi].name.view_of()))
+            }
+        }
+        let nrows = buckets[ri].len() + 1
+        let ncols = header.len()
+        if nrows * ncols > docling.doc.MAX_GRID {
+            fail docling.Error.TooLarge { what: "EBCDIC table exceeds maximum grid size" }
+        }
+        let cells: Vec<docling.doc.Cell> = Vec.with_capacity(nrows * ncols)
+        for ci in 0..ncols {
+            cells.push(docling.doc.Cell {
+                row: 0,
+                row_end: 1,
+                col: ci.to_u32(),
+                col_end: (ci + 1).to_u32(),
+                row_span: 1,
+                col_span: 1,
+                text: doc.put(header[ci].view_of()),
+                flags: docling.doc.COL_HEADER,
+            })
+        }
+        for row_i in 0..buckets[ri].len() {
+            let r = (row_i + 1).to_u32()
+            for ci in 0..ncols {
+                cells.push(docling.doc.Cell {
+                    row: r,
+                    row_end: r + 1,
+                    col: ci.to_u32(),
+                    col_end: (ci + 1).to_u32(),
+                    row_span: 1,
+                    col_span: 1,
+                    text: doc.put(buckets[ri][row_i][ci].view_of()),
+                    flags: 0,
+                })
+            }
+        }
+        let _ = doc.table(cells, nrows.to_u32(), ncols.to_u32(), docling.doc.BODY)
+    }
+
+    doc
+}
+
+priv fn select_record(layout: Layout, has_type: bool, rec_type: [u8]) -> Option<u64> {
+    if !has_type { return .Some(0) }
+    for i in 0..layout.records.len() {
+        if layout.records[i].has_selector && layout.records[i].selector.view_of() == rec_type {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn decode_record(
+    rec: RecordLayout,
+    body: [u8],
+    page: u64,
+    strip_ctrl: bool,
+) -> Vec<std.bytes.Bytes> fails { docling.Error } {
+    let vals: Vec<std.bytes.Bytes> = []
+    let off: u64 = 0
+    for fi in 0..rec.fields.len() {
+        let fsize = rec.fields[fi].size
+        if off + fsize > body.len() {
+            fail docling.Error.Malformed { what: "EBCDIC record ends inside field" }
+        }
+        let chunk = body[off..off + fsize]
+        off += fsize
+        if !(rec.fields[fi].kind is .Skip) {
+            vals.push(decode_field(chunk, rec.fields[fi], page, strip_ctrl)?)
+        }
+    }
+    vals
+}
+
+priv fn decode_field(
+    chunk: [u8],
+    field: Field,
+    page: u64,
+    strip_ctrl: bool,
+) -> std.bytes.Bytes fails { docling.Error } {
+    match field.kind {
+        .String => decode_ebcdic_string(chunk, page, strip_ctrl)?,
+        .Integer => decode_binary_int(chunk, true, field.scale),
+        .UnsignedInteger => decode_binary_int(chunk, false, field.scale),
+        .PackedDecimal => decode_packed_decimal(chunk, field.scale)?,
+        .ZonedDecimal => decode_zoned_decimal(chunk, field.scale)?,
+        .Skip => std.bytes.Bytes.new(),
+    }
+}
+
+priv fn decode_ebcdic_string(chunk: [u8], page: u64, strip_ctrl: bool) -> std.bytes.Bytes fails { docling.Error } {
+    let raw = std.bytes.Bytes.with_capacity(chunk.len() + chunk.len() / 4)
+    let base = page * 256
+    for i in 0..chunk.len() {
+        let cp = EBCDIC_PAGES[base + chunk[i].to_u64()]
+        if cp == 0xFFFF {
+            fail docling.Error.Malformed { what: "undecodable byte in EBCDIC string" }
+        }
+        if strip_ctrl && (cp <= 0x1F || (cp >= 0x7F && cp <= 0x9F)) {
+            continue
+        }
+        let _ = raw.push_scalar(cp.to_u32())
+    }
+    let stripped = docling.email.py_strip(raw.view_of())
+    make_bytes(stripped)
+}
+
+priv fn decode_packed_decimal(chunk: [u8], scale: u64) -> std.bytes.Bytes fails { docling.Error } {
+    if chunk.len() == 0 {
+        fail docling.Error.Malformed { what: "empty packed decimal field" }
+    }
+    let digits = std.bytes.Bytes.with_capacity(chunk.len() * 2)
+    let last_idx = chunk.len() - 1
+    for i in 0..last_idx {
+        let hi = (chunk[i] >> 4) & 0x0F
+        let lo = chunk[i] & 0x0F
+        if hi > 9 || lo > 9 {
+            fail docling.Error.Malformed { what: "non-decimal nibble in packed decimal" }
+        }
+        digits.push_byte(48u8 + hi)
+        digits.push_byte(48u8 + lo)
+    }
+    let hi_last = (chunk[last_idx] >> 4) & 0x0F
+    let sign_nib = chunk[last_idx] & 0x0F
+    if hi_last > 9 {
+        fail docling.Error.Malformed { what: "non-decimal nibble in packed decimal" }
+    }
+    digits.push_byte(48u8 + hi_last)
+    let neg = sign_nib == 0x0B || sign_nib == 0x0D
+    format_scaled_digits(digits.view_of(), neg, scale)
+}
+
+priv fn decode_zoned_decimal(chunk: [u8], scale: u64) -> std.bytes.Bytes fails { docling.Error } {
+    if chunk.len() == 0 {
+        fail docling.Error.Malformed { what: "empty zoned decimal field" }
+    }
+    let digits = std.bytes.Bytes.with_capacity(chunk.len())
+    for i in 0..chunk.len() {
+        let lo = chunk[i] & 0x0F
+        if lo > 9 {
+            fail docling.Error.Malformed { what: "non-decimal digit in zoned decimal" }
+        }
+        digits.push_byte(48u8 + lo)
+    }
+    let sign_nib = (chunk[chunk.len() - 1] >> 4) & 0x0F
+    let neg = sign_nib == 0x0B || sign_nib == 0x0D
+    format_scaled_digits(digits.view_of(), neg, scale)
+}
+
+/// Arbitrary-width big-endian integer (signed two's complement or unsigned) to exact decimal string.
+priv fn decode_binary_int(chunk: [u8], signed: bool, scale: u64) -> std.bytes.Bytes {
+    if chunk.len() == 0 {
+        return format_scaled_digits("0", false, scale)
+    }
+    let neg = signed && (chunk[0] & 0x80) != 0
+    let mag = chunk.to_vec()
+    if neg {
+        // Two's complement negation on big-endian byte array
+        let carry: u16 = 1
+        let i = mag.len()
+        while i > 0 {
+            i -= 1
+            let sum = (255u16 - mag[i].to_u16()) + carry
+            mag[i] = (sum & 0xFF).to_u8()
+            carry = sum >> 8
+        }
+    }
+    // Convert big-endian magnitude bytes to base-10 digits (LSB first)
+    let dec: Vec<u8> = [0u8]
+    for bi in 0..mag.len() {
+        let carry: u32 = mag[bi].to_u32()
+        for di in 0..dec.len() {
+            let v = dec[di].to_u32() * 256 + carry
+            dec[di] = (v % 10).to_u8()
+            carry = v / 10
+        }
+        while carry > 0 {
+            dec.push((carry % 10).to_u8())
+            carry /= 10
+        }
+    }
+    let digits = std.bytes.Bytes.with_capacity(dec.len())
+    let i = dec.len()
+    while i > 0 {
+        i -= 1
+        digits.push_byte(48u8 + dec[i])
+    }
+    format_scaled_digits(digits.view_of(), neg, scale)
+}
+
+/// Format unsigned decimal digit string with optional sign and implied fixed-point `scale`
+/// (matching Python's `format(Decimal(f"{value}e-{scale}"), "f")`).
+priv fn format_scaled_digits(raw_digits: [u8], neg: bool, scale: u64) -> std.bytes.Bytes {
+    // Strip leading zeros
+    let start: u64 = 0
+    while start + 1 < raw_digits.len() && raw_digits[start] == '0' { start += 1 }
+    let mag = raw_digits[start..raw_digits.len()]
+    let is_zero = mag.len() == 1 && mag[0] == '0'
+    let out = std.bytes.Bytes.with_capacity(mag.len() + scale + 4)
+    if neg && !is_zero { out.push_byte('-') }
+    if scale == 0 {
+        out.push_bytes(mag)
+        return out
+    }
+    if mag.len() <= scale {
+        out.push_str("0.")
+        for _ in 0..scale - mag.len() { out.push_byte('0') }
+        out.push_bytes(mag)
+    } else {
+        let split = mag.len() - scale
+        out.push_bytes(mag[0..split])
+        out.push_byte('.')
+        out.push_bytes(mag[split..mag.len()])
+    }
+    out
+}
+
+/// Parse an `EbcdicLayout` JSON object.
+pub fn parse_layout(layout_json: [u8]) -> Layout fails { docling.Error } {
+    let j = docling.json.parse(layout_json)?
+    if !(j.nodes[j.root.to_u64()].kind is .Object) {
+        fail docling.Error.Malformed { what: "EBCDIC layout must be a JSON object" }
+    }
+    let description = match j.get(j.root, "description") {
+        .Some(id) if !(j.nodes[id.to_u64()].kind is .Null) => {
+            make_bytes(j.as_str(id) ?? fail docling.Error.Malformed { what: "layout description must be string" })
+        },
+        _ => std.bytes.Bytes.new(),
+    }
+    let header_size: u64 = match j.get(j.root, "header_size") {
+        .Some(id) if !(j.nodes[id.to_u64()].kind is .Null) => {
+            j.as_u64(id) ?? fail docling.Error.Malformed { what: "header_size must be non-negative int" }
+        },
+        _ => 0,
+    }
+    let footer_size: u64 = match j.get(j.root, "footer_size") {
+        .Some(id) if !(j.nodes[id.to_u64()].kind is .Null) => {
+            j.as_u64(id) ?? fail docling.Error.Malformed { what: "footer_size must be non-negative int" }
+        },
+        _ => 0,
+    }
+    let record_length_field: Option<Field> = match j.get(j.root, "record_length_field") {
+        .Some(id) if !(j.nodes[id.to_u64()].kind is .Null) => .Some(parse_field(j, id)?),
+        _ => .None,
+    }
+    let record_type_field: Option<Field> = match j.get(j.root, "record_type_field") {
+        .Some(id) if !(j.nodes[id.to_u64()].kind is .Null) => .Some(parse_field(j, id)?),
+        _ => .None,
+    }
+    let prefix_size: u64 = (match record_length_field { .Some(f) => f.size, .None => 0 })
+        + (match record_type_field { .Some(f) => f.size, .None => 0 })
+
+    let recs_id = j.get(j.root, "records") ?? fail docling.Error.Malformed { what: "EBCDIC layout missing records" }
+    let rarr = j.nodes[recs_id.to_u64()]
+    if !(rarr.kind is .Array) || rarr.len == 0 {
+        fail docling.Error.Malformed { what: "EBCDIC layout records must be a non-empty array" }
+    }
+    let records: Vec<RecordLayout> = []
+    for ai in rarr.off.to_u64()..rarr.off.to_u64() + rarr.len.to_u64() {
+        records.push(parse_record_layout(j, j.items[ai])?)
+    }
+
+    // Layout validation rules (matching EbcdicLayout._validate_records)
+    if records.len() > 1 && record_type_field is .None {
+        fail docling.Error.Malformed { what: "record_type_field is required for multi-schema EBCDIC layout" }
+    }
+    if records.len() > 1 {
+        for a in 0..records.len() {
+            for b in a + 1..records.len() {
+                if records[a].name.view_of() == records[b].name.view_of() {
+                    fail docling.Error.Malformed { what: "EBCDIC record names must be unique" }
+                }
+            }
+        }
+    }
+    if record_type_field is .Some(_) {
+        for a in 0..records.len() {
+            if !records[a].has_selector {
+                fail docling.Error.Malformed { what: "every EBCDIC record needs a selector when record_type_field is set" }
+            }
+            for b in a + 1..records.len() {
+                if records[a].selector.view_of() == records[b].selector.view_of() {
+                    fail docling.Error.Malformed { what: "EBCDIC record selectors must be unique" }
+                }
+            }
+        }
+    }
+
+    Layout {
+        description,
+        header_size,
+        footer_size,
+        record_length_field,
+        record_type_field,
+        prefix_size,
+        records,
+    }
+}
+
+priv fn parse_record_layout(j: docling.json.JsonDoc, id: u32) -> RecordLayout fails { docling.Error } {
+    if !(j.nodes[id.to_u64()].kind is .Object) {
+        fail docling.Error.Malformed { what: "EBCDIC record layout must be an object" }
+    }
+    let name = match j.get(id, "name") {
+        .Some(nid) if !(j.nodes[nid.to_u64()].kind is .Null) => {
+            make_bytes(j.as_str(nid) ?? fail docling.Error.Malformed { what: "record name must be string" })
+        },
+        _ => make_bytes("record"),
+    }
+    let has_selector = false
+    let selector = std.bytes.Bytes.new()
+    if j.get(id, "selector") is .Some(sid) && !(j.nodes[sid.to_u64()].kind is .Null) {
+        selector = make_bytes(j.as_str(sid) ?? fail docling.Error.Malformed { what: "record selector must be string" })
+        has_selector = true
+    }
+    let fids = j.get(id, "fields") ?? fail docling.Error.Malformed { what: "EBCDIC record missing fields" }
+    let farr = j.nodes[fids.to_u64()]
+    if !(farr.kind is .Array) || farr.len == 0 {
+        fail docling.Error.Malformed { what: "EBCDIC record fields must be a non-empty array" }
+    }
+    let fields: Vec<Field> = []
+    let total_size: u64 = 0
+    for ai in farr.off.to_u64()..farr.off.to_u64() + farr.len.to_u64() {
+        let f = parse_field(j, j.items[ai])?
+        total_size += f.size
+        fields.push(f)
+    }
+    RecordLayout { name, has_selector, selector, fields, total_size }
+}
+
+priv fn parse_field(j: docling.json.JsonDoc, id: u32) -> Field fails { docling.Error } {
+    if !(j.nodes[id.to_u64()].kind is .Object) {
+        fail docling.Error.Malformed { what: "EBCDIC field must be an object" }
+    }
+    let name_id = j.get(id, "name") ?? fail docling.Error.Malformed { what: "EBCDIC field missing name" }
+    let name = make_bytes(j.as_str(name_id) ?? fail docling.Error.Malformed { what: "field name must be string" })
+    let size_id = j.get(id, "size") ?? fail docling.Error.Malformed { what: "EBCDIC field missing size" }
+    let size = j.as_u64(size_id) ?? fail docling.Error.Malformed { what: "field size must be positive int" }
+    if size == 0 {
+        fail docling.Error.Malformed { what: "field size must be > 0" }
+    }
+    let kind: FieldType = match j.get(id, "type") {
+        .Some(tid) if !(j.nodes[tid.to_u64()].kind is .Null) => {
+            let tb = j.as_str(tid) ?? fail docling.Error.Malformed { what: "field type must be string" }
+            match std.text.from_utf8_slice(tb) ?? "" {
+                "string" => .String,
+                "integer" => .Integer,
+                "unsigned_integer" => .UnsignedInteger,
+                "packed_decimal" => .PackedDecimal,
+                "zoned_decimal" => .ZonedDecimal,
+                "skip" => .Skip,
+                _ => fail docling.Error.Unsupported { what: "unknown EBCDIC field type" },
+            }
+        },
+        _ => .String,
+    }
+    let scale: u64 = match j.get(id, "scale") {
+        .Some(sid) if !(j.nodes[sid.to_u64()].kind is .Null) => {
+            j.as_u64(sid) ?? fail docling.Error.Malformed { what: "field scale must be non-negative int" }
+        },
+        _ => 0,
+    }
+    Field { name, size, kind, scale }
+}

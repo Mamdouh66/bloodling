@@ -1,0 +1,1009 @@
+{
+ "table": {
+  "email": {
+   "only docling": 48,
+   "files": 157,
+   "md": 87,
+   "json": 87,
+   "exact": 87,
+   "bad": 0,
+   "both refuse": 1,
+   "equal": 87,
+   "different": 21,
+   "converted": 156
+  },
+  "total": {
+   "only docling": 50,
+   "files": 604,
+   "md": 507,
+   "json": 502,
+   "exact": 480,
+   "bad": 0,
+   "both refuse": 8,
+   "equal": 501,
+   "different": 33,
+   "only ours": 12,
+   "converted": 584
+  },
+  "html": {
+   "equal": 181,
+   "files": 188,
+   "md": 184,
+   "json": 182,
+   "exact": 181,
+   "bad": 0,
+   "different": 6,
+   "only docling": 1,
+   "converted": 188
+  },
+  "epub": {
+   "only ours": 5,
+   "files": 24,
+   "md": 15,
+   "json": 15,
+   "exact": 15,
+   "bad": 0,
+   "equal": 15,
+   "both refuse": 3,
+   "only docling": 1,
+   "converted": 16
+  },
+  "odf": {
+   "equal": 218,
+   "files": 235,
+   "md": 221,
+   "json": 218,
+   "exact": 197,
+   "bad": 0,
+   "both refuse": 4,
+   "different": 6,
+   "only ours": 7,
+   "converted": 224
+  }
+ },
+ "not_equal": [
+  {
+   "file": "poi/test-data/hsmf/quick.msg",
+   "kind": "email",
+   "seconds": 0.032,
+   "mb": 3.0,
+   "class": "only docling",
+   "ours": "error: poi/test-data/hsmf/quick.msg: not supported: Outlook .msg files"
+  },
+  {
+   "file": "poi/test-data/hsmf/example_received_regular.msg",
+   "kind": "email",
+   "seconds": 0.051,
+   "mb": 3.0,
+   "class": "only docling",
+   "ours": "error: poi/test-data/hsmf/example_received_regular.msg: not supported: Outlook .msg files"
+  },
+  {
+   "file": "poi/test-data/hsmf/53784_fails.msg",
+   "kind": "email",
+   "seconds": 0.036,
+   "mb": 3.0,
+   "class": "only docling",
+   "ours": "error: poi/test-data/hsmf/53784_fails.msg: not supported: Outlook .msg files"
+  },
+  {
+   "file": "poi/test-data/hsmf/message_extra_hyphen_submission_chunk.msg",
+   "kind": "email",
+   "seconds": 0.05,
+   "mb": 3.0,
+   "class": "only docling",
+   "ours": "error: poi/test-data/hsmf/message_extra_hyphen_submission_chunk.msg: not supported: Outlook .msg files"
+  },
+  {
+   "file": "poi/test-data/hsmf/logsat.com_signatures_valid.msg",
+   "kind": "email",
+   "seconds": 0.056,
+   "mb": 3.0,
+   "class": "only docling",
+   "ours": "error: poi/test-data/hsmf/logsat.com_signatures_valid.msg: not supported: Outlook .msg files"
+  },
+  {
+   "file": "poi/test-data/hsmf/msgClassContact.msg",
+   "kind": "email",
+   "seconds": 0.081,
+   "mb": 3.0,
+   "class": "only docling",
+   "ours": "error: poi/test-data/hsmf/msgClassContact.msg: not supported: Outlook .msg files"
+  },
+  {
+   "file": "poi/test-data/hsmf/message_normal_submission_chunk.msg",
+   "kind": "email",
+   "seconds": 0.08,
+   "mb": 3.0,
+   "class": "only docling",
+   "ours": "error: poi/test-data/hsmf/message_normal_submission_chunk.msg: not supported: Outlook .msg files"
+  },
+  {
+   "file": "poi/test-data/hsmf/msgClassPost.msg",
+   "kind": "email",
+   "seconds": 0.066,
+   "mb": 3.0,
+   "class": "only docling",
+   "ours": "error: poi/test-data/hsmf/msgClassPost.msg: not supported: Outlook .msg files"
+  },
+  {
+   "file": "poi/test-data/hsmf/msgClassTask.msg",
+   "kind": "email",
+   "seconds": 0.016,
+   "mb": 3.0,
+   "class": "only docling",
+   "ours": "error: poi/test-data/hsmf/msgClassTask.msg: not supported: Outlook .msg files"
+  },
+  {
+   "file": "poi/test-data/hsmf/no_recipient_address.msg",
+   "kind": "email",
+   "seconds": 0.02,
+   "mb": 3.0,
+   "class": "only docling",
+   "ours": "error: poi/test-data/hsmf/no_recipient_address.msg: not supported: Outlook .msg files"
+  },
+  {
+   "file": "poi/test-data/poifs/unknown_properties.msg",
+   "kind": "email",
+   "seconds": 0.072,
+   "mb": 3.0,
+   "class": "only docling",
+   "ours": "error: poi/test-data/poifs/unknown_properties.msg: not supported: Outlook .msg files"
+  },
+  {
+   "file": "poi/test-data/hsmf/HTMLBodyBinary_CP1251.msg",
+   "kind": "email",
+   "seconds": 0.034,
+   "mb": 2.9,
+   "class": "only docling",
+   "ours": "error: poi/test-data/hsmf/HTMLBodyBinary_CP1251.msg: not supported: Outlook .msg files"
+  },
+  {
+   "file": "poi/test-data/hsmf/attachment_msg_inlineImg.msg",
+   "kind": "email",
+   "seconds": 0.061,
+   "mb": 3.1,
+   "class": "only docling",
+   "ours": "error: poi/test-data/hsmf/attachment_msg_inlineImg.msg: not supported: Outlook .msg files"
+  },
+  {
+   "file": "poi/test-data/hsmf/clusterfuzz-testcase-minimized-POIHSMFFuzzer-4735011465854976.msg",
+   "kind": "email",
+   "seconds": 0.023,
+   "mb": 3.0,
+   "class": "both refuse",
+   "docling": "ValueError: ConversionStatus.FAILURE: Could not initialize email backend for file with hash 56a323fbcf78dfc31b50735ed708721f85763e429df89db2f532157eca5040a0.",
+   "ours": "error: poi/test-data/hsmf/clusterfuzz-testcase-minimized-POIHSMFFuzzer-4735011465854976.msg: not supported: Outlook .msg files"
+  },
+  {
+   "file": "poi/test-data/poifs/MailSentPropertyMultiple.msg",
+   "kind": "email",
+   "seconds": 0.042,
+   "mb": 3.0,
+   "class": "only docling",
+   "ours": "error: poi/test-data/poifs/MailSentPropertyMultiple.msg: not supported: Outlook .msg files"
+  },
+  {
+   "file": "poi/test-data/hsmf/example_sent_regular.msg",
+   "kind": "email",
+   "seconds": 0.049,
+   "mb": 3.0,
+   "class": "only docling",
+   "ours": "error: poi/test-data/hsmf/example_sent_regular.msg: not supported: Outlook .msg files"
+  },
+  {
+   "file": "poi/test-data/hsmf/simple_test_msg.msg",
+   "kind": "email",
+   "seconds": 0.02,
+   "mb": 3.0,
+   "class": "only docling",
+   "ours": "error: poi/test-data/hsmf/simple_test_msg.msg: not supported: Outlook .msg files"
+  },
+  {
+   "file": "poi/test-data/hsmf/message_1981.msg",
+   "kind": "email",
+   "seconds": 0.057,
+   "mb": 3.0,
+   "class": "only docling",
+   "ours": "error: poi/test-data/hsmf/message_1981.msg: not supported: Outlook .msg files"
+  },
+  {
+   "file": "poi/test-data/hsmf/chinese-traditional.msg",
+   "kind": "email",
+   "seconds": 0.024,
+   "mb": 3.0,
+   "class": "only docling",
+   "ours": "error: poi/test-data/hsmf/chinese-traditional.msg: not supported: Outlook .msg files"
+  },
+  {
+   "file": "poi/test-data/hsmf/bug66335.msg",
+   "kind": "email",
+   "seconds": 0.076,
+   "mb": 3.1,
+   "class": "only docling",
+   "ours": "error: poi/test-data/hsmf/bug66335.msg: not supported: Outlook .msg files"
+  },
+  {
+   "file": "poi/test-data/hsmf/msgClassStickyNote.msg",
+   "kind": "email",
+   "seconds": 0.043,
+   "mb": 3.0,
+   "class": "only docling",
+   "ours": "error: poi/test-data/hsmf/msgClassStickyNote.msg: not supported: Outlook .msg files"
+  },
+  {
+   "file": "poi/test-data/hsmf/ASCII_UTF-8_CP1252_LCID1031.msg",
+   "kind": "email",
+   "seconds": 0.013,
+   "mb": 2.9,
+   "class": "only docling",
+   "ours": "error: poi/test-data/hsmf/ASCII_UTF-8_CP1252_LCID1031.msg: not supported: Outlook .msg files"
+  },
+  {
+   "file": "poi/test-data/hsmf/keywords.msg",
+   "kind": "email",
+   "seconds": 0.029,
+   "mb": 3.0,
+   "class": "only docling",
+   "ours": "error: poi/test-data/hsmf/keywords.msg: not supported: Outlook .msg files"
+  },
+  {
+   "file": "poi/test-data/hsmf/lots-of-recipients.msg",
+   "kind": "email",
+   "seconds": 0.035,
+   "mb": 5.0,
+   "class": "only docling",
+   "ours": "error: poi/test-data/hsmf/lots-of-recipients.msg: not supported: Outlook .msg files"
+  },
+  {
+   "file": "poi/test-data/hsmf/ASCII_CP1251_LCID1049.msg",
+   "kind": "email",
+   "seconds": 0.042,
+   "mb": 2.9,
+   "class": "only docling",
+   "ours": "error: poi/test-data/hsmf/ASCII_CP1251_LCID1049.msg: not supported: Outlook .msg files"
+  },
+  {
+   "file": "poi/test-data/hsmf/attachment_test_msg.msg",
+   "kind": "email",
+   "seconds": 0.1,
+   "mb": 3.0,
+   "class": "only docling",
+   "ours": "error: poi/test-data/hsmf/attachment_test_msg.msg: not supported: Outlook .msg files"
+  },
+  {
+   "file": "poi/test-data/hsmf/51873.msg",
+   "kind": "email",
+   "seconds": 0.041,
+   "mb": 3.0,
+   "class": "only docling",
+   "ours": "error: poi/test-data/hsmf/51873.msg: not supported: Outlook .msg files"
+  },
+  {
+   "file": "poi/test-data/hsmf/message_1979.msg",
+   "kind": "email",
+   "seconds": 0.066,
+   "mb": 3.0,
+   "class": "only docling",
+   "ours": "error: poi/test-data/hsmf/message_1979.msg: not supported: Outlook .msg files"
+  },
+  {
+   "file": "poi/test-data/hsmf/example_sent_unicode.msg",
+   "kind": "email",
+   "seconds": 0.05,
+   "mb": 3.0,
+   "class": "only docling",
+   "ours": "error: poi/test-data/hsmf/example_sent_unicode.msg: not supported: Outlook .msg files"
+  },
+  {
+   "file": "poi/test-data/hsmf/53784_succeeds.msg",
+   "kind": "email",
+   "seconds": 0.018,
+   "mb": 3.0,
+   "class": "only docling",
+   "ours": "error: poi/test-data/hsmf/53784_succeeds.msg: not supported: Outlook .msg files"
+  },
+  {
+   "file": "poi/test-data/hsmf/msgClassAppointment.msg",
+   "kind": "email",
+   "seconds": 0.043,
+   "mb": 3.0,
+   "class": "only docling",
+   "ours": "error: poi/test-data/hsmf/msgClassAppointment.msg: not supported: Outlook .msg files"
+  },
+  {
+   "file": "poi/test-data/hsmf/HTMLBodyBinary_UTF-8.msg",
+   "kind": "email",
+   "seconds": 0.029,
+   "mb": 2.9,
+   "class": "only docling",
+   "ours": "error: poi/test-data/hsmf/HTMLBodyBinary_UTF-8.msg: not supported: Outlook .msg files"
+  },
+  {
+   "file": "poi/test-data/hsmf/clusterfuzz-testcase-minimized-POIHSMFFuzzer-4848576776503296.msg",
+   "kind": "email",
+   "seconds": 0.022,
+   "mb": 3.0,
+   "class": "only docling",
+   "ours": "error: poi/test-data/hsmf/clusterfuzz-testcase-minimized-POIHSMFFuzzer-4848576776503296.msg: not supported: Outlook .msg files"
+  },
+  {
+   "file": "poi/test-data/hsmf/cyrillic_message.msg",
+   "kind": "email",
+   "seconds": 0.018,
+   "mb": 3.0,
+   "class": "only docling",
+   "ours": "error: poi/test-data/hsmf/cyrillic_message.msg: not supported: Outlook .msg files"
+  },
+  {
+   "file": "poi/test-data/hsmf/example_received_unicode.msg",
+   "kind": "email",
+   "seconds": 0.017,
+   "mb": 3.0,
+   "class": "only docling",
+   "ours": "error: poi/test-data/hsmf/example_received_unicode.msg: not supported: Outlook .msg files"
+  },
+  {
+   "file": "poi/test-data/hsmf/58214_with_attachment.msg",
+   "kind": "email",
+   "seconds": 0.031,
+   "mb": 3.0,
+   "class": "only docling",
+   "ours": "error: poi/test-data/hsmf/58214_with_attachment.msg: not supported: Outlook .msg files"
+  },
+  {
+   "file": "poi/test-data/hsmf/58214_extracted_attachment.msg",
+   "kind": "email",
+   "seconds": 0.01,
+   "mb": 3.0,
+   "class": "only docling",
+   "ours": "error: poi/test-data/hsmf/58214_extracted_attachment.msg: not supported: Outlook .msg files"
+  },
+  {
+   "file": "poi/test-data/hsmf/outlook_30_msg.msg",
+   "kind": "email",
+   "seconds": 0.009,
+   "mb": 3.0,
+   "class": "only docling",
+   "ours": "error: poi/test-data/hsmf/outlook_30_msg.msg: not supported: Outlook .msg files"
+  },
+  {
+   "file": "poi/test-data/hsmf/attachment_msg_pdf.msg",
+   "kind": "email",
+   "seconds": 0.007,
+   "mb": 3.0,
+   "class": "only docling",
+   "ours": "error: poi/test-data/hsmf/attachment_msg_pdf.msg: not supported: Outlook .msg files"
+  },
+  {
+   "file": "poi/test-data/hsmf/blank.msg",
+   "kind": "email",
+   "seconds": 0.016,
+   "mb": 2.9,
+   "class": "only docling",
+   "ours": "error: poi/test-data/hsmf/blank.msg: not supported: Outlook .msg files"
+  },
+  {
+   "file": "poi/test-data/hsmf/ASCII_UTF-8_CP1252_LCID1031_HTML.msg",
+   "kind": "email",
+   "seconds": 0.008,
+   "mb": 3.0,
+   "class": "only docling",
+   "ours": "error: poi/test-data/hsmf/ASCII_UTF-8_CP1252_LCID1031_HTML.msg: not supported: Outlook .msg files"
+  },
+  {
+   "file": "poi/test-data/hsmf/message_1980.msg",
+   "kind": "email",
+   "seconds": 0.009,
+   "mb": 3.0,
+   "class": "only docling",
+   "ours": "error: poi/test-data/hsmf/message_1980.msg: not supported: Outlook .msg files"
+  },
+  {
+   "file": "poi/test-data/hsmf/clusterfuzz-testcase-minimized-POIHSMFFuzzer-5336473854148608.msg",
+   "kind": "email",
+   "seconds": 0.014,
+   "mb": 3.0,
+   "class": "only docling",
+   "ours": "error: poi/test-data/hsmf/clusterfuzz-testcase-minimized-POIHSMFFuzzer-5336473854148608.msg: not supported: Outlook .msg files"
+  },
+  {
+   "file": "tika/tika-parsers/tika-parsers-standard/tika-parsers-standard-integration-tests/src/test/resources/test-documents/big-preamble.html",
+   "kind": "html",
+   "seconds": 0.021,
+   "mb": 6.1,
+   "exact": false,
+   "md": false,
+   "first": "md:1: '| \u0410\u0440\u0435\u043d\u0434\u0430 \u043f\u0440\u043e\u0434\u0430\u0436\u0430 \u043a\u0432\u0430\u0440\u0442\u0438\u0440, \u043a\u043e\u043c\u043d\u0430\u0442, \u043e\u0444\u0438\u0441\u043e\u0432, \u0441\u043a\u043b\u0430\u0434\u043e\u0432, \u043f\u043e\u043c\u0435\u0449\u0435\u043d\u0438\u0439                                                                                                    ' | '| \u00c0\u00f0\u00e5\u00ed\u00e4\u00e0 \u00ef\u00f0\u00ee\u00e4\u00e0\u00e6\u00e0 \u00ea\u00e2\u00e0\u00f0\u00f2\u00e8\u00f0, \u00ea\u00ee\u00ec\u00ed\u00e0\u00f2, \u00ee\u00f4\u00e8\u00f1\u00ee\u00e2, \u00f1\u00ea\u00eb\u00e0\u00e4\u00ee\u00e2, \u00ef\u00ee\u00ec\u00e5\u00f9\u00e5\u00ed\u00e8\u00e9                                                                                                    '",
+   "json": false,
+   "class": "different"
+  },
+  {
+   "file": "tika/tika-parsers/tika-parsers-standard/tika-parsers-standard-integration-tests/src/test/resources/test-documents/testArabicMisleadingCharset.html",
+   "kind": "html",
+   "seconds": 0.029,
+   "mb": 3.7,
+   "exact": false,
+   "md": false,
+   "first": "md:1: '\u0641\u064a \u0642\u0631\u064a\u0629 \u0645\u0646 \u0627\u0644\u0642\u0631\u0649 \u0643\u0627\u0646 \u0647\u0646\u0627\u0643 \u0631\u062c\u0644 \u062d\u0643\u064a\u0645 \u064a\u0639\u0631\u0641 \u0643\u0644 \u0634\u064a\u0621 \u0639\u0646 \u0627\u0644\u062d\u064a\u0627\u0629 \u0648\u0643\u0627\u0646 \u064a\u0639\u0644\u0645 \u0627\u0644\u0646\u0627\u0633 \u0643\u064a\u0641 \u064a\u0639\u064a\u0634\u0648\u0646 \u0628\u0633\u0644\u0627\u0645 \u0648\u0627\u0646\u0633\u062c\u0627\u0645. \u0627\u0644\u0644\u063a\u0629 \u0627\u0644\u0639\u0631\u0628\u064a\u0629 \u0647\u064a \u0648\u0627\u062d\u062f\u0629 \u0645\u0646 \u0623\u0643\u062b\u0631 \u0627\u0644\u0644\u063a\u0627\u062a \u0627\u0646\u062a\u0634\u0627\u0631\u0627 \u0641\u064a \u0627\u0644\u0639\u0627\u0644\u0645 \u0648\u064a\u062a\u062d\u062b' | '\u00dd\u00ed \u00de\u00d1\u00ed\u00c9 \u00e3\u00e4 \u00c7\u00e1\u00de\u00d1\u00ec \u00df\u00c7\u00e4 \u00e5\u00e4\u00c7\u00df \u00d1\u00cc\u00e1 \u00cd\u00df\u00ed\u00e3 \u00ed\u00da\u00d1\u00dd \u00df\u00e1 \u00d4\u00ed\u00c1 \u00da\u00e4 \u00c7\u00e1\u00cd\u00ed\u00c7\u00c9 \u00e6\u00df\u00c7\u00e4 \u00ed\u00da\u00e1\u00e3 \u00c7\u00e1\u00e4\u00c7\u00d3 \u00df\u00ed\u00dd \u00ed\u00da\u00ed\u00d4\u00e6\u00e4 \u00c8\u00d3\u00e1\u00c7\u00e3 \u00e6\u00c7\u00e4\u00d3\u00cc\u00c7\u00e3. \u00c7\u00e1\u00e1\u00db\u00c9 \u00c7\u00e1\u00da\u00d1\u00c8\u00ed\u00c9 \u00e5\u00ed \u00e6\u00c7\u00cd\u00cf\u00c9 \u00e3\u00e4 \u00c3\u00df\u00cb\u00d1 \u00c7\u00e1\u00e1\u00db\u00c7\u00ca \u00c7\u00e4\u00ca\u00d4\u00c7\u00d1\u00c7 \u00dd\u00ed \u00c7\u00e1\u00da\u00c7\u00e1\u00e3 \u00e6\u00ed\u00ca\u00cd\u00cb'",
+   "json": false,
+   "class": "different"
+  },
+  {
+   "file": "tika/tika-parsers/tika-parsers-standard/tika-parsers-standard-modules/tika-parser-miscoffice-module/src/test/resources/test-documents/testEPUB.epub",
+   "kind": "epub",
+   "seconds": 0.016,
+   "mb": 4.1,
+   "class": "only ours",
+   "docling": "ConversionError: The source contains multiple documents. Use convert_all() to convert every document in the source.",
+   "ours": ""
+  },
+  {
+   "file": "tika/tika-parsers/tika-parsers-standard/tika-parsers-standard-modules/tika-parser-miscoffice-module/src/test/resources/test-documents/testEPUB_multi-metadata-vals.epub",
+   "kind": "epub",
+   "seconds": 0.033,
+   "mb": 9.1,
+   "class": "only ours",
+   "docling": "ConversionError: The source contains multiple documents. Use convert_all() to convert every document in the source.",
+   "ours": ""
+  },
+  {
+   "file": "tika/tika-parsers/tika-parsers-standard/tika-parsers-standard-modules/tika-parser-miscoffice-module/src/test/resources/test-documents/testEPUB_xml_ext.epub",
+   "kind": "epub",
+   "seconds": 0.012,
+   "mb": 4.0,
+   "class": "only ours",
+   "docling": "ConversionError: The source contains multiple documents. Use convert_all() to convert every document in the source.",
+   "ours": ""
+  },
+  {
+   "file": "tika/tika-parsers/tika-parsers-standard/tika-parsers-standard-modules/tika-parser-miscoffice-module/src/test/resources/test-documents/testODTEncrypted.odt",
+   "kind": "odf",
+   "seconds": 0.02,
+   "mb": 3.1,
+   "class": "both refuse",
+   "docling": "ValueError: ConversionStatus.FAILURE: Start tag expected, '<' not found, line 1, column 1 (<string>, line 1)",
+   "ours": "s/tika/tika-parsers/tika-parsers-standard/tika-parsers-standard-modules/tika-parser-miscoffice-module/src/test/resources/test-documents/testODTEncrypted.odt: this file is damaged: XML: not valid UTF-8"
+  },
+  {
+   "file": "tika/tika-parsers/tika-parsers-standard/tika-parsers-standard-modules/tika-parser-miscoffice-module/src/test/resources/test-documents/testODTnotaZipFile.odt",
+   "kind": "odf",
+   "seconds": 0.016,
+   "mb": 3.0,
+   "class": "both refuse",
+   "docling": "ValueError: ConversionStatus.FAILURE: An unexpected error occurred while opening the document testODTnotaZipFile.odt.",
+   "ours": "ika-parsers/tika-parsers-standard/tika-parsers-standard-modules/tika-parser-miscoffice-module/src/test/resources/test-documents/testODTnotaZipFile.odt: this file is damaged: not a readable ZIP archive"
+  },
+  {
+   "file": "tika/tika-parsers/tika-parsers-standard/tika-parsers-standard-modules/tika-parser-microsoft-module/src/test/resources/test-documents/testMSG.msg",
+   "kind": "email",
+   "seconds": 0.013,
+   "mb": 3.0,
+   "class": "only docling",
+   "ours": "error: tika/tika-parsers/tika-parsers-standard/tika-parsers-standard-modules/tika-parser-microsoft-module/src/test/resources/test-documents/testMSG.msg: not supported: Outlook .msg files"
+  },
+  {
+   "file": "tika/tika-parsers/tika-parsers-standard/tika-parsers-standard-modules/tika-parser-microsoft-module/src/test/resources/test-documents/testMSG_dateHeaderUnparseable.msg",
+   "kind": "email",
+   "seconds": 0.007,
+   "mb": 3.0,
+   "class": "only docling",
+   "ours": "error: tika/tika-parsers/tika-parsers-standard/tika-parsers-standard-modules/tika-parser-microsoft-module/src/test/resources/test-documents/testMSG_dateHeaderUnparseable.msg: not supported: Outlook .msg files"
+  },
+  {
+   "file": "tika/tika-parsers/tika-parsers-standard/tika-parsers-standard-modules/tika-parser-microsoft-module/src/test/resources/test-documents/testMSG_nativeBodyRtf.msg",
+   "kind": "email",
+   "seconds": 0.007,
+   "mb": 3.0,
+   "class": "only docling",
+   "ours": "error: tika/tika-parsers/tika-parsers-standard/tika-parsers-standard-modules/tika-parser-microsoft-module/src/test/resources/test-documents/testMSG_nativeBodyRtf.msg: not supported: Outlook .msg files"
+  },
+  {
+   "file": "tika/tika-parsers/tika-parsers-standard/tika-parsers-standard-modules/tika-parser-microsoft-module/src/test/resources/test-documents/test-outlook.msg",
+   "kind": "email",
+   "seconds": 0.007,
+   "mb": 3.0,
+   "class": "only docling",
+   "ours": "error: tika/tika-parsers/tika-parsers-standard/tika-parsers-standard-modules/tika-parser-microsoft-module/src/test/resources/test-documents/test-outlook.msg: not supported: Outlook .msg files"
+  },
+  {
+   "file": "tika/tika-parsers/tika-parsers-standard/tika-parsers-standard-modules/tika-parser-mail-module/src/test/resources/test-documents/testGroupWiseEml.eml",
+   "kind": "email",
+   "seconds": 0.016,
+   "mb": 3.5,
+   "exact": false,
+   "md": false,
+   "first": "md:3: 'Date: 2013-06-27T11:29:57+00:00' | 'From: Novell GroupWise &lt;$$$.$$$.$$$&gt;'",
+   "json": false,
+   "class": "different"
+  },
+  {
+   "file": "tika/tika-parsers/tika-parsers-standard/tika-parsers-standard-modules/tika-parser-microsoft-module/src/test/resources/test-documents/testMSG_forwarded.msg",
+   "kind": "email",
+   "seconds": 0.019,
+   "mb": 3.0,
+   "class": "only docling",
+   "ours": "error: tika/tika-parsers/tika-parsers-standard/tika-parsers-standard-modules/tika-parser-microsoft-module/src/test/resources/test-documents/testMSG_forwarded.msg: not supported: Outlook .msg files"
+  },
+  {
+   "file": "tika/tika-parsers/tika-parsers-standard/tika-parsers-standard-modules/tika-parser-microsoft-module/src/test/resources/test-documents/testMSG_dateHeaderOnly.msg",
+   "kind": "email",
+   "seconds": 0.007,
+   "mb": 3.0,
+   "class": "only docling",
+   "ours": "error: tika/tika-parsers/tika-parsers-standard/tika-parsers-standard-modules/tika-parser-microsoft-module/src/test/resources/test-documents/testMSG_dateHeaderOnly.msg: not supported: Outlook .msg files"
+  },
+  {
+   "file": "libreoffice/sw/qa/core/data/html/pass/EDB-14503-1.html",
+   "kind": "html",
+   "seconds": 0.015,
+   "mb": 3.8,
+   "exact": false,
+   "md": true,
+   "json": false,
+   "first": "json:39: '      \"orig\": \"u \\\\ufffd\\\\ufffdbyr\\\\ufffdU\\\\ufffd<\\\\ufffd\\\\ufffd\\\\u001bt-\\\\ufffds\\\\ufffd\\\\ufffd\\\\u0013B\\\\u001a\\\\ufffd\\\\ufffdN\\'$cX\\\\ufffdJ\\\\ufffd\\\\ufffd\\\\ufffd@\\\\u0739\\\\ufffd\\'p_Oo`U' | '      \"orig\": \"u \\\\ufffd\\\\ufffdbyr\\\\ufffdU\\\\ufffd<\\\\ufffd\\\\ufffd\\\\u001bt-\\\\ufffds\\\\ufffd\\\\ufffd\\\\u0013B\\\\u001a\\\\ufffd\\\\ufffdN\\'$cX\\\\ufffdJ\\\\ufffd\\\\ufffd\\\\ufffd@\\\\u0739\\\\ufffd\\'p_Oo`U'",
+   "class": "different"
+  },
+  {
+   "file": "libreoffice/sw/qa/core/data/html/pass/ofz39850-1.html",
+   "kind": "html",
+   "seconds": 0.016,
+   "mb": 4.3,
+   "exact": false,
+   "md": true,
+   "json": false,
+   "first": "json:333: '      \"orig\": \"valign=\\\\\"top\\\\\"> <\\\\u25ca\\\\u010d\\\\u0107\\\\u0143\\\\u0171\\\\u221a\\\\u2013\\\\u010dbody>\",' | '      \"orig\": \"valign=\\\\\"top\\\\\"> <\\\\u05cb\\\\ufffd\\\\ufffd\\\\ufffd\\\\ufffd\\\\u040bbody>\",'",
+   "class": "different"
+  },
+  {
+   "file": "libreoffice/sw/qa/core/data/html/pass/EDB-35279-1.html",
+   "kind": "html",
+   "seconds": 0.01,
+   "mb": 4.2,
+   "exact": false,
+   "md": true,
+   "json": false,
+   "first": "json:63: '      \"orig\": \"\\\\\"\\\\ufffd\\\\ufffdJt\\\\u000e\\\\ufffdq\\\\ufffdw\\\\u0557\\\\u001bz!\\\\ufffdq\\\\ufffd\\\\ufffdI;x\\\\ufffd\\\\ufffdzu\\\\u0010R;\\\\ufffdE\\\\ufffd\\\\ufffd \\\\uc47eF\\\\u0011>2]Umc\\\\ufffd \\\\ufff' | '      \"orig\": \"\\\\\"\\\\ufffd\\\\ufffdJt\\\\u000e\\\\ufffdq\\\\ufffdw\\\\u0557\\\\u001bz!\\\\ufffdq\\\\ufffd\\\\ufffdI;x\\\\ufffd\\\\ufffdzu\\\\u0010R;\\\\ufffdE\\\\ufffd\\\\ufffd \\\\uc47eF\\\\u0011>2]Umc\\\\ufffd \\\\ufff'",
+   "class": "different"
+  },
+  {
+   "file": "libreoffice/sw/qa/core/data/html/pass/kde141510-1.html",
+   "kind": "html",
+   "seconds": 0.009,
+   "mb": 4.6,
+   "exact": false,
+   "md": false,
+   "first": "md:1: '| Home                                                                                                           | Home                                         ' | '| Home                                                                                                           | Home                                         '",
+   "json": true,
+   "class": "different"
+  },
+  {
+   "file": "libreoffice/sw/qa/extras/htmlexport/data/reqif-transparent-tif-img.odt",
+   "kind": "odf",
+   "seconds": 0.012,
+   "mb": 4.0,
+   "exact": false,
+   "md": false,
+   "first": "md:1: '![Image](data:image/png;base64,)' | ''",
+   "json": false,
+   "class": "different"
+  },
+  {
+   "file": "libreoffice/sw/qa/core/doc/data/at-char-image-copy.odt",
+   "kind": "odf",
+   "seconds": 0.012,
+   "mb": 5.7,
+   "exact": false,
+   "md": false,
+   "first": "md:7: 'magna aliquyam erat, sed diam voluptua. At vero eos et accusam et justo duo dolores et ea rebum. Stet clita kasd gubergren, no sea takimata sanctus est Lorem ip' | '![Image](data:image/png;base64,)'",
+   "json": false,
+   "class": "different"
+  },
+  {
+   "file": "libreoffice/sw/qa/extras/ooxmlexport/data/tdf130610_bold_in_2_styles.ott",
+   "kind": "odf",
+   "seconds": 0.007,
+   "mb": 4.1,
+   "class": "only ours",
+   "docling": "ValueError: ConversionStatus.FAILURE: An unexpected error occurred while opening the document tdf130610_bold_in_2_styles.ott.",
+   "ours": ""
+  },
+  {
+   "file": "libreoffice/sfx2/qa/complex/sfx2/testdocuments/CUSTOM.odt",
+   "kind": "odf",
+   "seconds": 0.01,
+   "mb": 3.0,
+   "class": "both refuse",
+   "docling": "ConversionError: The source contains multiple documents. Use convert_all() to convert every document in the source.",
+   "ours": "error: libreoffice/sfx2/qa/complex/sfx2/testdocuments/CUSTOM.odt: this file is damaged: ODF archive missing content.xml"
+  },
+  {
+   "file": "libreoffice/sd/qa/unit/data/odp/pass/ooo72169-1.odp",
+   "kind": "odf",
+   "seconds": 0.035,
+   "mb": 4.1,
+   "class": "only ours",
+   "docling": "ConversionError: The source contains multiple documents. Use convert_all() to convert every document in the source.",
+   "ours": ""
+  },
+  {
+   "file": "libreoffice/sd/qa/unit/data/odp/tdf169979.odp",
+   "kind": "odf",
+   "seconds": 0.082,
+   "mb": 4.2,
+   "class": "only ours",
+   "docling": "ValueError: ConversionStatus.FAILURE: An unexpected error occurred while opening the document tdf169979.odp.",
+   "ours": ""
+  },
+  {
+   "file": "libreoffice/chart2/qa/extras/chart2dump/data/rotated_axis_labels.odp",
+   "kind": "odf",
+   "seconds": 0.012,
+   "mb": 4.4,
+   "exact": false,
+   "md": true,
+   "json": false,
+   "first": "json:93: '          \"title\": \"Annaul Revenue\",' | '          \"chart_data\": {'",
+   "class": "different"
+  },
+  {
+   "file": "libreoffice/odk/examples/basic/text/modifying_text_automatically/using_regular_expressions.odt",
+   "kind": "odf",
+   "seconds": 0.01,
+   "mb": 4.0,
+   "class": "only ours",
+   "docling": "ValueError: ConversionStatus.FAILURE: URI 'http://www.w3.org/2000/svg' not found",
+   "ours": ""
+  },
+  {
+   "file": "libreoffice/sd/qa/unit/data/odp/tdf53970.odp",
+   "kind": "odf",
+   "seconds": 0.085,
+   "mb": 4.1,
+   "exact": false,
+   "md": true,
+   "json": false,
+   "first": "json:37: '        },' | '        }'",
+   "class": "different"
+  },
+  {
+   "file": "libreoffice/sw/qa/extras/odfimport/data/fdo53210.odt",
+   "kind": "odf",
+   "seconds": 0.085,
+   "mb": 4.1,
+   "class": "only ours",
+   "docling": "ValueError: ConversionStatus.FAILURE: An unexpected error occurred while opening the document fdo53210.odt.",
+   "ours": ""
+  },
+  {
+   "file": "libreoffice/sd/qa/unit/data/media_embedding.odp",
+   "kind": "odf",
+   "seconds": 0.01,
+   "mb": 4.5,
+   "exact": false,
+   "md": true,
+   "json": false,
+   "first": "json:37: '        },' | '        }'",
+   "class": "different"
+  },
+  {
+   "file": "libreoffice/odk/examples/DevelopersGuide/Forms/ProgrammaticScriptAssignment.odt",
+   "kind": "odf",
+   "seconds": 0.011,
+   "mb": 4.4,
+   "class": "only ours",
+   "docling": "ValueError: ConversionStatus.FAILURE: URI 'http://www.w3.org/2000/svg' not found",
+   "ours": ""
+  },
+  {
+   "file": "libreoffice/chart2/qa/extras/chart2dump/data/normal_area_chart.ods",
+   "kind": "odf",
+   "seconds": 0.01,
+   "mb": 4.7,
+   "exact": false,
+   "md": false,
+   "first": "md:27: '| Annaul Revenue  <!-- \ud83d\uddbc\ufe0f\u274c Image not available. Please use `PdfPipelineOptions(generate_picture_images=True)` -->  Other chart  &#124;                          ' | '| Annaul Revenue  <!-- \ud83d\uddbc\ufe0f\u274c Image not available. Please use `PdfPipelineOptions(generate_picture_images=True)` -->  Other  &#124;                                '",
+   "json": false,
+   "class": "different"
+  },
+  {
+   "file": "libreoffice/sc/qa/unit/data/ods/passwordWrongSHA.ods",
+   "kind": "odf",
+   "seconds": 0.014,
+   "mb": 3.1,
+   "class": "both refuse",
+   "docling": "ConversionError: The source contains multiple documents. Use convert_all() to convert every document in the source.",
+   "ours": "error: libreoffice/sc/qa/unit/data/ods/passwordWrongSHA.ods: this file is damaged: XML: not valid UTF-8"
+  },
+  {
+   "file": "libreoffice/odk/examples/DevelopersGuide/Text/PrintDemo.odt",
+   "kind": "odf",
+   "seconds": 0.012,
+   "mb": 4.0,
+   "class": "only ours",
+   "docling": "ValueError: ConversionStatus.FAILURE: URI 'http://www.w3.org/2000/svg' not found",
+   "ours": ""
+  },
+  {
+   "file": "readability/test/test-pages/qq/source.html",
+   "kind": "html",
+   "seconds": 0.007,
+   "mb": 3.3,
+   "class": "only docling",
+   "ours": "error: readability/test/test-pages/qq/source.html: not supported: the character set of this HTML file"
+  },
+  {
+   "file": "epubcheck/src/test/resources/epub3/04-ocf/files/ocf-zip-mimetype-entry-extra-field-error.epub",
+   "kind": "epub",
+   "seconds": 0.018,
+   "mb": 3.9,
+   "class": "only ours",
+   "docling": "ConversionError: The source contains multiple documents. Use convert_all() to convert every document in the source.",
+   "ours": ""
+  },
+  {
+   "file": "epubcheck/src/test/resources/epub3/04-ocf/files/ocf-mimetype-file-missing-error.epub",
+   "kind": "epub",
+   "seconds": 0.015,
+   "mb": 3.9,
+   "class": "only ours",
+   "docling": "ConversionError: The source contains multiple documents. Use convert_all() to convert every document in the source.",
+   "ours": ""
+  },
+  {
+   "file": "epubcheck/src/test/resources/epub3/04-ocf/files/ocf-zip-unreadable-image-with-epub-extension-fatal.epub",
+   "kind": "epub",
+   "seconds": 0.01,
+   "mb": 3.0,
+   "class": "both refuse",
+   "docling": "ModuleNotFoundError: No module named 'torch'",
+   "ours": "epubcheck/src/test/resources/epub3/04-ocf/files/ocf-zip-unreadable-image-with-epub-extension-fatal.epub: this file is damaged: not a readable ZIP archive"
+  },
+  {
+   "file": "epubcheck/src/test/resources/epub3/04-ocf/files/ocf-zip-unreadable-empty-fatal.epub",
+   "kind": "epub",
+   "seconds": 0.01,
+   "mb": 3.0,
+   "class": "both refuse",
+   "docling": "ValueError: ConversionStatus.SKIPPED: File format not allowed: epubcheck/src/test/resources/epub3/04-ocf/files/ocf-zip-unreadable-empty-fatal.epub",
+   "ours": "epubcheck/src/test/resources/epub3/04-ocf/files/ocf-zip-unreadable-empty-fatal.epub: this file is damaged: not a readable ZIP archive"
+  },
+  {
+   "file": "epubcheck/src/test/resources/epub3/04-ocf/files/ocf-container-not-ocf-error.epub",
+   "kind": "epub",
+   "seconds": 0.009,
+   "mb": 3.0,
+   "class": "only docling",
+   "ours": "error: epubcheck/src/test/resources/epub3/04-ocf/files/ocf-container-not-ocf-error.epub: this file is damaged: the EPUB lacks its container or package file"
+  },
+  {
+   "file": "epubcheck/src/test/resources/epub3/04-ocf/files/ocf-zip-unreadable-no-end-header-fatal.epub",
+   "kind": "epub",
+   "seconds": 0.013,
+   "mb": 3.0,
+   "class": "both refuse",
+   "docling": "ValueError: ConversionStatus.FAILURE: Could not initialize EPUB backend for file with hash 986c543f4033752630dded11d197e95d6cdadb837b4fe52045a3e33fb7645107.",
+   "ours": "epubcheck/src/test/resources/epub3/04-ocf/files/ocf-zip-unreadable-no-end-header-fatal.epub: this file is damaged: not a readable ZIP archive"
+  },
+  {
+   "file": "mail/spec/fixtures/emails/plain_emails/mix_caps_content_type.eml",
+   "kind": "email",
+   "seconds": 0.011,
+   "mb": 3.5,
+   "exact": false,
+   "md": false,
+   "first": "md:3: 'To: rubymail@ruby-lang.org' | 'From: BigBugbb@bug.com'",
+   "json": false,
+   "class": "different"
+  },
+  {
+   "file": "mail/spec/fixtures/emails/error_emails/content_transfer_encoding_with_8bits.eml",
+   "kind": "email",
+   "seconds": 0.046,
+   "mb": 4.9,
+   "exact": false,
+   "md": false,
+   "first": "md:3: 'From: announcements@provantage.com' | 'From: \"announcements@provantage.com\" &lt;announcements@provantage.com&gt;'",
+   "json": false,
+   "class": "different"
+  },
+  {
+   "file": "mail/spec/fixtures/emails/rfc2822/example14.eml",
+   "kind": "email",
+   "seconds": 0.067,
+   "mb": 3.5,
+   "exact": false,
+   "md": false,
+   "first": "md:1: '# Re: TEST \u30c6\u30b9\u30c8\u30c6\u30b9\u30c8' | '# Re: TEST =?ISO-2022-JP?B?GyRCJUYlOSVIGyhC?= =?ISO-2022-JP?B?GyRCJUYlOSVIGyhC?='",
+   "json": false,
+   "class": "different"
+  },
+  {
+   "file": "mail/spec/fixtures/emails/multi_charset/japanese_shift_jis.eml",
+   "kind": "email",
+   "seconds": 0.113,
+   "mb": 3.5,
+   "exact": false,
+   "md": false,
+   "first": "md:9: '\u3042\u3044\u3046\u3048\u304a' | '\ufffd\ufffd\ufffd\ufffd\ufffd\ufffd\ufffd\ufffd\ufffd\ufffd'",
+   "json": false,
+   "class": "different"
+  },
+  {
+   "file": "mail/spec/fixtures/emails/plain_emails/raw_email_multiple_from.eml",
+   "kind": "email",
+   "seconds": 0.017,
+   "mb": 3.4,
+   "exact": false,
+   "md": false,
+   "first": "md:3: 'Date: 2007-10-22T23:45:23+00:00' | 'From: tim@powerupdev.comconcierge@powerupdev.com'",
+   "json": false,
+   "class": "different"
+  },
+  {
+   "file": "mail/spec/fixtures/emails/plain_emails/raw_email_double_at_in_header.eml",
+   "kind": "email",
+   "seconds": 0.012,
+   "mb": 3.5,
+   "exact": false,
+   "md": false,
+   "first": "md:1: '# NOTE: \ud55c\uad6d\ub9d0\ub85c \ud558\ub294 \uac83' | '# =?EUC-KR?Q?NOTE:\\\\_=C7=D1=B1=B9=B8=BB=B7=CE\\\\_=C7=CF=B4=C2\\\\_=B0=CD?='",
+   "json": false,
+   "class": "different"
+  },
+  {
+   "file": "mail/spec/fixtures/emails/plain_emails/raw_email.eml",
+   "kind": "email",
+   "seconds": 0.013,
+   "mb": 3.5,
+   "exact": false,
+   "md": false,
+   "first": "md:1: '# NOTE: \ud55c\uad6d\ub9d0\ub85c \ud558\ub294 \uac83' | '# =?EUC-KR?Q?NOTE:\\\\_=C7=D1=B1=B9=B8=BB=B7=CE\\\\_=C7=CF=B4=C2\\\\_=B0=CD?='",
+   "json": false,
+   "class": "different"
+  },
+  {
+   "file": "mail/spec/fixtures/emails/rfc2822/example10.eml",
+   "kind": "email",
+   "seconds": 0.016,
+   "mb": 3.5,
+   "exact": false,
+   "md": false,
+   "first": "md:1: 'From: \"Pete (A wonderful ) chap his account his host)\" &lt;pete@silly.test&gt;' | 'From: Pete &lt;pete(hisaccount)@silly.test(hishost)&gt;'",
+   "json": false,
+   "class": "different"
+  },
+  {
+   "file": "mail/spec/fixtures/emails/multipart_report_emails/multipart_report_multiple_status.eml",
+   "kind": "email",
+   "seconds": 0.016,
+   "mb": 3.5,
+   "exact": false,
+   "md": false,
+   "first": "md:9: 'This Message was undeliverable due to the following reason:' | 'Hey cingularmefarida,'",
+   "json": false,
+   "class": "different"
+  },
+  {
+   "file": "mail/spec/fixtures/emails/error_emails/invalid_subject_characters.eml",
+   "kind": "email",
+   "seconds": 0.007,
+   "mb": 3.5,
+   "exact": false,
+   "md": false,
+   "first": "md:1: '# Forma\\\\udce7\\\\udce3o FrenetikPolis: Mega Campanha Final Ver\\\\udce3o | Cursos de Setembro' | '# Forma\ufffd\ufffdo FrenetikPolis: Mega Campanha Final Ver\ufffdo | Cursos de Setembro'",
+   "json": false,
+   "class": "different"
+  },
+  {
+   "file": "mail/spec/fixtures/emails/mime_emails/raw_email_with_binary_encoded.eml",
+   "kind": "email",
+   "seconds": 0.074,
+   "mb": 3.5,
+   "exact": false,
+   "md": false,
+   "first": "md:1: 'From: Mikel Lindsaar &lt;email\\\\_test@me.nowhere&gt;' | '# Testing outlook'",
+   "json": false,
+   "class": "different"
+  },
+  {
+   "file": "mail/spec/fixtures/emails/error_emails/missing_body.eml",
+   "kind": "email",
+   "seconds": 0.051,
+   "mb": 3.5,
+   "exact": false,
+   "md": false,
+   "first": "md:5: 'Date: 2001-11-27T23:02:35+00:00' | 'To: Undisclosed-Recipient:@mailman.enron.com;'",
+   "json": false,
+   "class": "different"
+  },
+  {
+   "file": "mail/spec/fixtures/emails/mime_emails/raw_email_with_multipart_mixed_quoted_boundary.eml",
+   "kind": "email",
+   "seconds": 0.025,
+   "mb": 3.5,
+   "exact": false,
+   "md": false,
+   "first": "md:1: 'From: Mikel Lindsaar &lt;email\\\\_test@me.nowhere&gt;' | '# Testing outlook'",
+   "json": false,
+   "class": "different"
+  },
+  {
+   "file": "mail/spec/fixtures/emails/plain_emails/raw_email_with_partially_quoted_subject.eml",
+   "kind": "email",
+   "seconds": 0.012,
+   "mb": 3.5,
+   "exact": false,
+   "md": false,
+   "first": "md:9: '\ub300\ubd80\ubd84\uc758 \ub9c8\ucc2c\uac00\uc9c0\ub85c, \uc6b0\ub9ac\ub294 \ud558\ub098\ub2d8\uc744 \ubbff\uc2b5\ub2c8\ub2e4.' | '\ufffd\ufffd\u03ba\ufffd\ufffd\ufffd \ufffd\ufffd\ufffd\ufffd\ufffd\ufffd\ufffd\ufffd\ufffd\ufffd, \ufffd\uce2e\ufffd\ufffd \ufffd\u03f3\ufffd\ufffd\ufffd\ufffd\ufffd \ufffd\u03fd\ufffd\ufffd\u03f4\ufffd.'",
+   "json": false,
+   "class": "different"
+  },
+  {
+   "file": "mail/spec/fixtures/emails/plain_emails/raw_email_string_in_date_field.eml",
+   "kind": "email",
+   "seconds": 0.009,
+   "mb": 3.5,
+   "exact": false,
+   "md": false,
+   "first": "md:1: '# NOTE: \ud55c\uad6d\ub9d0\ub85c \ud558\ub294 \uac83' | '# =?EUC-KR?Q?NOTE:\\\\_=C7=D1=B1=B9=B8=BB=B7=CE\\\\_=C7=CF=B4=C2\\\\_=B0=CD?='",
+   "json": false,
+   "class": "different"
+  },
+  {
+   "file": "mail/spec/fixtures/emails/error_emails/bad_subject.eml",
+   "kind": "email",
+   "seconds": 0.012,
+   "mb": 3.5,
+   "exact": false,
+   "md": false,
+   "first": "md:1: '# =?UTF-8?B?TXlTdXJ2ZXk=?= =?UTF-8?B?LmNvbTogIFk=?= =?UTF-8?B?b3UgaGF2ZSA=?= =?UTF-8?B?YSBzdXJ2ZXk=?= =?UTF-8?B?IHdhaXRpbmc=?= =?UTF-8?B?ISAg?= =?UTF-8?Q?911231' | '# MySurvey.com: You have a survey waiting! 91123105'",
+   "json": false,
+   "class": "different"
+  },
+  {
+   "file": "mail/spec/fixtures/emails/plain_emails/raw_email6.eml",
+   "kind": "email",
+   "seconds": 0.015,
+   "mb": 3.5,
+   "exact": false,
+   "md": false,
+   "first": "md:11: 'Envoy\u00e9 par le service de messagerie texte de Bell Mobilit\u00e9.  ' | 'Envoy\ufffd\ufffd par le service de messagerie texte de Bell Mobilit\ufffd\ufffd.  '",
+   "json": false,
+   "class": "different"
+  },
+  {
+   "file": "mail/spec/fixtures/emails/error_emails/content_transfer_encoding_plain.eml",
+   "kind": "email",
+   "seconds": 0.029,
+   "mb": 3.7,
+   "exact": false,
+   "md": false,
+   "first": "md:33: '\u00ecIGTS\u00ee. Intelligent Sports will be the holding company  ' | '\ufffd\ufffdIGTS\ufffd\ufffd. Intelligent Sports will be the holding company  '",
+   "json": false,
+   "class": "different"
+  },
+  {
+   "file": "mail/spec/fixtures/emails/multi_charset/ks_c_5601-1987.eml",
+   "kind": "email",
+   "seconds": 0.006,
+   "mb": 3.5,
+   "exact": false,
+   "md": false,
+   "first": "md:9: '\uc2a4\ud2f0\ud574' | '\ufffd\ufffd\u01bc\ufffd\ufffd'",
+   "json": false,
+   "class": "different"
+  },
+  {
+   "file": "mail/spec/fixtures/emails/mime_emails/raw_email11.eml",
+   "kind": "email",
+   "seconds": 0.01,
+   "mb": 3.5,
+   "exact": false,
+   "md": false,
+   "first": "md:3: 'From: xxxxx@xxxxx' | 'From: \"xxxxx@xxxxx\" &lt;xxxxx@xxxxx&gt;'",
+   "json": false,
+   "class": "different"
+  }
+ ]
+}

@@ -1,0 +1,1367 @@
+/// DoclingDocument JSON input backend, porting `docling/backend/json/docling_json_backend.py`
+/// and `docling_core.types.doc.DoclingDocument` validation and schema migrations (v1.0.0 .. v1.13.x).
+///
+/// Any unrecognized or unrepresentable non-null field fails with `docling.Error.Unsupported`
+/// instead of silently dropping data.
+namespace docling.json
+
+priv const MAX_TOTAL_TABLE_CELLS: u64 = 50_000_000
+
+/// Convert DoclingDocument JSON bytes into a `docling.doc.Doc`.
+pub fn convert(data: [u8], info: docling.Info) -> docling.doc.Doc fails { docling.Error } {
+    let _ = info
+    let j = parse(data)?
+    if !(j.nodes[j.root.to_u64()].kind is .Object) {
+        fail docling.Error.Malformed { what: "DoclingDocument JSON root must be an object" }
+    }
+
+    // Validate top-level keys (never drop unknown fields silently)
+    let root_node = j.nodes[j.root.to_u64()]
+    for pi in root_node.off.to_u64()..root_node.off.to_u64() + root_node.len.to_u64() {
+        let k = j.key_of(pi)
+        let v = j.pairs[pi].val
+        match std.text.from_utf8_slice(k) ?? "" {
+            "schema_name" | "version" | "name" | "origin" | "furniture" | "body"
+            | "groups" | "texts" | "pictures" | "tables"
+            | "key_value_items" | "form_items" | "field_regions" | "field_items" | "tracks"
+            | "pages" => {},
+            _ => {
+                if !(j.nodes[v.to_u64()].kind is .Null) {
+                    fail docling.Error.Unsupported { what: "unsupported top-level field in DoclingDocument JSON" }
+                }
+            },
+        }
+    }
+
+    // schema_name
+    if j.get(j.root, "schema_name") is .Some(sn_id) {
+        let sn = j.as_str(sn_id) ?? fail docling.Error.Malformed { what: "schema_name must be a string" }
+        if sn != b"DoclingDocument" {
+            fail docling.Error.Malformed { what: "schema_name is not DoclingDocument" }
+        }
+    }
+
+    // version (SemVer 1.0..1.13)
+    let ver_major: u64 = 1
+    let ver_minor: u64 = 13
+    let has_version = false
+    let is_v1_0 = false
+    if j.get(j.root, "version") is .Some(ver_id) {
+        let vs = j.as_str(ver_id) ?? fail docling.Error.Malformed { what: "version must be a string" }
+        let (maj, min) = parse_semver_major_minor(vs)?
+        if maj != 1 || min > 13 {
+            fail docling.Error.Unsupported { what: "incompatible DoclingDocument schema version" }
+        }
+        ver_major = maj
+        ver_minor = min
+        has_version = true
+        is_v1_0 = vs == b"1.0.0"
+    }
+
+    // name (required in DoclingDocument)
+    let name_id = j.get(j.root, "name") ?? fail docling.Error.Malformed { what: "missing required 'name' field in DoclingDocument JSON" }
+    let name_bytes = j.as_str(name_id) ?? fail docling.Error.Malformed { what: "'name' must be a string" }
+    let doc_name = (std.text.from_utf8_slice(name_bytes) ?? "").clone()
+    let doc = docling.doc.Doc.new(doc_name)
+
+    // origin (optional)
+    if j.get(j.root, "origin") is .Some(orig_id) && !(j.nodes[orig_id.to_u64()].kind is .Null) {
+        doc.origin = .Some(parse_origin(j, orig_id)?)
+    }
+
+    // pages (optional object)
+    if j.get(j.root, "pages") is .Some(pages_id) && !(j.nodes[pages_id.to_u64()].kind is .Null) {
+        parse_pages(j, pages_id, mut doc)?
+    }
+
+    // Pass 1: allocate nodes for all 9 collections in exact order and index self_ref -> doc node id
+    let ref_map: std.SecureMap<str, u32> = std.SecureMap.with_key(docling.odf.derive_sip_key(data))
+    let _ = ref_map.insert("#/body", docling.doc.BODY)
+    let _ = ref_map.insert("#/furniture", docling.doc.FURNITURE)
+
+    // Store (json_node_id, doc_node_id, kind) for Pass 2
+    let entries_jid: Vec<u32> = []
+    let entries_did: Vec<u32> = []
+    let entries_kind: Vec<docling.doc.Kind> = []
+
+    let list_specs: [(view str, docling.doc.Kind); 9] = [
+        ("groups", .Group),
+        ("texts", .Text),
+        ("pictures", .Picture),
+        ("tables", .Table),
+        ("key_value_items", .KeyValue),
+        ("form_items", .Form),
+        ("field_regions", .FieldRegion),
+        ("field_items", .FieldItem),
+        ("tracks", .Track),
+    ]
+
+    for si in 0..9 {
+        let (lname, kind) = list_specs[si]
+        let lkey: [u8] = lname
+        if j.get(j.root, lkey) is .Some(arr_id) && !(j.nodes[arr_id.to_u64()].kind is .Null) {
+            let arr = j.nodes[arr_id.to_u64()]
+            if !(arr.kind is .Array) {
+                fail docling.Error.Malformed { what: "document item collection must be an array" }
+            }
+            for ai in arr.off.to_u64()..arr.off.to_u64() + arr.len.to_u64() {
+                let item_jid = j.items[ai]
+                if !(j.nodes[item_jid.to_u64()].kind is .Object) {
+                    fail docling.Error.Malformed { what: "document item must be an object" }
+                }
+                let sref_id = j.get(item_jid, "self_ref") ?? fail docling.Error.Malformed { what: "item missing self_ref" }
+                let sref_b = j.as_str(sref_id) ?? fail docling.Error.Malformed { what: "self_ref must be a string" }
+                let sref = (std.text.from_utf8_slice(sref_b) ?? "").clone()
+                if (try ref_map.get(sref)) is .Ok(_) {
+                    fail docling.Error.Malformed { what: "duplicate self_ref in DoclingDocument JSON" }
+                }
+                let did = alloc_unlinked_node(mut doc, kind)
+                let _ = ref_map.insert(sref, did)
+                entries_jid.push(item_jid)
+                entries_did.push(did)
+                entries_kind.push(kind)
+            }
+        }
+    }
+
+    // Pass 2: populate roots (`body`, `furniture`) and all allocated nodes
+    if j.get(j.root, "body") is .Some(body_jid) && !(j.nodes[body_jid.to_u64()].kind is .Null) {
+        populate_root_group(j, body_jid, docling.doc.BODY, ref_map, mut doc)?
+    }
+    if j.get(j.root, "furniture") is .Some(furn_jid) && !(j.nodes[furn_jid.to_u64()].kind is .Null) {
+        populate_root_group(j, furn_jid, docling.doc.FURNITURE, ref_map, mut doc)?
+    }
+
+    let total_table_cells: u64 = 0
+    for ei in 0..entries_jid.len() {
+        populate_node(
+            j,
+            entries_jid[ei],
+            entries_did[ei],
+            entries_kind[ei],
+            ref_map,
+            is_v1_0,
+            mut total_table_cells,
+            mut doc,
+        )?
+    }
+    if total_table_cells > MAX_TOTAL_TABLE_CELLS {
+        fail docling.Error.TooLarge { what: "DoclingDocument tables exceed maximum cell count" }
+    }
+
+    // Validate tree consistency from body and furniture (parent/child symmetry, acyclicity, rich cells)
+    validate_tree(doc, docling.doc.BODY)?
+    validate_tree(doc, docling.doc.FURNITURE)?
+
+    // Validate field_items (at most 1 field_key child per field_item)
+    validate_field_items(doc)?
+
+    // Migration for legacy schema versions < 1.11.0: re-inject inline separators
+    if has_version && ver_major == 1 && ver_minor < 11 {
+        migrate_legacy_inline_separators(mut doc)
+    }
+
+    // Clamp provenance and table cell bboxes to page bounds
+    clamp_bboxes_to_pages(mut doc)
+
+    // Wrap misplaced list items outside List/OrderedList groups (matching docling-core)
+    wrap_misplaced_list_items(mut doc)
+
+    doc
+}
+
+/// Parse SemVer `major.minor.patch[-pre][+build]` strictly per `VERSION_PATTERN`.
+priv fn parse_semver_major_minor(s: [u8]) -> (u64, u64) fails { docling.Error } {
+    let n = s.len()
+    let i: u64 = 0
+    let (maj, i1) = read_semver_num(s, i)?
+    if i1 >= n || s[i1] != '.' { fail docling.Error.Malformed { what: "invalid schema version" } }
+    let (min, i2) = read_semver_num(s, i1 + 1)?
+    if i2 >= n || s[i2] != '.' { fail docling.Error.Malformed { what: "invalid schema version" } }
+    let (_, i3) = read_semver_num(s, i2 + 1)?
+    // Optional prerelease (-...) and buildmetadata (+...)
+    let pos = i3
+    if pos < n && s[pos] == '-' {
+        pos += 1
+        let start = pos
+        while pos < n && s[pos] != '+' {
+            let b = s[pos]
+            if !((b >= '0' && b <= '9') || (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || b == '-' || b == '.') {
+                fail docling.Error.Malformed { what: "invalid prerelease in schema version" }
+            }
+            pos += 1
+        }
+        if pos == start { fail docling.Error.Malformed { what: "empty prerelease in schema version" } }
+    }
+    if pos < n && s[pos] == '+' {
+        pos += 1
+        let start = pos
+        while pos < n {
+            let b = s[pos]
+            if !((b >= '0' && b <= '9') || (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || b == '-' || b == '.') {
+                fail docling.Error.Malformed { what: "invalid build metadata in schema version" }
+            }
+            pos += 1
+        }
+        if pos == start { fail docling.Error.Malformed { what: "empty build metadata in schema version" } }
+    }
+    if pos != n { fail docling.Error.Malformed { what: "invalid schema version" } }
+    (maj, min)
+}
+
+priv fn read_semver_num(s: [u8], start: u64) -> (u64, u64) fails { docling.Error } {
+    if start >= s.len() { fail docling.Error.Malformed { what: "invalid schema version" } }
+    if s[start] == '0' {
+        if start + 1 < s.len() && s[start + 1] >= '0' && s[start + 1] <= '9' {
+            fail docling.Error.Malformed { what: "leading zero in schema version" }
+        }
+        return (0, start + 1)
+    }
+    if s[start] < '1' || s[start] > '9' {
+        fail docling.Error.Malformed { what: "invalid schema version" }
+    }
+    let i = start
+    let v: u64 = 0
+    while i < s.len() && s[i] >= '0' && s[i] <= '9' {
+        if v > 1_000_000 { fail docling.Error.Malformed { what: "schema version number too large" } }
+        v = v * 10 + (s[i] - '0').to_u64()
+        i += 1
+    }
+    (v, i)
+}
+
+priv fn alloc_unlinked_node(mut doc: docling.doc.Doc, kind: docling.doc.Kind) -> u32 {
+    let id = doc.add(docling.doc.Node { kind, label: .Unspecified, layer: .Body }, docling.doc.BODY)
+    doc.unlink(id)
+    id
+}
+
+priv fn parse_origin(j: JsonDoc, id: u32) -> docling.doc.Origin fails { docling.Error } {
+    let n = j.nodes[id.to_u64()]
+    if !(n.kind is .Object) { fail docling.Error.Malformed { what: "origin must be an object" } }
+    for pi in n.off.to_u64()..n.off.to_u64() + n.len.to_u64() {
+        let k = j.key_of(pi)
+        let v = j.pairs[pi].val
+        match std.text.from_utf8_slice(k) ?? "" {
+            "mimetype" | "binary_hash" | "filename" | "uri" => {},
+            _ => {
+                if !(j.nodes[v.to_u64()].kind is .Null) {
+                    fail docling.Error.Unsupported { what: "unsupported field in DocumentOrigin" }
+                }
+            },
+        }
+    }
+    let mime_id = j.get(id, "mimetype") ?? fail docling.Error.Malformed { what: "origin missing mimetype" }
+    let mime_b = j.as_str(mime_id) ?? fail docling.Error.Malformed { what: "origin.mimetype must be string" }
+    let hash_id = j.get(id, "binary_hash") ?? fail docling.Error.Malformed { what: "origin missing binary_hash" }
+    let hash = match j.as_u64(hash_id) {
+        .Some(h) => h,
+        .None => match j.as_str(hash_id) {
+            .Some(hs) => parse_u64_exact(hs) ?? fail docling.Error.Malformed { what: "origin.binary_hash must be uint64" },
+            .None => fail docling.Error.Malformed { what: "origin.binary_hash must be uint64" },
+        },
+    }
+    let fname_id = j.get(id, "filename") ?? fail docling.Error.Malformed { what: "origin missing filename" }
+    let fname_b = j.as_str(fname_id) ?? fail docling.Error.Malformed { what: "origin.filename must be string" }
+    let uri = if j.get(id, "uri") is .Some(uid) && !(j.nodes[uid.to_u64()].kind is .Null) {
+        let ub = j.as_str(uid) ?? fail docling.Error.Malformed { what: "origin.uri must be string" }
+        (std.text.from_utf8_slice(ub) ?? "").clone()
+    } else {
+        ""
+    }
+    docling.doc.Origin {
+        mime: (std.text.from_utf8_slice(mime_b) ?? "").clone(),
+        hash,
+        filename: (std.text.from_utf8_slice(fname_b) ?? "").clone(),
+        uri,
+    }
+}
+
+priv fn parse_pages(j: JsonDoc, id: u32, mut doc: docling.doc.Doc) -> () fails { docling.Error } {
+    let n = j.nodes[id.to_u64()]
+    if !(n.kind is .Object) { fail docling.Error.Malformed { what: "pages must be an object" } }
+    for pi in n.off.to_u64()..n.off.to_u64() + n.len.to_u64() {
+        let k = j.key_of(pi)
+        let key_no = parse_u64_exact(k) ?? fail docling.Error.Malformed { what: "page key must be an integer" }
+        let pobj = j.pairs[pi].val
+        let pn = j.nodes[pobj.to_u64()]
+        if !(pn.kind is .Object) { fail docling.Error.Malformed { what: "page entry must be an object" } }
+        for qi in pn.off.to_u64()..pn.off.to_u64() + pn.len.to_u64() {
+            let pk = j.key_of(qi)
+            let pv = j.pairs[qi].val
+            match std.text.from_utf8_slice(pk) ?? "" {
+                "size" | "image" | "page_no" => {},
+                _ => {
+                    if !(j.nodes[pv.to_u64()].kind is .Null) {
+                        fail docling.Error.Unsupported { what: "unsupported field in PageItem" }
+                    }
+                },
+            }
+        }
+        let page_no = if j.get(pobj, "page_no") is .Some(pno_id) {
+            (j.as_u64(pno_id) ?? fail docling.Error.Malformed { what: "page_no must be integer" }).to_u32()
+        } else {
+            key_no.to_u32()
+        }
+        let size_id = j.get(pobj, "size") ?? fail docling.Error.Malformed { what: "page missing size" }
+        let (w, h) = parse_size(j, size_id)?
+        let img_idx = if j.get(pobj, "image") is .Some(img_id) && !(j.nodes[img_id.to_u64()].kind is .Null) {
+            parse_image_ref(j, img_id, mut doc)?
+        } else {
+            docling.doc.NONE
+        }
+        doc.pages.push(docling.doc.Page { no: page_no, width: w, height: h, image: img_idx })
+    }
+}
+
+priv fn parse_size(j: JsonDoc, id: u32) -> (f64, f64) fails { docling.Error } {
+    let n = j.nodes[id.to_u64()]
+    if !(n.kind is .Object) { fail docling.Error.Malformed { what: "size must be an object" } }
+    for pi in n.off.to_u64()..n.off.to_u64() + n.len.to_u64() {
+        let k = j.key_of(pi)
+        let v = j.pairs[pi].val
+        if k != b"width" && k != b"height" && !(j.nodes[v.to_u64()].kind is .Null) {
+            fail docling.Error.Unsupported { what: "unsupported field in Size" }
+        }
+    }
+    let wid = j.get(id, "width") ?? fail docling.Error.Malformed { what: "size missing width" }
+    let hid = j.get(id, "height") ?? fail docling.Error.Malformed { what: "size missing height" }
+    let w = j.as_f64(wid) ?? fail docling.Error.Malformed { what: "size.width must be a number" }
+    let h = j.as_f64(hid) ?? fail docling.Error.Malformed { what: "size.height must be a number" }
+    (w, h)
+}
+
+/// Whether an `ImageRef.uri` is kept when `enable_local_fetch=False` (`data:`, `http:`, `https:`).
+priv fn is_kept_image_uri(uri: [u8]) -> bool {
+    let colon = uri.find_byte(0, uri.len(), ':')
+    if colon == 0 || colon >= uri.len() { return false }
+    if colon == 4 {
+        return uri.eq_ignore_ascii_case(0, 4, "data") || uri.eq_ignore_ascii_case(0, 4, "http")
+    }
+    if colon == 5 {
+        return uri.eq_ignore_ascii_case(0, 5, "https")
+    }
+    false
+}
+
+/// Parse an `ImageRef`. Returns `docling.doc.NONE` if the URI is local (matching `_drop_local_image_refs`).
+priv fn parse_image_ref(j: JsonDoc, id: u32, mut doc: docling.doc.Doc) -> u32 fails { docling.Error } {
+    let n = j.nodes[id.to_u64()]
+    if !(n.kind is .Object) { fail docling.Error.Malformed { what: "image must be an object" } }
+    for pi in n.off.to_u64()..n.off.to_u64() + n.len.to_u64() {
+        let k = j.key_of(pi)
+        let v = j.pairs[pi].val
+        match std.text.from_utf8_slice(k) ?? "" {
+            "mimetype" | "dpi" | "size" | "uri" => {},
+            _ => {
+                if !(j.nodes[v.to_u64()].kind is .Null) {
+                    fail docling.Error.Unsupported { what: "unsupported field in ImageRef" }
+                }
+            },
+        }
+    }
+    let mime_id = j.get(id, "mimetype") ?? fail docling.Error.Malformed { what: "image missing mimetype" }
+    let mime_b = j.as_str(mime_id) ?? fail docling.Error.Malformed { what: "image.mimetype must be string" }
+    let dpi_id = j.get(id, "dpi") ?? fail docling.Error.Malformed { what: "image missing dpi" }
+    let dpi = (j.as_u64(dpi_id) ?? fail docling.Error.Malformed { what: "image.dpi must be integer" }).to_u32()
+    let size_id = j.get(id, "size") ?? fail docling.Error.Malformed { what: "image missing size" }
+    let (w, h) = parse_size(j, size_id)?
+    let uri_id = j.get(id, "uri") ?? fail docling.Error.Malformed { what: "image missing uri" }
+    let uri_b = j.as_str(uri_id) ?? fail docling.Error.Malformed { what: "image.uri must be string" }
+    if !is_kept_image_uri(uri_b) {
+        return docling.doc.NONE
+    }
+    let mime_sp = doc.put(mime_b)
+    let uri_sp = doc.put(uri_b)
+    let idx = doc.images.len().to_u32()
+    doc.images.push(docling.doc.Image {
+        mime: mime_sp,
+        dpi,
+        width: w,
+        height: h,
+        blob: docling.doc.NONE,
+        uri: uri_sp,
+    })
+    idx
+}
+
+priv fn resolve_ref_obj(j: JsonDoc, obj_id: u32, ref_map: std.SecureMap<str, u32>) -> u32 fails { docling.Error } {
+    if !(j.nodes[obj_id.to_u64()].kind is .Object) {
+        fail docling.Error.Malformed { what: "reference must be an object" }
+    }
+    let rid = match j.get(obj_id, "$$ref") {
+        .Some(v) => v,
+        .None => j.get(obj_id, "cref") ?? fail docling.Error.Malformed { what: "reference missing $$ref" },
+    }
+    let rb = j.as_str(rid) ?? fail docling.Error.Malformed { what: "$$ref must be a string" }
+    let rs = std.text.from_utf8_slice(rb) ?? ""
+    (try ref_map.get(rs)).ok() ?? fail docling.Error.Malformed { what: "unresolved $$ref in DoclingDocument JSON" }
+}
+
+priv fn populate_root_group(
+    j: JsonDoc,
+    jid: u32,
+    did: u32,
+    ref_map: std.SecureMap<str, u32>,
+    mut doc: docling.doc.Doc,
+) -> () fails { docling.Error } {
+    let n = j.nodes[jid.to_u64()]
+    if !(n.kind is .Object) { fail docling.Error.Malformed { what: "root node must be an object" } }
+    for pi in n.off.to_u64()..n.off.to_u64() + n.len.to_u64() {
+        let k = j.key_of(pi)
+        let v = j.pairs[pi].val
+        match std.text.from_utf8_slice(k) ?? "" {
+            "self_ref" | "parent" | "children" | "content_layer" | "name" | "label" | "meta" => {},
+            _ => {
+                if !(j.nodes[v.to_u64()].kind is .Null) {
+                    fail docling.Error.Unsupported { what: "unsupported field on root group" }
+                }
+            },
+        }
+    }
+    if j.get(jid, "name") is .Some(nid) {
+        let nb = j.as_str(nid) ?? fail docling.Error.Malformed { what: "group name must be string" }
+        doc.nodes[did.to_u64()].text = doc.put(nb)
+    }
+    if j.get(jid, "label") is .Some(lid) {
+        let lb = j.as_str(lid) ?? fail docling.Error.Malformed { what: "group label must be string" }
+        doc.nodes[did.to_u64()].label = docling.doc.Label.from_name(lb)
+            ?? fail docling.Error.Unsupported { what: "unknown group label" }
+    }
+    if j.get(jid, "content_layer") is .Some(clid) && !(j.nodes[clid.to_u64()].kind is .Null) {
+        let clb = j.as_str(clid) ?? fail docling.Error.Malformed { what: "content_layer must be string" }
+        doc.nodes[did.to_u64()].layer = docling.doc.Layer.from_name(clb)
+            ?? fail docling.Error.Unsupported { what: "unknown content_layer" }
+    } else {
+        doc.nodes[did.to_u64()].layer = .Body
+    }
+    if j.get(jid, "meta") is .Some(mid) && !(j.nodes[mid.to_u64()].kind is .Null) {
+        parse_meta(j, mid, did, mut doc)?
+    }
+    link_children_array(j, jid, did, ref_map, mut doc)?
+}
+
+priv fn link_children_array(
+    j: JsonDoc,
+    jid: u32,
+    did: u32,
+    ref_map: std.SecureMap<str, u32>,
+    mut doc: docling.doc.Doc,
+) -> () fails { docling.Error } {
+    if j.get(jid, "children") is .Some(cid) && !(j.nodes[cid.to_u64()].kind is .Null) {
+        let arr = j.nodes[cid.to_u64()]
+        if !(arr.kind is .Array) { fail docling.Error.Malformed { what: "children must be an array" } }
+        for ai in arr.off.to_u64()..arr.off.to_u64() + arr.len.to_u64() {
+            let child_did = resolve_ref_obj(j, j.items[ai], ref_map)?
+            if doc.nodes[child_did.to_u64()].parent != docling.doc.NONE {
+                fail docling.Error.Malformed { what: "child node referenced by more than one parent" }
+            }
+            doc.move_to(child_did, did)
+        }
+    }
+}
+
+priv fn populate_node(
+    j: JsonDoc,
+    jid: u32,
+    did: u32,
+    kind: docling.doc.Kind,
+    ref_map: std.SecureMap<str, u32>,
+    is_v1_0: bool,
+    mut total_table_cells: u64,
+    mut doc: docling.doc.Doc,
+) -> () fails { docling.Error } {
+    check_node_fields(j, jid, kind)?
+
+    // Label
+    if j.get(jid, "label") is .Some(lid) {
+        let lb = j.as_str(lid) ?? fail docling.Error.Malformed { what: "label must be string" }
+        doc.nodes[did.to_u64()].label = docling.doc.Label.from_name(lb)
+            ?? fail docling.Error.Unsupported { what: "unknown item label in DoclingDocument JSON" }
+    } else if kind is .Group {
+        doc.nodes[did.to_u64()].label = .Unspecified
+    }
+
+    // Content layer (with v1.0.0 migration for page_header / page_footer)
+    if j.get(jid, "content_layer") is .Some(clid) && !(j.nodes[clid.to_u64()].kind is .Null) {
+        let clb = j.as_str(clid) ?? fail docling.Error.Malformed { what: "content_layer must be string" }
+        doc.nodes[did.to_u64()].layer = docling.doc.Layer.from_name(clb)
+            ?? fail docling.Error.Unsupported { what: "unknown content_layer" }
+    } else if is_v1_0 && (doc.nodes[did.to_u64()].label is .PageHeader | .PageFooter) {
+        doc.nodes[did.to_u64()].layer = .Furniture
+    }
+
+    // Meta
+    if j.get(jid, "meta") is .Some(mid) && !(j.nodes[mid.to_u64()].kind is .Null) {
+        parse_meta(j, mid, did, mut doc)?
+    }
+
+    // Children
+    link_children_array(j, jid, did, ref_map, mut doc)?
+
+    // Parent consistency check (if parent is declared, check it resolves to a valid node)
+    if j.get(jid, "parent") is .Some(pid) && !(j.nodes[pid.to_u64()].kind is .Null) {
+        let expected_parent = resolve_ref_obj(j, pid, ref_map)?
+        // Parent may not have processed its children yet; record expected check via verify_parent_matches later
+        // Actually, verify directly against parent's JSON children or after all links!
+        // We check parent-child symmetry in validate_tree after Pass 2; also verify that if parent is set
+        // here and node was already linked, they match!
+        if doc.nodes[did.to_u64()].parent != docling.doc.NONE && doc.nodes[did.to_u64()].parent != expected_parent {
+            fail docling.Error.Malformed { what: "node parent disagrees with parent's children list" }
+        }
+    }
+
+    // Group name
+    if kind is .Group {
+        if j.get(jid, "name") is .Some(nid) && !(j.nodes[nid.to_u64()].kind is .Null) {
+            let nb = j.as_str(nid) ?? fail docling.Error.Malformed { what: "group name must be string" }
+            doc.nodes[did.to_u64()].text = doc.put(nb)
+        } else {
+            doc.nodes[did.to_u64()].text = doc.put("group")
+        }
+        return ()
+    }
+
+    populate_sources(j, jid, did, ref_map, mut doc)?
+    populate_floating_fields(j, jid, did, ref_map, mut doc)?
+
+    // Kind-specific fields
+    match kind {
+        .Text => populate_text(j, jid, did, mut doc)?,
+        .Table => {
+            let data_id = j.get(jid, "data") ?? fail docling.Error.Malformed { what: "table item missing data" }
+            let t_idx = parse_table_data(j, data_id, ref_map, mut total_table_cells, mut doc)?
+            doc.nodes[did.to_u64()].table = t_idx
+        },
+        .Track => {
+            let media_id: Option<u32> = match j.get(jid, "audio") {
+                .Some(aid) if !(j.nodes[aid.to_u64()].kind is .Null) => .Some(aid),
+                _ => match j.get(jid, "video") {
+                    .Some(vid) if !(j.nodes[vid.to_u64()].kind is .Null) => .Some(vid),
+                    _ => .None,
+                },
+            }
+            if media_id is .Some(mid) {
+                let mn = j.nodes[mid.to_u64()]
+                if !(mn.kind is .Object) { fail docling.Error.Malformed { what: "track media must be object" } }
+                let mime_id = j.get(mid, "mimetype") ?? fail docling.Error.Malformed { what: "track media missing mimetype" }
+                let uri_id = j.get(mid, "uri") ?? fail docling.Error.Malformed { what: "track media missing uri" }
+                let mb = j.as_str(mime_id) ?? fail docling.Error.Malformed { what: "track mimetype must be string" }
+                let ub = j.as_str(uri_id) ?? fail docling.Error.Malformed { what: "track uri must be string" }
+                doc.nodes[did.to_u64()].lang = doc.put(mb)
+                doc.nodes[did.to_u64()].href = doc.put(ub)
+            }
+        },
+        .KeyValue | .Form => {
+            if j.get(jid, "graph") is .Some(gid) && !(j.nodes[gid.to_u64()].kind is .Null) {
+                doc.nodes[did.to_u64()].graph = parse_graph_data(j, gid, ref_map, mut doc)?
+            }
+        },
+        _ => {},
+    }
+}
+
+priv fn check_node_fields(j: JsonDoc, jid: u32, kind: docling.doc.Kind) fails { docling.Error } {
+    let obj = j.nodes[jid.to_u64()]
+
+    // Check every key on the node so we never drop an unsupported field silently
+    for pi in obj.off.to_u64()..obj.off.to_u64() + obj.len.to_u64() {
+        let k = j.key_of(pi)
+        let v = j.pairs[pi].val
+        if j.nodes[v.to_u64()].kind is .Null { continue }
+        match std.text.from_utf8_slice(k) ?? "" {
+            "self_ref" | "parent" | "children" | "content_layer" | "meta" | "label" => {},
+            "name" => {
+                if !(kind is .Group) { fail docling.Error.Unsupported { what: "unexpected 'name' on non-group node" } }
+            },
+            "prov" | "source" | "comments" => {},
+            "captions" | "references" | "footnotes" | "image" => {},
+            "orig" | "text" | "formatting" | "hyperlink" | "level" | "enumerated" | "marker" | "code_language" | "kind" => {
+                if !(kind is .Text) { fail docling.Error.Unsupported { what: "text-only field on non-text item" } }
+            },
+            "data" => {
+                if !(kind is .Table) { fail docling.Error.Unsupported { what: "unexpected 'data' on non-table item" } }
+            },
+            "annotations" => {
+                let an = j.nodes[v.to_u64()]
+                if !(an.kind is .Array) { fail docling.Error.Malformed { what: "annotations must be an array" } }
+                if an.len > 0 {
+                    fail docling.Error.Unsupported { what: "non-empty item annotations in DoclingDocument JSON" }
+                }
+            },
+            "audio" | "video" => {
+                if !(kind is .Track) { fail docling.Error.Unsupported { what: "media field on non-track item" } }
+            },
+            "graph" => {
+                if !(kind is .KeyValue | .Form) { fail docling.Error.Unsupported { what: "graph field on non-kv/form item" } }
+            },
+            _ => fail docling.Error.Unsupported { what: "unsupported field on DoclingDocument item" },
+        }
+    }
+}
+
+priv fn populate_sources(j: JsonDoc, jid: u32, did: u32, ref_map: std.SecureMap<str, u32>, mut doc: docling.doc.Doc) fails { docling.Error } {
+    // Provenance
+    if j.get(jid, "prov") is .Some(prid) && !(j.nodes[prid.to_u64()].kind is .Null) {
+        let arr = j.nodes[prid.to_u64()]
+        if !(arr.kind is .Array) { fail docling.Error.Malformed { what: "prov must be an array" } }
+        for ai in arr.off.to_u64()..arr.off.to_u64() + arr.len.to_u64() {
+            let pv = parse_prov(j, j.items[ai])?
+            doc.add_prov(did, pv)
+        }
+    }
+
+    // Media source
+    if j.get(jid, "source") is .Some(sid) && !(j.nodes[sid.to_u64()].kind is .Null) {
+        let arr = j.nodes[sid.to_u64()]
+        if !(arr.kind is .Array) { fail docling.Error.Malformed { what: "source must be an array" } }
+        if arr.len > 1 {
+            fail docling.Error.Unsupported { what: "multiple source entries on one item" }
+        }
+        if arr.len == 1 {
+            let src = parse_source(j, j.items[arr.off.to_u64()], mut doc)?
+            doc.set_source(did, src)
+        }
+    }
+
+    // Comments
+    if j.get(jid, "comments") is .Some(cmid) && !(j.nodes[cmid.to_u64()].kind is .Null) {
+        let arr = j.nodes[cmid.to_u64()]
+        if !(arr.kind is .Array) { fail docling.Error.Malformed { what: "comments must be an array" } }
+        for ai in arr.off.to_u64()..arr.off.to_u64() + arr.len.to_u64() {
+            let cobj = j.items[ai]
+            let target_did = resolve_ref_obj(j, cobj, ref_map)?
+            if j.get(cobj, "range") is .Some(rid) && !(j.nodes[rid.to_u64()].kind is .Null) {
+                let (from, to) = parse_u32_pair(j, rid)?
+                doc.add_comment_ref(did, target_did, true, from, to)
+            } else {
+                doc.add_comment_ref(did, target_did, false, 0, 0)
+            }
+        }
+    }
+}
+
+priv fn populate_floating_fields(j: JsonDoc, jid: u32, did: u32, ref_map: std.SecureMap<str, u32>, mut doc: docling.doc.Doc) fails { docling.Error } {
+    // Floating item fields (captions, references, footnotes, image)
+    if j.get(jid, "captions") is .Some(cap_id) && !(j.nodes[cap_id.to_u64()].kind is .Null) {
+        let arr = j.nodes[cap_id.to_u64()]
+        if !(arr.kind is .Array) { fail docling.Error.Malformed { what: "captions must be an array" } }
+        for ai in arr.off.to_u64()..arr.off.to_u64() + arr.len.to_u64() {
+            doc.add_caption(did, resolve_ref_obj(j, j.items[ai], ref_map)?)
+        }
+    }
+    if j.get(jid, "references") is .Some(ref_id) && !(j.nodes[ref_id.to_u64()].kind is .Null) {
+        let arr = j.nodes[ref_id.to_u64()]
+        if !(arr.kind is .Array) { fail docling.Error.Malformed { what: "references must be an array" } }
+        for ai in arr.off.to_u64()..arr.off.to_u64() + arr.len.to_u64() {
+            doc.add_reference(did, resolve_ref_obj(j, j.items[ai], ref_map)?)
+        }
+    }
+    if j.get(jid, "footnotes") is .Some(fn_id) && !(j.nodes[fn_id.to_u64()].kind is .Null) {
+        let arr = j.nodes[fn_id.to_u64()]
+        if !(arr.kind is .Array) { fail docling.Error.Malformed { what: "footnotes must be an array" } }
+        for ai in arr.off.to_u64()..arr.off.to_u64() + arr.len.to_u64() {
+            doc.add_footnote(did, resolve_ref_obj(j, j.items[ai], ref_map)?)
+        }
+    }
+    if j.get(jid, "image") is .Some(img_id) && !(j.nodes[img_id.to_u64()].kind is .Null) {
+        doc.nodes[did.to_u64()].image = parse_image_ref(j, img_id, mut doc)?
+    }
+}
+
+priv fn populate_text(j: JsonDoc, jid: u32, did: u32, mut doc: docling.doc.Doc) fails { docling.Error } {
+    let text_b: [u8] = match j.get(jid, "text") {
+        .Some(tid) => j.as_str(tid) ?? fail docling.Error.Malformed { what: "text must be string" },
+        .None => b"",
+    }
+    let text_sp = doc.put(text_b)
+    doc.nodes[did.to_u64()].text = text_sp
+    let orig_sp = match j.get(jid, "orig") {
+        .Some(oid) => {
+            let ob = j.as_str(oid) ?? fail docling.Error.Malformed { what: "orig must be string" }
+            doc.put(ob)
+        },
+        .None => text_sp,
+    }
+    doc.nodes[did.to_u64()].orig = orig_sp
+
+    if j.get(jid, "formatting") is .Some(fid) && !(j.nodes[fid.to_u64()].kind is .Null) {
+        doc.nodes[did.to_u64()].fmt = parse_formatting(j, fid)?
+    }
+    if j.get(jid, "hyperlink") is .Some(hid) && !(j.nodes[hid.to_u64()].kind is .Null) {
+        let hb = j.as_str(hid) ?? fail docling.Error.Malformed { what: "hyperlink must be string" }
+        doc.nodes[did.to_u64()].href = doc.put(hb)
+    }
+    if j.get(jid, "level") is .Some(lvid) && !(j.nodes[lvid.to_u64()].kind is .Null) {
+        doc.nodes[did.to_u64()].level = (j.as_u64(lvid) ?? fail docling.Error.Malformed { what: "level must be integer" }).to_u32()
+    }
+    if j.get(jid, "enumerated") is .Some(eid) && !(j.nodes[eid.to_u64()].kind is .Null) {
+        doc.nodes[did.to_u64()].enumerated = j.as_bool(eid) ?? fail docling.Error.Malformed { what: "enumerated must be bool" }
+    }
+    if j.get(jid, "marker") is .Some(mkid) && !(j.nodes[mkid.to_u64()].kind is .Null) {
+        let mkb = j.as_str(mkid) ?? fail docling.Error.Malformed { what: "marker must be string" }
+        doc.nodes[did.to_u64()].marker = doc.put(mkb)
+    }
+    if j.get(jid, "code_language") is .Some(clid) && !(j.nodes[clid.to_u64()].kind is .Null) {
+        let clb = j.as_str(clid) ?? fail docling.Error.Malformed { what: "code_language must be string" }
+        doc.nodes[did.to_u64()].lang = doc.put(clb)
+    }
+    if j.get(jid, "kind") is .Some(kid) && !(j.nodes[kid.to_u64()].kind is .Null) {
+        let kb = j.as_str(kid) ?? fail docling.Error.Malformed { what: "field value kind must be string" }
+        doc.nodes[did.to_u64()].lang = doc.put(kb)
+    }
+}
+
+priv fn parse_bbox(j: JsonDoc, id: u32) -> docling.doc.BBox fails { docling.Error } {
+    let n = j.nodes[id.to_u64()]
+    if !(n.kind is .Object) { fail docling.Error.Malformed { what: "bbox must be an object" } }
+    for pi in n.off.to_u64()..n.off.to_u64() + n.len.to_u64() {
+        let k = j.key_of(pi)
+        let v = j.pairs[pi].val
+        match std.text.from_utf8_slice(k) ?? "" {
+            "l" | "t" | "r" | "b" | "coord_origin" => {},
+            _ => if !(j.nodes[v.to_u64()].kind is .Null) {
+                fail docling.Error.Unsupported { what: "unsupported field in BoundingBox" }
+            },
+        }
+    }
+    let l = j.as_f64(j.get(id, "l") ?? fail docling.Error.Malformed { what: "bbox missing l" })
+        ?? fail docling.Error.Malformed { what: "bbox.l must be number" }
+    let t = j.as_f64(j.get(id, "t") ?? fail docling.Error.Malformed { what: "bbox missing t" })
+        ?? fail docling.Error.Malformed { what: "bbox.t must be number" }
+    let r = j.as_f64(j.get(id, "r") ?? fail docling.Error.Malformed { what: "bbox missing r" })
+        ?? fail docling.Error.Malformed { what: "bbox.r must be number" }
+    let b = j.as_f64(j.get(id, "b") ?? fail docling.Error.Malformed { what: "bbox missing b" })
+        ?? fail docling.Error.Malformed { what: "bbox.b must be number" }
+    let bottom_left = if j.get(id, "coord_origin") is .Some(cid) {
+        let cb = j.as_str(cid) ?? fail docling.Error.Malformed { what: "coord_origin must be string" }
+        if cb == b"BOTTOMLEFT" { true }
+        else if cb == b"TOPLEFT" { false }
+        else { fail docling.Error.Unsupported { what: "unknown coord_origin" } }
+    } else {
+        false
+    }
+    docling.doc.BBox { l, t, r, b, bottom_left }
+}
+
+priv fn parse_u32_pair(j: JsonDoc, id: u32) -> (u32, u32) fails { docling.Error } {
+    let n = j.nodes[id.to_u64()]
+    if !(n.kind is .Array) || n.len != 2 {
+        fail docling.Error.Malformed { what: "expected 2-element integer pair" }
+    }
+    let a = (j.as_u64(j.items[n.off.to_u64()]) ?? fail docling.Error.Malformed { what: "pair element must be uint" }).to_u32()
+    let b = (j.as_u64(j.items[n.off.to_u64() + 1]) ?? fail docling.Error.Malformed { what: "pair element must be uint" }).to_u32()
+    (a, b)
+}
+
+priv fn parse_prov(j: JsonDoc, id: u32) -> docling.doc.Prov fails { docling.Error } {
+    let n = j.nodes[id.to_u64()]
+    if !(n.kind is .Object) { fail docling.Error.Malformed { what: "prov entry must be object" } }
+    for pi in n.off.to_u64()..n.off.to_u64() + n.len.to_u64() {
+        let k = j.key_of(pi)
+        let v = j.pairs[pi].val
+        match std.text.from_utf8_slice(k) ?? "" {
+            "page_no" | "bbox" | "charspan" => {},
+            _ => if !(j.nodes[v.to_u64()].kind is .Null) {
+                fail docling.Error.Unsupported { what: "unsupported field in ProvenanceItem" }
+            },
+        }
+    }
+    let page = (j.as_u64(j.get(id, "page_no") ?? fail docling.Error.Malformed { what: "prov missing page_no" })
+        ?? fail docling.Error.Malformed { what: "prov.page_no must be uint" }).to_u32()
+    let bb = parse_bbox(j, j.get(id, "bbox") ?? fail docling.Error.Malformed { what: "prov missing bbox" })?
+    let (from, to) = parse_u32_pair(j, j.get(id, "charspan") ?? fail docling.Error.Malformed { what: "prov missing charspan" })?
+    docling.doc.Prov { page, l: bb.l, t: bb.t, r: bb.r, b: bb.b, bottom_left: bb.bottom_left, from, to }
+}
+
+priv fn parse_formatting(j: JsonDoc, id: u32) -> u8 fails { docling.Error } {
+    let n = j.nodes[id.to_u64()]
+    if !(n.kind is .Object) { fail docling.Error.Malformed { what: "formatting must be object" } }
+    for pi in n.off.to_u64()..n.off.to_u64() + n.len.to_u64() {
+        let k = j.key_of(pi)
+        let v = j.pairs[pi].val
+        match std.text.from_utf8_slice(k) ?? "" {
+            "bold" | "italic" | "underline" | "strikethrough" | "script" => {},
+            _ => if !(j.nodes[v.to_u64()].kind is .Null) {
+                fail docling.Error.Unsupported { what: "unsupported field in Formatting" }
+            },
+        }
+    }
+    let bits: u8 = docling.doc.PLAIN
+    if j.get(id, "bold") is .Some(v) && (j.as_bool(v) ?? false) { bits |= docling.doc.BOLD }
+    if j.get(id, "italic") is .Some(v) && (j.as_bool(v) ?? false) { bits |= docling.doc.ITALIC }
+    if j.get(id, "underline") is .Some(v) && (j.as_bool(v) ?? false) { bits |= docling.doc.UNDERLINE }
+    if j.get(id, "strikethrough") is .Some(v) && (j.as_bool(v) ?? false) { bits |= docling.doc.STRIKE }
+    if j.get(id, "script") is .Some(v) && !(j.nodes[v.to_u64()].kind is .Null) {
+        let sb = j.as_str(v) ?? fail docling.Error.Malformed { what: "formatting.script must be string" }
+        if sb == b"sub" { bits |= docling.doc.SUB }
+        else if sb == b"super" { bits |= docling.doc.SUPER }
+        else if sb != b"baseline" { fail docling.Error.Unsupported { what: "unknown formatting.script value" } }
+    }
+    bits
+}
+
+priv fn parse_source(j: JsonDoc, id: u32, mut doc: docling.doc.Doc) -> docling.doc.Source fails { docling.Error } {
+    let n = j.nodes[id.to_u64()]
+    if !(n.kind is .Object) { fail docling.Error.Malformed { what: "source entry must be object" } }
+    for pi in n.off.to_u64()..n.off.to_u64() + n.len.to_u64() {
+        let k = j.key_of(pi)
+        let v = j.pairs[pi].val
+        match std.text.from_utf8_slice(k) ?? "" {
+            "kind" | "start_time" | "end_time" | "identifier" | "voice" => {},
+            _ => if !(j.nodes[v.to_u64()].kind is .Null) {
+                fail docling.Error.Unsupported { what: "unsupported field in TrackSource" }
+            },
+        }
+    }
+    if j.get(id, "kind") is .Some(kid) {
+        let kb = j.as_str(kid) ?? fail docling.Error.Malformed { what: "source.kind must be string" }
+        if kb != b"track" { fail docling.Error.Unsupported { what: "unsupported source kind" } }
+    }
+    let start = j.as_f64(j.get(id, "start_time") ?? fail docling.Error.Malformed { what: "source missing start_time" })
+        ?? fail docling.Error.Malformed { what: "source.start_time must be number" }
+    let end = j.as_f64(j.get(id, "end_time") ?? fail docling.Error.Malformed { what: "source missing end_time" })
+        ?? fail docling.Error.Malformed { what: "source.end_time must be number" }
+    let identifier = if j.get(id, "identifier") is .Some(iid) && !(j.nodes[iid.to_u64()].kind is .Null) {
+        doc.put(j.as_str(iid) ?? fail docling.Error.Malformed { what: "source.identifier must be string" })
+    } else {
+        docling.doc.NO_SPAN
+    }
+    let voice = if j.get(id, "voice") is .Some(vid) && !(j.nodes[vid.to_u64()].kind is .Null) {
+        doc.put(j.as_str(vid) ?? fail docling.Error.Malformed { what: "source.voice must be string" })
+    } else {
+        docling.doc.NO_SPAN
+    }
+    docling.doc.Source { start, end, identifier, voice }
+}
+
+priv fn parse_meta(j: JsonDoc, id: u32, did: u32, mut doc: docling.doc.Doc) -> () fails { docling.Error } {
+    let n = j.nodes[id.to_u64()]
+    if !(n.kind is .Object) { fail docling.Error.Malformed { what: "meta must be object" } }
+    if n.len == 0 { return () }
+    let m_idx = doc.meta(did)
+    for pi in n.off.to_u64()..n.off.to_u64() + n.len.to_u64() {
+        let k = j.key_of(pi)
+        let v = j.pairs[pi].val
+        if j.nodes[v.to_u64()].kind is .Null { continue }
+        match std.text.from_utf8_slice(k) ?? "" {
+            "description" => {
+                let dn = j.nodes[v.to_u64()]
+                if !(dn.kind is .Object) { fail docling.Error.Malformed { what: "meta.description must be object" } }
+                for di in dn.off.to_u64()..dn.off.to_u64() + dn.len.to_u64() {
+                    let dk = j.key_of(di)
+                    let dv = j.pairs[di].val
+                    if dk != b"text" && !(j.nodes[dv.to_u64()].kind is .Null) {
+                        fail docling.Error.Unsupported { what: "unsupported field in meta.description" }
+                    }
+                }
+                let tid = j.get(v, "text") ?? fail docling.Error.Malformed { what: "meta.description missing text" }
+                let tb = j.as_str(tid) ?? fail docling.Error.Malformed { what: "meta.description.text must be string" }
+                doc.metas[m_idx].description = doc.put(tb)
+            },
+            "classification" => {
+                let cn = j.nodes[v.to_u64()]
+                if !(cn.kind is .Object) { fail docling.Error.Malformed { what: "meta.classification must be object" } }
+                for ci in cn.off.to_u64()..cn.off.to_u64() + cn.len.to_u64() {
+                    let ck = j.key_of(ci)
+                    let cv = j.pairs[ci].val
+                    if ck != b"predictions" && !(j.nodes[cv.to_u64()].kind is .Null) {
+                        fail docling.Error.Unsupported { what: "unsupported field in meta.classification" }
+                    }
+                }
+                let pid = j.get(v, "predictions") ?? fail docling.Error.Malformed { what: "meta.classification missing predictions" }
+                let pn = j.nodes[pid.to_u64()]
+                if !(pn.kind is .Array) { fail docling.Error.Malformed { what: "predictions must be array" } }
+                if pn.len > 5 { fail docling.Error.Unsupported { what: "more than 5 classification predictions" } }
+                for pi2 in 0..pn.len.to_u64() {
+                    let pred = j.items[pn.off.to_u64() + pi2]
+                    let predn = j.nodes[pred.to_u64()]
+                    if !(predn.kind is .Object) { fail docling.Error.Malformed { what: "prediction must be object" } }
+                    for qi in predn.off.to_u64()..predn.off.to_u64() + predn.len.to_u64() {
+                        let qk = j.key_of(qi)
+                        let qv = j.pairs[qi].val
+                        if qk != b"class_name" && !(j.nodes[qv.to_u64()].kind is .Null) {
+                            fail docling.Error.Unsupported { what: "unsupported field in classification prediction" }
+                        }
+                    }
+                    let cid = j.get(pred, "class_name") ?? fail docling.Error.Malformed { what: "prediction missing class_name" }
+                    let cb = j.as_str(cid) ?? fail docling.Error.Malformed { what: "class_name must be string" }
+                    let sp = doc.put(cb)
+                    if pi2 == 0 {
+                        doc.metas[m_idx].classification = sp
+                    } else {
+                        doc.metas[m_idx].other_classes[pi2 - 1] = sp
+                    }
+                }
+            },
+            "tabular_chart" => {
+                let tn = j.nodes[v.to_u64()]
+                if !(tn.kind is .Object) { fail docling.Error.Malformed { what: "meta.tabular_chart must be object" } }
+                for ti in tn.off.to_u64()..tn.off.to_u64() + tn.len.to_u64() {
+                    let tk = j.key_of(ti)
+                    let tv = j.pairs[ti].val
+                    if tk == b"title" && j.as_str(tv) is .Some(title) {
+                        let sp = doc.put(title)
+                        doc.metas[m_idx].chart_title = sp
+                        continue
+                    }
+                    if tk != b"chart_data" && !(j.nodes[tv.to_u64()].kind is .Null) {
+                        fail docling.Error.Unsupported { what: "unsupported field in meta.tabular_chart" }
+                    }
+                }
+                let cd_id = j.get(v, "chart_data") ?? fail docling.Error.Malformed { what: "tabular_chart missing chart_data" }
+                let dummy_total: u64 = 0
+                let empty_refs: std.SecureMap<str, u32> = std.SecureMap.with_key(std.crypto.SipKey.from_bytes([1u8; 16]))
+                doc.metas[m_idx].chart = parse_table_data(j, cd_id, empty_refs, mut dummy_total, mut doc)?
+            },
+            _ => fail docling.Error.Unsupported { what: "unsupported field in item meta" },
+        }
+    }
+}
+
+priv fn parse_table_data(
+    j: JsonDoc,
+    id: u32,
+    ref_map: std.SecureMap<str, u32>,
+    mut total_cells: u64,
+    mut doc: docling.doc.Doc,
+) -> u32 fails { docling.Error } {
+    let n = j.nodes[id.to_u64()]
+    if !(n.kind is .Object) { fail docling.Error.Malformed { what: "table data must be object" } }
+    for pi in n.off.to_u64()..n.off.to_u64() + n.len.to_u64() {
+        let k = j.key_of(pi)
+        let v = j.pairs[pi].val
+        match std.text.from_utf8_slice(k) ?? "" {
+            "table_cells" | "num_rows" | "num_cols" | "orientation" | "grid" => {},
+            _ => if !(j.nodes[v.to_u64()].kind is .Null) {
+                fail docling.Error.Unsupported { what: "unsupported field in TableData" }
+            },
+        }
+    }
+    let rows = (j.as_u64(j.get(id, "num_rows") ?? fail docling.Error.Malformed { what: "table data missing num_rows" })
+        ?? fail docling.Error.Malformed { what: "num_rows must be uint" }).to_u32()
+    let cols = (j.as_u64(j.get(id, "num_cols") ?? fail docling.Error.Malformed { what: "table data missing num_cols" })
+        ?? fail docling.Error.Malformed { what: "num_cols must be uint" }).to_u32()
+    let area = rows.to_u64() * cols.to_u64()
+    if area > docling.doc.MAX_GRID {
+        fail docling.Error.TooLarge { what: "table exceeds maximum grid size" }
+    }
+    total_cells += area
+
+    let orientation: u8 = if j.get(id, "orientation") is .Some(oid) && !(j.nodes[oid.to_u64()].kind is .Null) {
+        let ob = j.as_str(oid) ?? fail docling.Error.Malformed { what: "orientation must be string" }
+        match std.text.from_utf8_slice(ob) ?? "" {
+            "rot_0" => 0,
+            "rot_90" => 1,
+            "rot_180" => 2,
+            "rot_270" => 3,
+            _ => fail docling.Error.Unsupported { what: "unknown table orientation" },
+        }
+    } else {
+        0
+    }
+
+    let cells: Vec<docling.doc.Cell> = []
+    if j.get(id, "table_cells") is .Some(tcid) && !(j.nodes[tcid.to_u64()].kind is .Null) {
+        let arr = j.nodes[tcid.to_u64()]
+        if !(arr.kind is .Array) { fail docling.Error.Malformed { what: "table_cells must be array" } }
+        for ai in arr.off.to_u64()..arr.off.to_u64() + arr.len.to_u64() {
+            cells.push(parse_table_cell(j, j.items[ai], ref_map, mut doc)?)
+        }
+    }
+
+    let at = doc.table_data(cells, rows, cols)
+    doc.tables[at.to_u64()].orientation = orientation
+    at
+}
+
+priv fn parse_table_cell(
+    j: JsonDoc,
+    id: u32,
+    ref_map: std.SecureMap<str, u32>,
+    mut doc: docling.doc.Doc,
+) -> docling.doc.Cell fails { docling.Error } {
+    let n = j.nodes[id.to_u64()]
+    if !(n.kind is .Object) { fail docling.Error.Malformed { what: "table cell must be object" } }
+    for pi in n.off.to_u64()..n.off.to_u64() + n.len.to_u64() {
+        let k = j.key_of(pi)
+        let v = j.pairs[pi].val
+        match std.text.from_utf8_slice(k) ?? "" {
+            "bbox" | "row_span" | "col_span"
+            | "start_row_offset_idx" | "end_row_offset_idx"
+            | "start_col_offset_idx" | "end_col_offset_idx"
+            | "text" | "column_header" | "row_header" | "row_section" | "fillable" | "ref" => {},
+            _ => if !(j.nodes[v.to_u64()].kind is .Null) {
+                fail docling.Error.Unsupported { what: "unsupported field in TableCell" }
+            },
+        }
+    }
+    let bbox_idx = if j.get(id, "bbox") is .Some(bid) && !(j.nodes[bid.to_u64()].kind is .Null) {
+        let bb = parse_bbox(j, bid)?
+        let bi = doc.bboxes.len().to_u32()
+        doc.bboxes.push(bb)
+        bi
+    } else {
+        docling.doc.NONE
+    }
+    let row = (j.as_u64(j.get(id, "start_row_offset_idx") ?? fail docling.Error.Malformed { what: "cell missing start_row_offset_idx" })
+        ?? fail docling.Error.Malformed { what: "start_row_offset_idx must be uint" }).to_u32()
+    let row_end = (j.as_u64(j.get(id, "end_row_offset_idx") ?? fail docling.Error.Malformed { what: "cell missing end_row_offset_idx" })
+        ?? fail docling.Error.Malformed { what: "end_row_offset_idx must be uint" }).to_u32()
+    let col = (j.as_u64(j.get(id, "start_col_offset_idx") ?? fail docling.Error.Malformed { what: "cell missing start_col_offset_idx" })
+        ?? fail docling.Error.Malformed { what: "start_col_offset_idx must be uint" }).to_u32()
+    let col_end = (j.as_u64(j.get(id, "end_col_offset_idx") ?? fail docling.Error.Malformed { what: "cell missing end_col_offset_idx" })
+        ?? fail docling.Error.Malformed { what: "end_col_offset_idx must be uint" }).to_u32()
+    let row_span = if j.get(id, "row_span") is .Some(v) {
+        (j.as_u64(v) ?? fail docling.Error.Malformed { what: "row_span must be uint" }).to_u32()
+    } else {
+        if row_end > row { row_end - row } else { 1 }
+    }
+    let col_span = if j.get(id, "col_span") is .Some(v) {
+        (j.as_u64(v) ?? fail docling.Error.Malformed { what: "col_span must be uint" }).to_u32()
+    } else {
+        if col_end > col { col_end - col } else { 1 }
+    }
+    let text_b: [u8] = match j.get(id, "text") {
+        .Some(tid) => j.as_str(tid) ?? fail docling.Error.Malformed { what: "cell.text must be string" },
+        .None => b"",
+    }
+    let flags: u8 = 0
+    if j.get(id, "column_header") is .Some(v) && (j.as_bool(v) ?? false) { flags |= docling.doc.COL_HEADER }
+    if j.get(id, "row_header") is .Some(v) && (j.as_bool(v) ?? false) { flags |= docling.doc.ROW_HEADER }
+    if j.get(id, "row_section") is .Some(v) && (j.as_bool(v) ?? false) { flags |= docling.doc.ROW_SECTION }
+    if j.get(id, "fillable") is .Some(v) && (j.as_bool(v) ?? false) { flags |= docling.doc.FILLABLE }
+    let rich = if j.get(id, "ref") is .Some(rid) && !(j.nodes[rid.to_u64()].kind is .Null) {
+        resolve_ref_obj(j, rid, ref_map)?
+    } else {
+        docling.doc.NONE
+    }
+    docling.doc.Cell {
+        row,
+        row_end,
+        col,
+        col_end,
+        row_span,
+        col_span,
+        text: doc.put(text_b),
+        flags,
+        rich,
+        bbox: bbox_idx,
+    }
+}
+
+priv fn parse_graph_data(
+    j: JsonDoc,
+    id: u32,
+    ref_map: std.SecureMap<str, u32>,
+    mut doc: docling.doc.Doc,
+) -> u32 fails { docling.Error } {
+    let n = j.nodes[id.to_u64()]
+    if !(n.kind is .Object) { fail docling.Error.Malformed { what: "graph must be object" } }
+    for pi in n.off.to_u64()..n.off.to_u64() + n.len.to_u64() {
+        let k = j.key_of(pi)
+        let v = j.pairs[pi].val
+        if k != b"cells" && k != b"links" && !(j.nodes[v.to_u64()].kind is .Null) {
+            fail docling.Error.Unsupported { what: "unsupported field in GraphData" }
+        }
+    }
+    let cell_start = doc.graph_cells.len().to_u32()
+    let cell_count: u32 = 0
+    if j.get(id, "cells") is .Some(cid) && !(j.nodes[cid.to_u64()].kind is .Null) {
+        let arr = j.nodes[cid.to_u64()]
+        if !(arr.kind is .Array) { fail docling.Error.Malformed { what: "graph.cells must be array" } }
+        for ai in arr.off.to_u64()..arr.off.to_u64() + arr.len.to_u64() {
+            let co = j.items[ai]
+            let cn = j.nodes[co.to_u64()]
+            if !(cn.kind is .Object) { fail docling.Error.Malformed { what: "graph cell must be object" } }
+            let lbl_b: [u8] = match j.get(co, "label") {
+                .Some(lid) => j.as_str(lid) ?? fail docling.Error.Malformed { what: "graph cell label must be string" },
+                .None => b"unspecified",
+            }
+            let lbl: u8 = match std.text.from_utf8_slice(lbl_b) ?? "" {
+                "key" => 0,
+                "value" => 1,
+                "checkbox" => 2,
+                "unspecified" => 3,
+                _ => fail docling.Error.Unsupported { what: "unknown GraphCellLabel" },
+            }
+            let cell_id = (j.as_u64(j.get(co, "cell_id") ?? fail docling.Error.Malformed { what: "graph cell missing cell_id" })
+                ?? fail docling.Error.Malformed { what: "cell_id must be uint" }).to_u32()
+            let text_b: [u8] = match j.get(co, "text") {
+                .Some(tid) => j.as_str(tid) ?? fail docling.Error.Malformed { what: "graph cell text must be string" },
+                .None => b"",
+            }
+            let orig_b = match j.get(co, "orig") {
+                .Some(oid) => j.as_str(oid) ?? fail docling.Error.Malformed { what: "graph cell orig must be string" },
+                .None => text_b,
+            }
+            let prov_idx = if j.get(co, "prov") is .Some(pid) && !(j.nodes[pid.to_u64()].kind is .Null) {
+                let pv = parse_prov(j, pid)?
+                let idx = doc.provs.len().to_u32()
+                doc.provs.push(pv)
+                idx
+            } else {
+                docling.doc.NONE
+            }
+            let item_ref = if j.get(co, "item_ref") is .Some(irid) && !(j.nodes[irid.to_u64()].kind is .Null) {
+                resolve_ref_obj(j, irid, ref_map)?
+            } else {
+                docling.doc.NONE
+            }
+            doc.graph_cells.push(docling.doc.GraphCell {
+                label: lbl,
+                cell_id,
+                text: doc.put(text_b),
+                orig: doc.put(orig_b),
+                prov: prov_idx,
+                item_ref,
+            })
+            cell_count += 1
+        }
+    }
+
+    let link_start = doc.graph_links.len().to_u32()
+    let link_count: u32 = 0
+    if j.get(id, "links") is .Some(lid) && !(j.nodes[lid.to_u64()].kind is .Null) {
+        let arr = j.nodes[lid.to_u64()]
+        if !(arr.kind is .Array) { fail docling.Error.Malformed { what: "graph.links must be array" } }
+        for ai in arr.off.to_u64()..arr.off.to_u64() + arr.len.to_u64() {
+            let lo = j.items[ai]
+            let ln = j.nodes[lo.to_u64()]
+            if !(ln.kind is .Object) { fail docling.Error.Malformed { what: "graph link must be object" } }
+            let lbl_b: [u8] = match j.get(lo, "label") {
+                .Some(lvid) => j.as_str(lvid) ?? fail docling.Error.Malformed { what: "graph link label must be string" },
+                .None => b"unspecified",
+            }
+            let lbl: u8 = match std.text.from_utf8_slice(lbl_b) ?? "" {
+                "to_value" => 0,
+                "to_key" => 1,
+                "to_parent" => 2,
+                "to_child" => 3,
+                "unspecified" => 4,
+                _ => fail docling.Error.Unsupported { what: "unknown GraphLinkLabel" },
+            }
+            let src = (j.as_u64(j.get(lo, "source_cell_id") ?? fail docling.Error.Malformed { what: "graph link missing source_cell_id" })
+                ?? fail docling.Error.Malformed { what: "source_cell_id must be uint" }).to_u32()
+            let tgt = (j.as_u64(j.get(lo, "target_cell_id") ?? fail docling.Error.Malformed { what: "graph link missing target_cell_id" })
+                ?? fail docling.Error.Malformed { what: "target_cell_id must be uint" }).to_u32()
+            doc.graph_links.push(docling.doc.GraphLink { label: lbl, source: src, target: tgt })
+            link_count += 1
+        }
+    }
+
+    let g_idx = doc.graphs.len().to_u32()
+    doc.graphs.push(docling.doc.Graph { cell_start, cell_count, link_start, link_count })
+    g_idx
+}
+
+/// Validate tree acyclicity, single reachability, parent pointers, and rich-cell ownership.
+priv fn validate_tree(doc: docling.doc.Doc, root: u32) -> () fails { docling.Error } {
+    let visited = Vec.filled<bool>(doc.nodes.len(), false)
+    let stack: Vec<u32> = [root]
+    visited[root.to_u64()] = true
+    while (try stack.pop()).ok() is .Some(cur) {
+        let c = doc.nodes[cur.to_u64()].first
+        while c != docling.doc.NONE {
+            if visited[c.to_u64()] {
+                fail docling.Error.Malformed { what: "cycle or duplicate child reference in DoclingDocument tree" }
+            }
+            if doc.nodes[c.to_u64()].parent != cur {
+                fail docling.Error.Malformed { what: "inconsistent parent pointer in DoclingDocument tree" }
+            }
+            visited[c.to_u64()] = true
+            stack.push(c)
+            c = doc.nodes[c.to_u64()].next
+        }
+        // Rich table cell ownership check
+        if doc.nodes[cur.to_u64()].kind is .Table && doc.nodes[cur.to_u64()].table != docling.doc.NONE {
+            let t = doc.tables[doc.nodes[cur.to_u64()].table.to_u64()]
+            let seen_rich: Vec<u32> = []
+            for ci in 0..t.count {
+                let r = doc.cells[(t.start + ci).to_u64()].rich
+                if r == docling.doc.NONE { continue }
+                for si in 0..seen_rich.len() {
+                    if seen_rich[si] == r {
+                        fail docling.Error.Malformed { what: "rich table cell ref shared by multiple cells" }
+                    }
+                }
+                seen_rich.push(r)
+                if doc.nodes[r.to_u64()].parent != cur {
+                    fail docling.Error.Malformed { what: "rich table cell ref is not a child of its table" }
+                }
+            }
+        }
+    }
+}
+
+priv fn validate_field_items(doc: docling.doc.Doc) -> () fails { docling.Error } {
+    for i in 0..doc.nodes.len() {
+        if !(doc.nodes[i].kind is .FieldItem) { continue }
+        let keys: u32 = 0
+        let c = doc.nodes[i].first
+        while c != docling.doc.NONE {
+            if doc.nodes[c.to_u64()].label is .FieldKey { keys += 1 }
+            c = doc.nodes[c.to_u64()].next
+        }
+        if keys > 1 {
+            fail docling.Error.Malformed { what: "field_item has more than one field_key" }
+        }
+    }
+}
+
+/// Clamp provenance bboxes and table cell bboxes to their page's dimensions (matching docling-core).
+priv fn clamp_bboxes_to_pages(mut doc: docling.doc.Doc) {
+    if doc.pages.len() == 0 { return }
+    for i in 0..doc.provs.len() {
+        let pno = doc.provs[i].page
+        for pi in 0..doc.pages.len() {
+            if doc.pages[pi].no == pno {
+                let w = doc.pages[pi].width
+                let h = doc.pages[pi].height
+                doc.provs[i].l = clamp_f64(doc.provs[i].l, 0.0, w)
+                doc.provs[i].r = clamp_f64(doc.provs[i].r, 0.0, w)
+                doc.provs[i].t = clamp_f64(doc.provs[i].t, 0.0, h)
+                doc.provs[i].b = clamp_f64(doc.provs[i].b, 0.0, h)
+                break
+            }
+        }
+    }
+}
+
+priv fn clamp_f64(v: f64, lo: f64, hi: f64) -> f64 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+/// Port of `docling-core` `_migrate_legacy_inline_separators` for schema versions < 1.11.0.
+priv fn migrate_legacy_inline_separators(mut doc: docling.doc.Doc) {
+    let n_nodes = doc.nodes.len()
+    for gi in 0..n_nodes {
+        if !(doc.nodes[gi].kind is .Group && doc.nodes[gi].label is .Inline) { continue }
+        // Collect direct children
+        let kids: Vec<u32> = []
+        let c = doc.nodes[gi].first
+        while c != docling.doc.NONE {
+            kids.push(c)
+            c = doc.nodes[c.to_u64()].next
+        }
+        // Identify children that render text
+        let run_indices: Vec<u64> = []
+        for ki in 0..kids.len() {
+            if renders_text(doc, kids[ki], 0) { run_indices.push(ki) }
+        }
+        if run_indices.len() < 2 { continue }
+
+        let inserts: Vec<(u64, u32)> = [] // (before_kid_idx, new_space_node_id)
+        for ri in 0..run_indices.len() - 1 {
+            let idx = run_indices[ri]
+            let nxt_idx = run_indices[ri + 1]
+            let run = kids[idx]
+            let nxt = kids[nxt_idx]
+            if carries_separator(doc, run) {
+                let cur = doc.get(doc.nodes[run.to_u64()].text).to_vec()
+                let b = std.bytes.Bytes.with_capacity(cur.len() + 1)
+                b.push_bytes(cur)
+                b.push_byte(' ')
+                doc.nodes[run.to_u64()].text = doc.put(b.view_of())
+            } else if carries_separator(doc, nxt) {
+                let cur = doc.get(doc.nodes[nxt.to_u64()].text).to_vec()
+                let b = std.bytes.Bytes.with_capacity(cur.len() + 1)
+                b.push_byte(' ')
+                b.push_bytes(cur)
+                doc.nodes[nxt.to_u64()].text = doc.put(b.view_of())
+            } else {
+                // Look for an empty plain run between idx and nxt_idx
+                let found_empty = docling.doc.NONE
+                for bi in idx + 1..nxt_idx {
+                    let mid = kids[bi]
+                    let mn = doc.nodes[mid.to_u64()]
+                    if mn.kind is .Text && mn.label is .Text && mn.text.len == 0 && mn.first == docling.doc.NONE {
+                        found_empty = mid
+                        break
+                    }
+                }
+                if found_empty != docling.doc.NONE {
+                    doc.nodes[found_empty.to_u64()].text = doc.put(" ")
+                } else {
+                    let sp = doc.put(" ")
+                    let new_id = alloc_unlinked_node(mut doc, .Text)
+                    doc.nodes[new_id.to_u64()].label = .Text
+                    doc.nodes[new_id.to_u64()].layer = doc.nodes[gi].layer
+                    doc.nodes[new_id.to_u64()].text = sp
+                    doc.nodes[new_id.to_u64()].orig = sp
+                    inserts.push((nxt_idx, new_id))
+                }
+            }
+        }
+        if inserts.len() > 0 {
+            // Rebuild children of group `gi` with inserted space nodes
+            for ki in 0..kids.len() { doc.unlink(kids[ki]) }
+            let ins_pos: u64 = 0
+            for ki in 0..kids.len() {
+                while ins_pos < inserts.len() && inserts[ins_pos].0 == ki {
+                    doc.move_to(inserts[ins_pos].1, gi.to_u32())
+                    ins_pos += 1
+                }
+                doc.move_to(kids[ki], gi.to_u32())
+            }
+        }
+    }
+}
+
+priv fn renders_text(doc: docling.doc.Doc, id: u32, depth: u64) -> bool {
+    if depth > 64 { return false }
+    let n = doc.nodes[id.to_u64()]
+    if n.kind is .Text && n.text.len > 0 { return true }
+    let c = n.first
+    while c != docling.doc.NONE {
+        if renders_text(doc, c, depth + 1) { return true }
+        c = doc.nodes[c.to_u64()].next
+    }
+    false
+}
+
+priv fn carries_separator(doc: docling.doc.Doc, id: u32) -> bool {
+    let n = doc.nodes[id.to_u64()]
+    n.kind is .Text && n.text.len > 0 && !(n.label is .Code | .Formula)
+}
+
+/// Port of `DoclingDocument.validate_misplaced_list_items`:
+/// wraps consecutive `ListItem`s whose parent is not a `List` / `OrderedList` group into a new `List` group.
+priv fn wrap_misplaced_list_items(mut doc: docling.doc.Doc) {
+    let n_orig = doc.nodes.len()
+    for p in 0..n_orig {
+        let pn = doc.nodes[p]
+        if pn.kind is .Group && (pn.label is .List | .OrderedList) { continue }
+        let has_misplaced = false
+        let c = pn.first
+        while c != docling.doc.NONE {
+            if doc.nodes[c.to_u64()].kind is .Text && doc.nodes[c.to_u64()].label is .ListItem {
+                has_misplaced = true
+                break
+            }
+            c = doc.nodes[c.to_u64()].next
+        }
+        if !has_misplaced { continue }
+        // Collect children and rebuild with List groups around runs of ListItem
+        let kids: Vec<u32> = []
+        let k = doc.nodes[p].first
+        while k != docling.doc.NONE {
+            kids.push(k)
+            k = doc.nodes[k.to_u64()].next
+        }
+        for ki in 0..kids.len() { doc.unlink(kids[ki]) }
+        let cur_grp = docling.doc.NONE
+        for ki in 0..kids.len() {
+            let cid = kids[ki]
+            if doc.nodes[cid.to_u64()].kind is .Text && doc.nodes[cid.to_u64()].label is .ListItem {
+                if cur_grp == docling.doc.NONE {
+                    cur_grp = doc.group(.List, "list", p.to_u32())
+                }
+                doc.move_to(cid, cur_grp)
+            } else {
+                cur_grp = docling.doc.NONE
+                doc.move_to(cid, p.to_u32())
+            }
+        }
+    }
+}

@@ -1,0 +1,197 @@
+/// Unit and deterministic fuzz tests for `docling.jats`.
+namespace docling.jats
+
+priv fn conv(xml: [u8]) -> docling.doc.Doc fails { docling.Error } {
+    convert(xml, docling.Info { filename: "paper.nxml", dir: "" })?
+}
+
+priv fn node_str(d: docling.doc.Doc, s: docling.doc.Span) -> str {
+    try { std.text.from_utf8_slice(d.get(s))? } catch { std.Malformed { .. } => "" }
+}
+
+priv fn all_texts(d: docling.doc.Doc) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in 0..d.nodes.len() {
+        let n = d.nodes[i]
+        if !n.dead && n.kind == .Text {
+            out.push(node_str(d, n.text))
+        }
+    }
+    out
+}
+
+test "front matter title authors affiliations abstract" {
+    let xml = "<!DOCTYPE article SYSTEM \"JATS-archivearticle1.dtd\">\n<article><front><article-meta><title-group><article-title>A Study of Blood</article-title><subtitle>Fast Parsing</subtitle></title-group><contrib-group><contrib contrib-type=\"author\"><name><surname>Doe</surname><given-names>Jane</given-names></name><xref ref-type=\"aff\" rid=\"a1\">1</xref></contrib><aff id=\"a1\"><label>1</label>Example University</aff></contrib-group><abstract><p>Summary text.</p></abstract></article-meta></front><body><sec><title>Intro</title><p>Hello <italic>world</italic>.</p></sec></body></article>"
+    let d = conv(xml)?
+    assert(d.name == "paper")
+    let ts = all_texts(d)
+    assert(ts.len() >= 4)
+    assert(ts[0] == "A Study of Blood Fast Parsing")
+}
+
+test "inline formula and table rich cells" {
+    let xml = "<article><body><table-wrap id=\"t1\"><label>Table 1</label><caption><p>Values</p></caption><table><tbody><tr><td>a <bold>b</bold></td><td>a <inline-formula><alternatives><tex-math>$$$$x^2$$$$</tex-math><mml:math xmlns:mml=\"http://www.w3.org/1998/Math/MathML\"><mml:mi>x</mml:mi></mml:math></alternatives></inline-formula> b</td><td>plain</td></tr></tbody></table><table-wrap-foot><fn><p>Note one.</p></fn></table-wrap-foot></table-wrap></body></article>"
+    let d = conv(xml)?
+    let tid: u32 = docling.doc.NONE
+    for i in 0..d.nodes.len() {
+        if !d.nodes[i].dead && d.nodes[i].kind == .Table { tid = i.to_u32(); break }
+    }
+    assert(tid != docling.doc.NONE)
+    let t = d.tables[d.nodes[tid.to_u64()].table.to_u64()]
+    assert(t.rows == 1 && t.cols == 3)
+    assert(node_str(d, d.cells[t.start.to_u64() + 1].text) == "a $$$$x^2$$$$ b")
+    assert(d.cells[t.start.to_u64() + 0].rich != docling.doc.NONE)
+    assert(d.cells[t.start.to_u64() + 1].rich != docling.doc.NONE)
+    assert(d.cells[t.start.to_u64() + 2].rich == docling.doc.NONE)
+}
+
+test "nested table is skipped without leaving empty table" {
+    let xml = "<article><body><sec><p>Text.</p><table-wrap><table><tbody><tr><td><table><tbody><tr><td>x<sub>1</sub></td></tr></tbody></table></td></tr></tbody></table></table-wrap></sec></body></article>"
+    let d = conv(xml)?
+    let live_tables: u64 = 0
+    for i in 0..d.nodes.len() {
+        if !d.nodes[i].dead && d.nodes[i].kind == .Table { live_tables += 1 }
+    }
+    assert(live_tables == 0)
+}
+
+test "code block uses docling.language detection" {
+    let xml = "<article><body><code language=\"py\">def f(x):\n    return x\n</code><preformat>fn main() { println!(\"hi\"); }</preformat></body></article>"
+    let d = conv(xml)?
+    let langs: Vec<str> = []
+    for i in 0..d.nodes.len() {
+        let n = d.nodes[i]
+        if !n.dead && n.label == .Code {
+            langs.push(node_str(d, n.lang))
+        }
+    }
+    assert(langs.len() == 2)
+    assert(langs[0] == "Python")
+    assert(langs[1] == "Rust")
+}
+
+test "sub article and back references" {
+    let xml = "<article><body><p>Main body.</p></body><back><ref-list><title>References</title><ref id=\"r1\"><element-citation><person-group><name><surname>Smith</surname><given-names>A</given-names></name></person-group><article-title>Title</article-title><source>Journal</source><year>2024</year></element-citation></ref></ref-list></back><sub-article><front-stub><title-group><article-title>Decision letter</article-title></title-group></front-stub><body><p>Accepted.</p></body></sub-article></article>"
+    let d = conv(xml)?
+    let md = docling.markdown.write(d, docling.markdown.Options {})?
+    let s = std.text.from_utf8_slice(md.view_of())?
+    assert(std.bytes.find(s, 0, s.len(), "Decision letter") < s.len())
+    assert(std.bytes.find(s, 0, s.len(), "Accepted.") < s.len())
+    assert(std.bytes.find(s, 0, s.len(), "Smith") < s.len())
+}
+
+@overflow(wrap)
+priv fn xorshift64(mut state: u64) -> u64 {
+    let x = state
+    x = x ^ (x << 13)
+    x = x ^ (x >> 7)
+    x = x ^ (x << 17)
+    state = x
+    x
+}
+
+test "hostile deep nesting and huge table spans do not trap or hang" {
+    // 1. Deeply nested <sec> beyond MAX_DEPTH
+    let deep = std.bytes.Bytes.with_capacity(4096)
+    deep.push_str("<article><body>")
+    for _ in 0..260 { deep.push_str("<sec><title>T</title>") }
+    deep.push_str("<p>leaf</p>")
+    for _ in 0..260 { deep.push_str("</sec>") }
+    deep.push_str("</body></article>")
+    let _ = try conv(deep.view_of())
+
+    // 2. Huge colspan/rowspan in table
+    let spans = "<article><body><table-wrap><table><tr><td colspan=\"999999999\" rowspan=\"999999999\">boom</td></tr></table></table-wrap></body></article>"
+    let d = conv(spans)?
+    let live_tables: u64 = 0
+    for i in 0..d.nodes.len() {
+        if !d.nodes[i].dead && d.nodes[i].kind == .Table { live_tables += 1 }
+    }
+    assert(live_tables == 1)
+
+    // 3. Deterministic mutation fuzzing (400 mutated XML inputs)
+    let seeds: [view str; 3] = [
+        "<article><front><article-meta><title-group><article-title>T</article-title></title-group><contrib-group><contrib><name><surname>A</surname><given-names>B</given-names></name><xref ref-type=\"aff\" rid=\"x\"/></contrib><aff id=\"x\">Org</aff></contrib-group></article-meta></front><body><sec><p>a <bold>b</bold> <ext-link xlink:href=\"https://a.b\">c</ext-link></p></sec></body></article>",
+        "<article><body><table-wrap><table><thead><tr><th colspan=\"2\">H</th></tr></thead><tbody><tr><td><p>x<sup>1</sup></p></td><td><inline-formula><tex-math>$$y$$</tex-math></inline-formula></td></tr></tbody></table><table-wrap-foot><fn><p>f</p></fn></table-wrap-foot></table-wrap></body></article>",
+        "<article><body><list list-type=\"order\"><list-item><p>one</p><list><list-item><p>two</p></list-item></list></list-item></list><boxed-text><p>box</p></boxed-text><fig><label>F1</label><caption><p>cap</p></caption><graphic><alt-text>alt</alt-text></graphic></fig></body></article>",
+    ]
+    let tokens: [view str; 12] = [
+        "<sec>", "</sec>", "<td colspan=\"99999\">", "</td>", "<inline-formula>$$a$$</inline-formula>",
+        "&amp;", "&unknown;", "&#99999999;", "<ext-link xlink:href=\"http://\">", "<!--", "]]>", "<table-wrap>",
+    ]
+    let rng: u64 = 0xCAFE_BABE_1234_5678
+    for iter in 0..400 {
+        let base = seeds[iter % 3]
+        let buf = std.bytes.Bytes.with_capacity(base.len() + 64)
+        buf.push_str(base)
+        let nmut = (xorshift64(mut rng) % 5) + 1
+        for _ in 0..nmut {
+            let v = buf.view_of()
+            let op = xorshift64(mut rng) % 4
+            if op == 0 && v.len() > 0 {
+                let pos = xorshift64(mut rng) % v.len()
+                let byte = (xorshift64(mut rng) & 0xFF).to_u8()
+                let sl = buf.slice_mut(0, v.len())
+                sl[pos] = byte
+            } else if op == 1 {
+                let pos = if v.len() == 0 { 0u64 } else { xorshift64(mut rng) % v.len() }
+                let tok = tokens[xorshift64(mut rng) % 12]
+                let nb = std.bytes.Bytes.with_capacity(v.len() + tok.len())
+                nb.push_bytes(v[0..pos])
+                nb.push_str(tok)
+                nb.push_bytes(v[pos..v.len()])
+                buf = nb
+            } else if op == 2 && v.len() > 4 {
+                let pos = xorshift64(mut rng) % v.len()
+                let del = (xorshift64(mut rng) % 16) + 1
+                let stop = std.num.min(pos + del, v.len())
+                let nb = std.bytes.Bytes.with_capacity(v.len())
+                nb.push_bytes(v[0..pos])
+                nb.push_bytes(v[stop..v.len()])
+                buf = nb
+            } else if v.len() > 1 {
+                let cut = xorshift64(mut rng) % v.len()
+                let nb = std.bytes.Bytes.with_capacity(cut)
+                nb.push_bytes(v[0..cut])
+                buf = nb
+            }
+        }
+        let _ = try conv(buf.view_of())
+    }
+}
+
+test "comments and processing instructions are text, as in lxml, but not in tables" {
+    let d = conv("<article><body><p>a<!-- c --><?pi d?>b<!----></p><table-wrap><table><tr><td>x<!-- y -->z</td></tr></table></table-wrap></body></article>")?
+    let seen = false
+    for n in d.nodes { if std.bytes.eq(d.get(n.text), "a c db") { seen = true } }
+    assert seen
+    assert std.bytes.eq(d.get(d.cells[0].text), "xz")
+}
+
+test "a JATS table of too many positions is empty" {
+    let rows = ""
+    for _ in 0..1100 { rows.push("<tr><td rowspan=\"65534\">x</td></tr>") }
+    let d = conv("<article><body><p>a</p><table-wrap><table>$rows</table></table-wrap></body></article>")?
+    assert d.cells.is_empty()
+    for t in d.tables { assert t.rows == 0 && t.cols == 0 }
+}
+
+test "a table of any format whose spans ask for too many positions is an error" {
+    let d = docling.doc.Doc.new("a")
+    let _ = d.table([],2000,2000,docling.doc.BODY)
+    assert (try docling.check_size(d)) is .Err(_)
+}
+
+test "JATS authors list each affiliation once, and the last one with an id counts" {
+    let d = conv("<article><front><article-meta><contrib-group><contrib contrib-type=\"author\"><name><surname>A</surname></name><xref ref-type=\"aff\" rid=\"a b\"/></contrib><contrib contrib-type=\"author\"><name><surname>B</surname></name><xref ref-type=\"aff\" rid=\"b c none\"/></contrib><aff id=\"a\">U</aff><aff id=\"b\">V</aff><aff id=\"c\">U</aff><aff id=\"a\">W</aff></contrib-group></article-meta></front><body><p>x</p></body></article>")?
+    let seen = false
+    for n in d.nodes { if std.bytes.eq(d.get(n.text), "W; V; U") { seen = true } }
+    assert seen
+}
+
+test "a footnote in a JATS table cell joins the text before it, and a paragraph next to it doesn't" {
+    let d = conv("<article><body><p>x</p><table-wrap><table><tr><td>a<fn><p>u</p></fn></td><td>a<p>u</p></td><td>a<italic><p>u</p></italic>b</td><td><p>a</p><p/><p>b</p></td></tr></table></table-wrap></body></article>")?
+    let texts = std.bytes.Bytes.new()
+    for c in d.cells { texts.push_bytes(d.get(c.text)); texts.push_byte('|') }
+    assert std.bytes.eq(texts.view_of(), "au|a u|au b|a  b|")
+}

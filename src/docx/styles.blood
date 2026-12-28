@@ -1,0 +1,321 @@
+/// Styles, with everything that upstream looks up along the chain of base styles resolved once.
+namespace docling.docx
+
+/// Three-state property: not set, off, on.
+const UNSET: u8 = 0
+const OFF: u8 = 1
+const ON: u8 = 2
+
+/// How far upstream follows base styles.
+priv const MAX_CHAIN: u64 = 10
+
+const PARAGRAPH: u8 = 1
+const CHARACTER: u8 = 2
+priv const TABLE: u8 = 3
+priv const NUMBERING: u8 = 4
+
+/// Upstream's style label, reduced to the questions it asks about the string.
+@derive(Copy, Eq)
+struct Label {
+    /// Equal to `Title`.
+    title: bool = false
+    /// Contains `Heading`.
+    heading: bool = false
+    /// Equal to `Heading`.
+    heading_exact: bool = false
+    /// Equal to `Code`.
+    code: bool = false
+    /// Starts with `list` or `normal` in any case.
+    plain: bool = false
+    level: i64 = NO
+}
+
+/// What a font name means to the converter.
+@derive(Copy, Eq)
+enum Font { Unset, Other, Mono }
+
+@derive(Copy)
+struct Style {
+    kind: u8
+    base: u32
+    // Properties of the style itself
+    own_bold: u8 = UNSET
+    own_vanish: u8 = UNSET
+    own_font: Font = .Unset
+    own_num: i64 = NO
+    has_num: bool = false
+    own_ilvl: i64 = NO
+    has_ilvl: bool = false
+    own_left: i64 = NO
+    /// `w:outlineLvl` plus one, or `NO`.
+    outline: i64 = NO
+    own_code: bool = false
+    // Along the chain
+    bold: bool = false
+    vanish: u8 = UNSET
+    font: Font = .Unset
+    /// Whether some style in the chain has a `w:numId`; its value may still be unreadable.
+    listed: bool = false
+    num: i64 = NO
+    ilvl: i64 = NO
+    left: i64 = NO
+    code: bool = false
+    // The label
+    is_heading: bool = false
+    title_like: bool = false
+    /// The label is final whatever the paragraph says (`Name:3`).
+    fixed: bool = false
+    /// Caption, figure, table and label styles never hold code.
+    never_code: bool = false
+    label: Label = Label {}
+    /// The label if `is_heading` holds and no outline level is known.
+    heading_label: Label = Label {}
+}
+
+struct Styles {
+    ids: docling.xml.Names
+    /// Indexed by the number of the id in `ids`.
+    by_id: Vec<u32>
+    items: Vec<Style>
+    default_paragraph: u32
+    default_character: u32
+}
+
+fn Styles.empty() -> Styles {
+    Styles { ids: docling.xml.Names.new(), by_id: [NONE], items: [], default_paragraph: NONE, default_character: NONE }
+}
+
+fn Styles.find(s: Styles, id: [u8]) -> u32 { s.by_id[s.ids.find(id).to_u64()] }
+
+/// The style that applies: the named one if it has the right kind, else the default.
+fn Styles.pick(s: Styles, id: Option<[u8]>, kind: u8) -> u32 {
+    if id is .Some(name) {
+        let at = s.find(name)
+        if at != NONE && s.items[at.to_u64()].kind == kind { return at }
+    }
+    if kind == PARAGRAPH { s.default_paragraph } else { s.default_character }
+}
+
+fn lower_has(s: [u8], what: [u8]) -> bool {
+    let i: u64 = 0
+    while i + what.len() <= s.len() {
+        if docling.language.has(s, i, what) { return true }
+        i += 1
+    }
+    false
+}
+
+fn lower_eq(s: [u8], what: [u8]) -> bool { s.len() == what.len() && docling.language.has(s, 0, what) }
+
+priv const CODE_NAMES: [str; 8] = ["source code", "code", "code block", "code listing", "html preformatted", "preformatted text",
+    "preformatted", "verbatim"]
+priv const CODE_IDS: [str; 9] = ["sourcecode", "source_code", "code", "codeblock", "codelisting", "htmlpreformatted",
+    "preformattedtext", "preformatted", "verbatim"]
+priv const MONO: [str; 10] = ["consolas", "courier", "courier new", "lucida console", "menlo", "monaco", "dejavu sans mono",
+    "andale mono", "liberation mono", "sf mono"]
+
+/// Classify the value of `w:ascii`.
+fn font_kind(name: Option<[u8]>) -> Font {
+    let n = docling.text.strip(name ?? return .Unset)
+    if n.len() == 0 { return .Unset }
+    for m in MONO {
+        if lower_eq(n, m) { return .Mono }
+    }
+    .Other
+}
+
+fn heading(level: i64) -> Label { Label { heading: true, heading_exact: true, level } }
+
+/// The label of a plain style name.
+fn plain_label(id: [u8], level: i64) -> Label {
+    Label {
+        title: std.bytes.eq(id, "Title")
+        heading: docling.text.find(id, 0, "Heading") < id.len()
+        heading_exact: std.bytes.eq(id, "Heading")
+        code: std.bytes.eq(id, "Code")
+        plain: docling.language.has(id, 0, "list") || docling.language.has(id, 0, "normal")
+        level
+    }
+}
+
+/// `_get_heading_and_level`: split `Heading 2` or `2 Heading` into the word and the number.
+priv fn split_heading(s: [u8]) -> Label {
+    let n = s.len()
+    let word: [u8] = s[0..0]
+    let number: [u8] = s[0..0]
+    let k: u64 = 0
+    while k < n && !docling.unicode.is_decimal(docling.text.char_at(s, k)) { k += docling.text.char_len(s, k) }
+    let e = k
+    while e < n && docling.unicode.is_decimal(docling.text.char_at(s, e)) { e += docling.text.char_len(s, e) }
+    if k > 0 && e > k && (e == n || (e + 1 == n && s[e] == '\n')) {
+        word = s[0..k]
+        number = s[k..e]
+    } else if k == 0 && e > 0 && e < n {
+        let w = e
+        while w < n && !docling.unicode.is_decimal(docling.text.char_at(s, w)) { w += docling.text.char_len(s, w) }
+        word = s[e..w]
+        number = s[0..e]
+    } else {
+        return plain_label(s, NO)
+    }
+    if lower_eq(docling.text.strip(word), "heading") {
+        let level = parse_int(number)
+        return heading(if level == NO { NO } else { std.num.clamp(level, 1, 9) })
+    }
+    // Upstream loses the name here and keeps the level 0, which its limits turn into 1.
+    Label { level: 1 }
+}
+
+/// Read `word/styles.xml`.
+fn load_styles(d: docling.xml.Dom, t: Tags) -> Styles {
+    let s = Styles.empty()
+    let nodes: Vec<u32> = []
+    let c = d.child(docling.xml.ROOT, t.style)
+    while c != docling.xml.NONE {
+        let id = d.attr(c, t.style_id)
+        let at = nodes.len().to_u32()
+        nodes.push(c)
+        let kind = match d.attr(c, t.kind) {
+            .Some(k) => if std.bytes.eq(k, "character") { CHARACTER } else if std.bytes.eq(k, "table") { TABLE }
+                else if std.bytes.eq(k, "numbering") { NUMBERING } else { PARAGRAPH },
+            .None => PARAGRAPH,
+        }
+        if id is .Some(name) {
+            let n = s.ids.id(name).to_u64()
+            // The first style with an id counts.
+            if n == s.by_id.len() { s.by_id.push(at) }
+        }
+        if d.attr(c, t.default) is .Some(v) && is_on(.Some(v)) {
+            if kind == PARAGRAPH { s.default_paragraph = at }
+            if kind == CHARACTER { s.default_character = at }
+        }
+        s.items.push(own_style(d, t, c, kind))
+        c = d.next_named(c, t.style)
+    }
+    for i in 0..nodes.len() {
+        if d.child_attr(nodes[i], t.based_on, t.val) is .Some(b) { s.items[i].base = s.find(b) }
+    }
+    for i in 0..nodes.len() { s.resolve_chain(i) }
+    for i in 0..nodes.len() { s.resolve_label(d, t, nodes, i) }
+    s
+}
+
+/// The properties that the style itself sets.
+priv fn own_style(d: docling.xml.Dom, t: Tags, c: u32, kind: u8) -> Style {
+    let s = Style { kind, base: NONE }
+    let num_pr = d.find(c, t.num_pr)
+    if num_pr != docling.xml.NONE {
+        if d.child_attr(num_pr, t.num_id, t.val) is .Some(v) {
+            s.has_num = true
+            s.own_num = parse_int(v)
+        }
+        if d.child_attr(num_pr, t.ilvl, t.val) is .Some(v) {
+            s.has_ilvl = true
+            s.own_ilvl = parse_int(v)
+        }
+    }
+    let level = d.find(c, t.outline)
+    if level != docling.xml.NONE {
+        let n = parse_int(d.attr(level, t.val) ?? "")
+        if n != NO { s.outline = n + 1 }
+    }
+    s.own_left = left_indent(d, t, c)
+    let rpr = d.child(c, t.rpr)
+    if rpr != docling.xml.NONE {
+        let b = d.child(rpr, t.b)
+        if b != docling.xml.NONE { s.own_bold = if is_on(d.attr(b, t.val)) { ON } else { OFF } }
+        let v = d.child(rpr, t.vanish)
+        if v != docling.xml.NONE { s.own_vanish = if is_on(d.attr(v, t.val)) { ON } else { OFF } }
+        s.own_font = font_kind(d.child_attr(rpr, t.fonts, t.ascii))
+    }
+    let id = docling.text.strip(d.attr(c, t.style_id) ?? "")
+    let name = docling.text.strip(d.child_attr(c, t.name, t.val) ?? "")
+    for x in CODE_NAMES { if lower_eq(name, x) { s.own_code = true } }
+    for x in CODE_IDS { if lower_eq(id, x) { s.own_code = true } }
+    s
+}
+
+/// The left indent under `w:pPr/w:ind` of a paragraph, level or style, or `NO`.
+fn left_indent(d: docling.xml.Dom, t: Tags, node: u32) -> i64 {
+    let ppr = d.child(node, t.ppr)
+    if ppr == docling.xml.NONE { return NO }
+    let ind = d.child(ppr, t.ind)
+    if ind == docling.xml.NONE { return NO }
+    if d.attr(ind, t.left) is .Some(v) {
+        let n = parse_int(v)
+        if n != NO { return n }
+    }
+    if d.attr(ind, t.start_attr) is .Some(v) { return parse_int(v) }
+    NO
+}
+
+priv fn Styles.resolve_chain(mut s: Styles, at: u64) {
+    let r = s.items[at]
+    let i = at
+    let font_open = true
+    let has_ilvl = false
+    for _ in 0..MAX_CHAIN {
+        let x = s.items[i]
+        if x.kind == NUMBERING { break }
+        if x.own_bold == ON { r.bold = true }
+        if r.vanish == UNSET { r.vanish = x.own_vanish }
+        if x.own_code { r.code = true }
+        if r.left == NO { r.left = x.own_left }
+        if !(r.listed && has_ilvl) {
+            if !r.listed && x.has_num {
+                r.listed = true
+                r.num = x.own_num
+            }
+            if !has_ilvl && x.has_ilvl {
+                has_ilvl = true
+                r.ilvl = x.own_ilvl
+            }
+        }
+        // The font of the default style says nothing about this one.
+        if i.to_u32() == s.default_paragraph { font_open = false }
+        if font_open && x.own_font != Font.Unset {
+            r.font = x.own_font
+            font_open = false
+        }
+        if x.base == NONE { break }
+        i = x.base.to_u64()
+    }
+    if r.listed && !has_ilvl { r.ilvl = 0 }
+    s.items[at] = r
+}
+
+priv fn Styles.resolve_label(mut s: Styles, d: docling.xml.Dom, t: Tags, nodes: [u32], at: u64) {
+    let r = s.items[at]
+    let id = d.attr(nodes[at], t.style_id) ?? ""
+    if id.len() == 0 {
+        r.label = plain_label("Normal", NO)
+        r.fixed = true
+        s.items[at] = r
+        return
+    }
+    let name = d.child_attr(nodes[at], t.name, t.val) ?? ""
+    let base_id: [u8] = ""
+    let base_name: [u8] = ""
+    if r.base != NONE {
+        let b = r.base.to_u64()
+        if s.items[b].kind == PARAGRAPH || s.items[b].kind == TABLE {
+            base_id = d.attr(nodes[b], t.style_id) ?? ""
+            base_name = d.child_attr(nodes[b], t.name, t.val) ?? ""
+        }
+    }
+    r.label = plain_label(id, NO)
+    let colon = std.bytes.find_byte(id, 0, id.len(), ':')
+    if colon < id.len() && std.bytes.find_byte(id, colon + 1, id.len(), ':') >= id.len() {
+        r.label = plain_label(id[0..colon], parse_int(id[colon + 1..]))
+        r.fixed = true
+    }
+    for x in [id, name, base_id, base_name] {
+        if !r.is_heading && lower_has(x, "heading") {
+            r.is_heading = true
+            r.heading_label = split_heading(x)
+        }
+        if lower_has(x, "title") { r.title_like = true }
+    }
+    for x in ["caption", "figure", "table", "label"] { if lower_has(name, x) { r.never_code = true } }
+    s.items[at] = r
+}

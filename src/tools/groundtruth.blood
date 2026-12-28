@@ -1,0 +1,105 @@
+/// Converts upstream's test inputs with the options upstream's tests use, for tests/compat/.
+///
+/// usage: groundtruth OUT_DIR (FORMAT INPUT NAME)...
+/// Writes OUT_DIR/FORMAT/NAME.{md,itxt,json,html,txt}.
+namespace docling.tools.groundtruth
+
+priv fn write(path: str, data: std.bytes.Bytes) needs { std.sys.Fs, std.sys.Stdio } {
+    try { std.sys.Fs.write(path, data.view_of().to_vec())? } catch {
+        std.sys.IoError { .. } => std.sys.Stdio.eprintln("cannot write $path"),
+    }
+}
+
+priv fn export(d: docling.doc.Doc, base: str, format: str, name: str) needs { std.sys.Fs, std.sys.Stdio } fails { docling.Error } {
+    let layers = if name == "powerpoint_comments.pptx" || name == "xlsx_comments.xlsx" { docling.doc.ALL_LAYERS }
+        else { docling.doc.BODY_ONLY }
+    let md = docling.markdown.Options {
+        compact_tables: true,
+        layers,
+        sheet_headings: format == "xlsx",
+        escape_html: format != "calendar" && format != "ebcdic",
+    }
+    write("${base}.md", docling.markdown.write(d, md)?)
+    write("${base}.html", docling.webpage.write(d, docling.webpage.Options { embed_images: format == "odf" })?)
+    write("${base}.txt", docling.markdown.write(d, docling.markdown.Options { plain: true })?)
+    let max: u64 = if format == "uspto" { 0 } else { 70 }
+    let itxt = docling.itxt.write(d, docling.itxt.Options { max_text: max })
+    write("${base}.itxt", if format == "jats" { without_footnote_space(itxt) } else { itxt })
+    write("${base}.json", docling.json.write(d, docling.json.Options { round: true })?)
+}
+
+/// Upstream's JATS test strips the space after an empty footnote.
+priv fn without_footnote_space(s: std.bytes.Bytes) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        let last = i + 1 == s.len() || s.byte(i + 1) == '\n'
+        if s.byte(i) == ' ' && last && i > 11 && std.bytes.eq(s.view_range(i - 11, i), ": footnote:") { continue }
+        out.push_byte(s.byte(i))
+    }
+    out
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc } {
+        let args = std.os.args()
+        let failed: u8 = 0
+        let i: u64 = 1
+        while i + 2 < args.len() {
+            let format = args[i]
+            let input = args[i + 1]
+            let name = args[i + 2]
+            i += 3
+            let base = "${args[0]}/$format/$name"
+            let data = std.sys.Fs.read(input) catch {
+                std.sys.IoError { .. } => {
+                    std.sys.Stdio.eprintln("cannot read $input")
+                    failed = 1
+                    continue
+                }
+            }
+            let read: std.Result<docling.doc.Doc, docling.Error> = if format == "ebcdic" {
+                let info = docling.Info { filename: docling.file_name(input).to_owned(), dir: std.path.parent(input) ?? "" }
+                let stem = info.stem()
+                let layout_path = "${info.dir}/$stem.layout.json"
+                let layout_data = std.sys.Fs.read(layout_path) catch {
+                    std.sys.IoError { .. } => {
+                        std.sys.Stdio.eprintln("cannot read $layout_path")
+                        failed = 1
+                        continue
+                    }
+                }
+                let r = try docling.ebcdic.convert_with_layout(data, layout_data, info, docling.ebcdic.Options {})
+                match r {
+                    .Ok(d) => {
+                        let doc = d
+                        let digest = std.crypto.sha256(data)
+                        let hash: u64 = 0
+                        for k in 24u64..32u64 { hash = (hash << 8) | digest[k].to_u64() }
+                        doc.set_hash(hash)
+                        std.Result.Ok(doc)
+                    },
+                    .Err(e) => std.Result.Err(e),
+                }
+            } else if name == "example_01_images.html" {
+                let info = docling.Info { filename: docling.file_name(input).to_owned(), dir: std.path.parent(input) ?? "" }
+                try docling.html.convert_with_images(data, info)
+            } else {
+                try docling.convert_path(data, input, docling.Format.from_name(format), docling.latex.pdf_renderer())
+            }
+            match read {
+                .Ok(d) => match try export(d, base, format, name) {
+                    .Ok(_) => {},
+                    .Err(e) => {
+                        std.sys.Stdio.eprintln("$format $name: $e")
+                        failed = 1
+                    },
+                },
+                .Err(e) => {
+                    std.sys.Stdio.eprintln("$format $name: $e")
+                    failed = 1
+                },
+            }
+        }
+        failed
+    }
+}

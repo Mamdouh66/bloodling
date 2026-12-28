@@ -1,0 +1,11 @@
+/// Docling in Blood: converts documents to a DoclingDocument and exports Markdown, HTML, JSON and text.
+Package {
+    name: "docling"
+    version: "0.1.0-beta.1"
+    src: "src"
+    entry: "docling.cli.main"
+    toolchain: "0.0.25"
+    caps: [.Fs, .Env, .Stdio, .Process, .Scheduler, .Clock]
+    ffi: Ffi {}
+    deps: [Dep { name: "html", source: .Blood }, Dep { name: "image", source: .Blood }, Dep { name: "yaml", source: .Blood }]
+}

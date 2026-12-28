@@ -1,0 +1,61 @@
+# Known differences from Docling
+
+Compared with docling-slim 2.159.2 and docling-core 2.110.0. What is missing altogether is in the
+[README](../README.md#what-is-missing).
+
+## Outputs that differ
+
+- **LaTeX, PDF figures.** Without the [PDFium helper](../tools/pdfium/README.md) such a figure is a picture without
+  image data. This is the only difference in Docling's own test files.
+- **LaTeX, damaged input.** A lone `$` in a macro argument, `\multicolumn` without its arguments, and a column
+  specification that is not closed can give other text.
+- **ODP, tables on slides.** Docling prints `-` for a list nested in an otherwise empty list item. Here it is left out.
+- **ODS, invalid merged cells.** A covered cell that belongs to no merged range gives an extra empty table.
+- **ODT, comments.** A comment inside a list in a table cell is attached to the list item. Docling puts it at the end of
+  the document.
+- **PPTX.** A placeholder without an index that is not in a group gets its position from the layout. Docling uses the
+  whole slide. This only shows in the JSON.
+- **Pictures.** PNG data has the same pixels but other bytes. ICO, JPEG 2000, WMF and EMF pictures become a
+  placeholder, and so do rarer kinds of TIFF (tiles, 16 bits, CMYK, JPEG inside). EXIF rotation is not applied.
+- **XLSX, charts.** A chart that openpyxl cannot read, for example one with a reference to an external file but no id,
+  is missing in Docling's output. Here it is kept.
+- **DOCX.** List and heading levels stop at 64. A list number over one million is written in digits, whatever its format.
+- **Text encodings.** Docling guesses the encoding of a page that is not UTF-8 and declares none, or a wrong one, from
+  how often characters occur. Here such a page is read as Windows-1252, or as damaged UTF-8 if that does not fit.
+- **ODF, old files.** Some files of early OpenOffice versions use `http://www.w3.org/2000/svg` as a namespace. Docling
+  leaves out such a chart, and refuses a text document with it. Here both are read.
+
+## Inputs that only one of the two reads
+
+- Docling refuses some files that this program converts: notes in ODP slides, ODS cells with invalid dates or
+  durations, PowerPoint placeholders of an unknown type, empty `.tex` files.
+- Docling's `convert` also refuses EPUB and ODP files that it takes for an archive with several documents, for example
+  an EPUB without a `mimetype` entry at the start. This program converts them.
+- This program refuses more than 1,000 nested HTML elements, more than 200 nested Markdown blocks, spans that ask for
+  more than a million extra table cells, documents with over 4 GiB of text, and files over 2 GiB.
+- This program refuses spreadsheets with cells outside Excel's limits (row 1,048,576, column XFD) and workbooks in the
+  format of the Excel 2007 beta. Docling reads the first and gives an empty document for the second.
+- An output over 1 GiB is an error unless `--max-output` allows more.
+
+## Memory on very large text
+
+A document takes about 100 to 200 bytes for each paragraph or piece of formatted text, besides the text itself. A 6.5 MB
+AsciiDoc file with 320,000 short paragraphs of nine formatted pieces each, exported to Markdown, JSON and HTML, needed
+2.2 GB.
+
+A run over many files keeps a list of them, about 0.9 kB for each: 580 MB for 688,000 files.
+
+## Names of output files
+
+If two inputs would write the same file, both keep their extension: `a.docx` and `a.html` become `a.docx.md` and
+`a.html.md`. If that is not enough, they get a number. Docling overwrites the first file. Names that differ only in case
+count as the same, on every system, because they are one file on most Macs.
+
+An output never replaces any of the input files, also not through a link. Such a file is an error, and the others are
+converted. This includes files that `--from` leaves out of a folder. So a second run of
+`bloodling docs --from docx --output docs` refuses to replace the results of the first: use another output folder.
+
+## Standard output
+
+`--output -` does not exist in Docling. A single output is printed as it is. If there are several, each ends with a line
+end. A JSON document that turns out to be over the size limit breaks off, with an error and exit code 1.

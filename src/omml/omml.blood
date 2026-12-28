@@ -1,0 +1,457 @@
+/// Office math (OMML) to LaTeX: a port of `docling/backend/docx/latex/omml.py`.
+namespace docling.omml
+
+/// A character and what to write for it.
+struct Named { c: u32, to: str }
+
+/// Function application copies its argument to every `{fe}` in the name of the function. Past this size it
+/// copies it once, so that nested functions cannot fill the memory.
+const MAX_REPEATED: u64 = 1 << 20
+
+/// The names that `push_latex` compares with.
+@derive(Copy)
+pub struct Tags {
+    r: u32, t: u32, val: u32, brk: u32, box_: u32, num: u32, den: u32, deg: u32, e: u32,
+    acc: u32, acc_pr: u32, bar: u32, bar_pr: u32, d: u32, d_pr: u32, ssub: u32, ssup: u32, ssubsup: u32, sub: u32, sup: u32,
+    f: u32, f_pr: u32, func: u32, fname: u32, group: u32, group_pr: u32, rad: u32, eqarr: u32, limlow: u32, limupp: u32, lim: u32,
+    m: u32, mr: u32, nary: u32, nary_pr: u32,
+    chr: u32, pos: u32, beg: u32, end: u32, sep: u32, kind: u32,
+}
+
+pub fn Tags.new(mut n: docling.xml.Names) -> Tags {
+    Tags {
+        r: n.id("m:r"), t: n.id("m:t"), val: n.id("m:val"), brk: n.id("m:brk"), box_: n.id("m:box"), num: n.id("m:num"),
+        den: n.id("m:den"), deg: n.id("m:deg"), e: n.id("m:e"), acc: n.id("m:acc"), acc_pr: n.id("m:accPr"), bar: n.id("m:bar"),
+        bar_pr: n.id("m:barPr"), d: n.id("m:d"), d_pr: n.id("m:dPr"), ssub: n.id("m:sSub"), ssup: n.id("m:sSup"),
+        ssubsup: n.id("m:sSubSup"), sub: n.id("m:sub"), sup: n.id("m:sup"), f: n.id("m:f"), f_pr: n.id("m:fPr"),
+        func: n.id("m:func"), fname: n.id("m:fName"), group: n.id("m:groupChr"), group_pr: n.id("m:groupChrPr"), rad: n.id("m:rad"),
+        eqarr: n.id("m:eqArr"), limlow: n.id("m:limLow"), limupp: n.id("m:limUpp"), lim: n.id("m:lim"), m: n.id("m:m"),
+        mr: n.id("m:mr"), nary: n.id("m:nary"), nary_pr: n.id("m:naryPr"), chr: n.id("m:chr"), pos: n.id("m:pos"),
+        beg: n.id("m:begChr"), end: n.id("m:endChr"), sep: n.id("m:sepChr"), kind: n.id("m:type"),
+    }
+}
+
+/// Append the LaTeX for the `m:oMath` element `node`.
+pub fn push_latex(mut out: std.bytes.Bytes, d: docling.xml.Dom, names: docling.xml.Names, t: Tags, node: u32) {
+    let all = std.bytes.Bytes.new()
+    push_children(mut all, d, names, t, node)
+    let s = all.view_of()
+    let i: u64 = 0
+    while i < s.len() {
+        out.push_byte(s[i])
+        i += if s[i] == ' ' && i + 1 < s.len() && s[i + 1] == ' ' { 2u64 } else { 1u64 }
+    }
+}
+
+priv fn push_children(mut out: std.bytes.Bytes, d: docling.xml.Dom, n: docling.xml.Names, t: Tags, node: u32) {
+    let i = d.first(node)
+    while i != docling.xml.NONE {
+        push_value(mut out, d, n, t, i)
+        i = d.next(i)
+    }
+}
+
+/// The children of `node` with one name, with `between` between them.
+priv fn push_joined(mut out: std.bytes.Bytes, d: docling.xml.Dom, n: docling.xml.Names, t: Tags, node: u32, name: u32, between: [u8]) {
+    let i = d.child(node, name)
+    let first = true
+    while i != docling.xml.NONE {
+        if !first { out.push_bytes(between) }
+        first = false
+        push_value(mut out, d, n, t, i)
+        i = d.next_named(i, name)
+    }
+}
+
+/// The last child with a name; upstream keeps that one.
+priv fn last(d: docling.xml.Dom, node: u32, name: u32) -> u32 {
+    let found = docling.xml.NONE
+    let i = d.child(node, name)
+    while i != docling.xml.NONE {
+        found = i
+        i = d.next_named(i, name)
+    }
+    found
+}
+
+/// The last child with a name, or `missing` if there is none.
+priv fn push_last(mut out: std.bytes.Bytes, d: docling.xml.Dom, n: docling.xml.Names, t: Tags, node: u32, name: u32, missing: str) {
+    let i = last(d, node, name)
+    if i == docling.xml.NONE { out.push_str(missing) } else { push_value(mut out, d, n, t, i) }
+}
+
+/// The value of a property, such as `m:chr` in `m:accPr`.
+priv fn property(d: docling.xml.Dom, t: Tags, node: u32, pr: u32, name: u32) -> Option<[u8]> {
+    let p = last(d, node, pr)
+    if p == docling.xml.NONE { return .None }
+    let i = last(d, p, name)
+    if i == docling.xml.NONE { return .None }
+    d.attr(i, t.val)
+}
+
+/// The text of a properties element is one line break for each `m:brk`.
+priv fn push_breaks(mut out: std.bytes.Bytes, d: docling.xml.Dom, t: Tags, node: u32) {
+    if node == docling.xml.NONE { return }
+    let i = d.child(node, t.brk)
+    while i != docling.xml.NONE {
+        out.push_str("\\\\")
+        i = d.next_named(i, t.brk)
+    }
+}
+
+priv fn push_value(mut out: std.bytes.Bytes, d: docling.xml.Dom, names: docling.xml.Names, t: Tags, node: u32) {
+    let n = d.name(node)
+    if n == docling.xml.TEXT { return }
+    if n == t.r { push_run(mut out, d, t, node); return }
+    if n == t.e || n == t.num || n == t.den || n == t.deg || n == t.box_ { push_children(mut out, d, names, t, node); return }
+    if n == t.ssub || n == t.ssup || n == t.ssubsup {
+        push_base(mut out, d, names, t, node)
+        if n != t.ssup { push_last(mut out, d, names, t, node, t.sub, "_{}") }
+        if n != t.ssub { push_last(mut out, d, names, t, node, t.sup, "^{}") }
+        return
+    }
+    if n == t.sub || n == t.sup {
+        out.push_str(if n == t.sub { "_{" } else { "^{" })
+        push_children(mut out, d, names, t, node)
+        out.push_byte('}')
+        return
+    }
+    if n == t.f { push_fraction(mut out, d, names, t, node); return }
+    if n == t.d { push_delimited(mut out, d, names, t, node); return }
+    if n == t.rad {
+        let deg = std.bytes.Bytes.new()
+        push_last(mut deg, d, names, t, node, t.deg, "")
+        out.push_str("\\sqrt")
+        if deg.len() > 0 {
+            out.push_byte('[')
+            out.push_bytes(deg)
+            out.push_byte(']')
+        }
+        out.push_byte('{')
+        push_last(mut out, d, names, t, node, t.e, "None")
+        out.push_byte('}')
+        return
+    }
+    if n == t.nary {
+        let i = d.first(node)
+        let sign: Option<u32> = .None
+        while i != docling.xml.NONE {
+            if d.name(i) == t.nary_pr { sign = .Some(i) }
+            i = d.next(i)
+        }
+        if sign.is_some() {
+            let key = property(d, t, node, t.nary_pr, t.chr)
+            match key { .Some(c) => push_named(mut out, OPERATORS, c), .None => out.push_str("\\int") }
+        }
+        i = d.first(node)
+        while i != docling.xml.NONE {
+            if d.name(i) != t.nary_pr { push_value(mut out, d, names, t, i) }
+            i = d.next(i)
+        }
+        return
+    }
+    if n == t.func { push_function(mut out, d, names, t, node); return }
+    if n == t.fname { push_function_name(mut out, d, names, t, node); return }
+    if n == t.acc {
+        push_around(mut out, d, names, t, node, property(d, t, node, t.acc_pr, t.chr), "\\hat{%s}")
+        return
+    }
+    if n == t.group {
+        push_breaks(mut out, d, t, last(d, node, t.group_pr))
+        push_around(mut out, d, names, t, node, property(d, t, node, t.group_pr, t.chr), "\\underbrace{%s}")
+        return
+    }
+    if n == t.bar {
+        push_breaks(mut out, d, t, last(d, node, t.bar_pr))
+        let top: [u8] = "top"
+        let key = property(d, t, node, t.bar_pr, t.pos).unwrap_or(top)
+        if std.bytes.eq(key, "top") || std.bytes.eq(key, "bot") {
+            out.push_str(if key[0] == 't' { "\\overline{" } else { "\\underline{" })
+            push_last(mut out, d, names, t, node, t.e, "")
+            out.push_byte('}')
+        } else {
+            out.push_bytes(key)
+        }
+        return
+    }
+    if n == t.eqarr { push_joined(mut out, d, names, t, node, t.e, "\\\\"); return }
+    if n == t.mr { push_joined(mut out, d, names, t, node, t.e, "&"); return }
+    if n == t.m {
+        out.push_str("\\begin{matrix}")
+        push_joined(mut out, d, names, t, node, t.mr, "\\\\")
+        out.push_str("\\end{matrix}")
+        return
+    }
+    if n == t.limlow { push_lower_limit(mut out, d, names, t, node); return }
+    if n == t.limupp {
+        out.push_str("\\overset{")
+        push_last(mut out, d, names, t, node, t.lim, "None")
+        out.push_str("}{")
+        push_last(mut out, d, names, t, node, t.e, "None")
+        out.push_byte('}')
+        return
+    }
+    if n == t.lim { push_limit(mut out, d, names, t, node); return }
+    if d.child(node, t.brk) != docling.xml.NONE && names.text(n).starts_with("m:") && names.text(n).ends_with("Pr") {
+        push_breaks(mut out, d, t, node)
+    }
+}
+
+/// What `table` has for the text `key`, or `key` itself.
+priv fn push_named(mut out: std.bytes.Bytes, table: [Named], key: [u8]) {
+    let k = find_named(table, key)
+    if k < table.len() { out.push_str(table[k].to) } else { out.push_bytes(key) }
+}
+
+/// The place of the one-character text `key` in `table`, or its length.
+priv fn find_named(table: [Named], key: [u8]) -> u64 {
+    if key.len() == 0 || docling.text.char_len(key, 0) != key.len() { return table.len() }
+    let c = docling.text.char_at(key, 0)
+    let low: u64 = 0
+    let high = table.len()
+    while low < high {
+        let mid = (low + high) / 2
+        if table[mid].c < c { low = mid + 1 } else { high = mid }
+    }
+    if low < table.len() && table[low].c == c { low } else { table.len() }
+}
+
+/// An accent or a bracket over or under `m:e`. An unknown one replaces the text, as upstream does.
+priv fn push_around(mut out: std.bytes.Bytes, d: docling.xml.Dom, names: docling.xml.Names, t: Tags, node: u32, key: Option<[u8]>, default: str) {
+    let form: [u8] = default
+    match key {
+        .Some(c) => {
+            let k = find_named(ACCENTS, c)
+            if k == ACCENTS.len() { out.push_bytes(c); return }
+            let found: [u8] = ACCENTS[k].to
+            form = found
+        }
+        .None => {}
+    }
+    // Every form is `\name{%s}`.
+    out.push_bytes(form[0..form.len() - 3])
+    push_last(mut out, d, names, t, node, t.e, "")
+    out.push_byte('}')
+}
+
+priv fn has(s: [u8], what: [u8]) -> bool { docling.text.find(s, 0, what) < s.len() }
+
+/// The base of a script, in braces if it holds a fraction or a root.
+priv fn push_base(mut out: std.bytes.Bytes, d: docling.xml.Dom, names: docling.xml.Names, t: Tags, node: u32) {
+    let e = last(d, node, t.e)
+    if e == docling.xml.NONE { return }
+    let base = std.bytes.Bytes.new()
+    push_children(mut base, d, names, t, e)
+    let s = base.view_range(0, docling.text.strip_end(base))
+    let group = has(s, "\\frac") || has(s, "\\sqrt")
+    if group { out.push_byte('{') }
+    out.push_bytes(s)
+    if group { out.push_byte('}') }
+}
+
+priv fn push_fraction(mut out: std.bytes.Bytes, d: docling.xml.Dom, names: docling.xml.Names, t: Tags, node: u32) {
+    push_breaks(mut out, d, t, last(d, node, t.f_pr))
+    let bar: [u8] = "bar"
+    let kind = property(d, t, node, t.f_pr, t.kind).unwrap_or(bar)
+    let form: (str, str, str) = if std.bytes.eq(kind, "bar") { ("\\frac{", "}{", "}") }
+        else if std.bytes.eq(kind, "skw") { ("^{", "}/_{", "}") }
+        else if std.bytes.eq(kind, "noBar") { ("\\genfrac{}{}{0pt}{}{", "}{", "}") }
+        else if std.bytes.eq(kind, "lin") { ("{", "}/{", "}") }
+        else { ("", "", "") }
+    if form.0.len() == 0 { out.push_bytes(kind); return }
+    out.push_str(form.0)
+    push_last(mut out, d, names, t, node, t.num, "None")
+    out.push_str(form.1)
+    push_last(mut out, d, names, t, node, t.den, "None")
+    out.push_str(form.2)
+}
+
+/// A delimiter as LaTeX, escaped.
+priv fn push_delimiter(mut out: std.bytes.Bytes, key: Option<[u8]>, default: str, null: str) {
+    let c = match key { .Some(c) => c, .None => { out.push_str(default); return } }
+    if c.len() == 0 { out.push_str(null); return }
+    let k = find_named(DELIMITERS, c)
+    if k < DELIMITERS.len() { push_escaped(mut out, DELIMITERS[k].to, false, false) } else { push_escaped(mut out, c, false, false) }
+}
+
+priv fn push_delimited(mut out: std.bytes.Bytes, d: docling.xml.Dom, names: docling.xml.Names, t: Tags, node: u32) {
+    push_breaks(mut out, d, t, last(d, node, t.d_pr))
+    out.push_str("\\left")
+    push_delimiter(mut out, property(d, t, node, t.d_pr, t.beg), "(", ".")
+    let between = std.bytes.Bytes.new()
+    push_delimiter(mut between, property(d, t, node, t.d_pr, t.sep), "|", "")
+    push_joined(mut out, d, names, t, node, t.e, between)
+    out.push_str("\\right")
+    push_delimiter(mut out, property(d, t, node, t.d_pr, t.end), ")", ".")
+}
+
+priv const FUNCTIONS: [str; 30] = [
+    "sin", "cos", "tan", "arcsin", "arccos", "arctan", "arccot", "sinh", "cosh", "tanh", "coth", "sec", "csc", "mod", "max",
+    "min", "log", "ln", "exp", "det", "gcd", "deg", "hom", "ker", "dim", "arg", "inf", "sup", "lim", "Pr",
+]
+
+/// The name of a function, with `{fe}` where the argument goes.
+priv fn push_function_name(mut out: std.bytes.Bytes, d: docling.xml.Dom, names: docling.xml.Names, t: Tags, node: u32) {
+    let from = out.len()
+    let i = d.first(node)
+    while i != docling.xml.NONE {
+        let at = out.len()
+        push_value(mut out, d, names, t, i)
+        if d.name(i) == t.r {
+            for f in FUNCTIONS {
+                if std.bytes.eq(out.view_range(at, out.len()), f) {
+                    out.truncate(at)
+                    out.push_byte('\\')
+                    out.push_str(f)
+                    out.push_str(if std.bytes.eq(f, "mod") { " {fe}" } else { "({fe})" })
+                    break
+                }
+            }
+        }
+        i = d.next(i)
+    }
+    if !has(out.view_range(from, out.len()), "{fe}") { out.push_str("{fe}") }
+}
+
+priv fn push_function(mut out: std.bytes.Bytes, d: docling.xml.Dom, names: docling.xml.Names, t: Tags, node: u32) {
+    let f = last(d, node, t.fname)
+    if f == docling.xml.NONE { return }
+    let name = std.bytes.Bytes.new()
+    push_function_name(mut name, d, names, t, f)
+    let argument = std.bytes.Bytes.new()
+    push_last(mut argument, d, names, t, node, t.e, "")
+    let from: u64 = 0
+    let from_len = out.len()
+    while true {
+        let at = docling.text.find(name, from, "{fe}")
+        out.push_bytes(name.view_range(from, at))
+        if at >= name.len() { return }
+        if from == 0 || out.len() - from_len < MAX_REPEATED { out.push_bytes(argument) }
+        from = at + 4
+    }
+}
+
+priv fn push_lower_limit(mut out: std.bytes.Bytes, d: docling.xml.Dom, names: docling.xml.Names, t: Tags, node: u32) {
+    let base = std.bytes.Bytes.new()
+    push_last(mut base, d, names, t, node, t.e, "")
+    if std.bytes.eq(base, "lim") || std.bytes.eq(base, "max") || std.bytes.eq(base, "min") {
+        out.push_byte('\\')
+        out.push_bytes(base)
+    } else if std.bytes.eq(base, "argmax") || std.bytes.eq(base, "argmin") {
+        out.push_str("\\operatorname{")
+        out.push_bytes(base)
+        out.push_byte('}')
+    } else {
+        out.push_bytes(base)
+    }
+    out.push_str("_{")
+    push_last(mut out, d, names, t, node, t.lim, "")
+    out.push_byte('}')
+}
+
+/// The text of a limit. A limit without any math in it is prose, and its spaces are kept.
+priv fn push_limit(mut out: std.bytes.Bytes, d: docling.xml.Dom, names: docling.xml.Names, t: Tags, node: u32) {
+    let raw = std.bytes.Bytes.new()
+    push_children(mut raw, d, names, t, node)
+    let text = std.bytes.Bytes.new()
+    let from: u64 = 0
+    while from < raw.len() {
+        let at = docling.text.find(raw, from, "\\rightarrow")
+        text.push_bytes(raw.view_range(from, at))
+        if at < raw.len() { text.push_str("\\to") }
+        from = at + 11
+    }
+    let end = docling.text.strip_end(text)
+    if end >= 2 && text.byte(end - 1) == '\\' && text.byte(end - 2) == '\\' {
+        end = docling.text.strip_end(text.view_range(0, end - 2))
+    }
+    let s = text.view_range(0, end)
+    let math = false
+    for b in s {
+        if b == '\\' || b == '<' || b == '>' || b == '=' || b == '+' || b == '*' || b == '/' || b == '^' || b == '_' || b == '{' || b == '}' {
+            math = true
+            break
+        }
+    }
+    for b in s {
+        if b == ' ' && !math { out.push_byte('\\') }
+        out.push_byte(b)
+    }
+}
+
+priv fn is_special(b: u8) -> bool {
+    b == '{' || b == '}' || b == '_' || b == '^' || b == '#' || b == '&' || b == '$' || b == '%' || b == '~'
+}
+
+/// Append `s` with a backslash before each character that LaTeX treats specially, unless it has one. Braces
+/// that are `plain` lose their backslash instead.
+priv fn push_escaped(mut out: std.bytes.Bytes, s: [u8], plain_open: bool, plain_close: bool) {
+    let i: u64 = 0
+    let before: u8 = 0
+    while i < s.len() {
+        let b = s[i]
+        // Two backslashes become one.
+        i += if b == '\\' && i + 1 < s.len() && s[i + 1] == '\\' { 2u64 } else { 1u64 }
+        if (b == '{' && plain_open) || (b == '}' && plain_close) {
+            if before == '\\' { out.truncate(out.len() - 1) }
+        } else if before != '\\' && is_special(b) {
+            out.push_byte('\\')
+        }
+        out.push_byte(b)
+        before = b
+    }
+}
+
+/// Where a character is in `CODES`, or its length.
+priv fn find_code(c: u32) -> u64 {
+    let low: u64 = 0
+    let high = CODES.len()
+    while low < high {
+        let mid = (low + high) / 2
+        if CODES[mid] < c { low = mid + 1 } else { high = mid }
+    }
+    if low < CODES.len() && CODES[low] == c { low } else { CODES.len() }
+}
+
+/// Append the LaTeX that is at `place` in `TEXT`.
+priv fn push_place(mut out: std.bytes.Bytes, place: u32) {
+    let len = (place & 63).to_u64()
+    let at = ((place & 0x7FFF_FFFF) >> 6).to_u64()
+    out.push_bytes(TEXT[at..at + len])
+}
+
+priv fn push_run(mut out: std.bytes.Bytes, d: docling.xml.Dom, t: Tags, node: u32) {
+    let text = d.child(node, t.t)
+    if text == docling.xml.NONE { return }
+    let s = d.head_text(text)
+    let open = false
+    let close = false
+    for b in s {
+        open = open || b == '{'
+        close = close || b == '}'
+    }
+    let group = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < s.len() {
+        let len = docling.text.char_len(s, i)
+        // Letters and digits have no entry.
+        let b = s[i]
+        if (b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == ' ' {
+            group.push_byte(b)
+            i += 1
+            continue
+        }
+        let k = find_code(docling.text.char_at(s, i))
+        if k == CODES.len() {
+            group.push_bytes(s[i..i + len])
+        } else if PLACES[k] < 0x8000_0000 {
+            push_place(mut group, PLACES[k])
+        } else {
+            push_escaped(mut out, group, !open, !close)
+            group.clear()
+            push_place(mut out, PLACES[k])
+        }
+        i += len
+    }
+    push_escaped(mut out, group, !open, !close)
+}

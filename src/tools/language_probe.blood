@@ -1,0 +1,21 @@
+/// Prints the detected language of each case in a file; a zero byte separates the cases.
+/// `tests/compat/language.py` compares the result with upstream.
+namespace docling.tools.language_probe
+
+pub fn main() fails { std.sys.IoError } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() < 1 { return }
+        let data = std.sys.Fs.read(args[0])?
+        let out = std.bytes.Bytes.new()
+        let from: u64 = 0
+        for i in 0..data.len() {
+            if data[i] == 0 {
+                out.push_str(docling.language.detect(data.view_of()[from..i], ""))
+                out.push_byte('\n')
+                from = i + 1
+            }
+        }
+        std.sys.Stdio.write_out(out.into_str() ?? "")?
+    }
+}

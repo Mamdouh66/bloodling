@@ -1,0 +1,53 @@
+namespace docling.xlsx
+
+priv fn display(raw: [u8], format: [u8]) -> str {
+    let fmt = style(format)
+    let value = std.num.parse_f64_bytes(raw) ?? 0.0
+    let out = std.bytes.Bytes.new()
+    if fmt.elapsed {
+        elapsed_text(mut out, std.f64.round_ties_even(value * 86400000.0).to_i64(), format)
+    } else if fmt.date {
+        let .Some(dt) = serial(value, false) else { return "#VALUE!" }
+        date_text(mut out, dt, format)
+    } else {
+        formatted(mut out, raw, value, fmt)
+    }
+    out.into_str() ?? ""
+}
+
+test "Excel number formats, half-up rounding and unsupported sections" {
+    assert display("1234.565", "\"$$\"#,##0.00") == "$$1,234.57"
+    assert display("-0.125", builtin(9)) == "-13%"
+    assert display("1234.5", "[$$₹-4009] #,##0.00") == "₹ 1,234.50"
+    assert display("0", builtin(44)) == "$$ -"
+    assert display("-1234.5", builtin(44)) == "$$ (1,234.50)"
+    assert display("1.5", "\"kg\"\\ 0.00\\ ") == "kg 1.50"
+    assert display("-3", "0\" left\";0\" over\"") == "3 over"
+    assert display("12.5", "\"$$\"0.##") == "12.5"
+    assert display("4.5", "0.0\"%\"") == "4.5%"
+    assert display("1e-5", "0.00%") == "0.00%"
+    assert display("0.01", "0.00\\\u{a0}%") == "0.01"
+}
+
+test "Excel serial dates and elapsed time" {
+    assert display("59", builtin(14)) == "1900-02-28"
+    assert display("60", builtin(14)) == "1900-02-28"
+    assert display("61", builtin(14)) == "1900-03-01"
+    assert display("45689", "mmm-yy") == "Feb-25"
+    assert display("0.5625", "h:mm AM/PM") == "1:30 PM"
+    assert display("1.1041666666666667", "[h]:mm:ss") == "26:30:00"
+    assert display("0.04166087962962963", "[h]:mm:ss") == "1:00:00"
+    assert display("-0.041666666666666664", "[h]:mm:ss") == "-1 day, 23:00:00"
+}
+
+test "whole numbers print like Python's, and a time has the month name of its base date" {
+    let doc = docling.doc.Doc.new("x")
+    for (raw, want) in [("-0", "0"), ("+7", "7"), ("-007", "-7")] {
+        let v = number(mut doc, raw, Style {}, false)?
+        assert std.bytes.eq(doc.get(v.text), want)
+        let same = number(mut doc, raw, style("0.00"), false)?
+        let plain = number(mut doc, want, style("0.00"), false)?
+        assert std.bytes.eq(doc.get(same.text), doc.get(plain.text))
+    }
+    assert display("0.5", "mmm") == "Jan" && display("0.5", "mmmm") == "January"
+}

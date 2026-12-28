@@ -1,0 +1,133 @@
+/// Text helpers with Python's rules: code points instead of bytes, and Unicode whitespace.
+namespace docling.text
+
+/// The byte length of the character that starts at `i`, for valid UTF-8.
+@inline
+pub fn char_len(s: [u8], i: u64) -> u64 {
+    let b = s[i]
+    if b < 0x80 { return 1 }
+    if b < 0xE0 { return 2 }
+    if b < 0xF0 { return 3 }
+    4
+}
+
+/// The code point at `i` of valid UTF-8, or U+FFFD if the slice ends inside a character.
+pub fn char_at(s: [u8], i: u64) -> u32 {
+    let b = s[i].to_u32()
+    if b < 0x80 { return b }
+    let n = char_len(s, i)
+    if i + n > s.len() { return 0xFFFD }
+    if n == 2 { return ((b & 0x1F) << 6) | (s[i + 1].to_u32() & 0x3F) }
+    if n == 3 {
+        return ((b & 0x0F) << 12) | ((s[i + 1].to_u32() & 0x3F) << 6) | (s[i + 2].to_u32() & 0x3F)
+    }
+    ((b & 0x07) << 18) | ((s[i + 1].to_u32() & 0x3F) << 12) | ((s[i + 2].to_u32() & 0x3F) << 6)
+        | (s[i + 3].to_u32() & 0x3F)
+}
+
+/// Python's `len`: the number of code points.
+pub fn count_chars(s: [u8]) -> u64 {
+    let n: u64 = 0
+    let i: u64 = 0
+    while i + 16 <= s.len() {
+        // Continuation bytes are 0x80..=0xBF, which are the signed values below -64.
+        let v = std.simd.u8x16.load(s, i)
+        let cont = (v & std.simd.u8x16.splat(0xC0)) == std.simd.u8x16.splat(0x80)
+        n += 16 - cont.bitmask().popcount().to_u64()
+        i += 16
+    }
+    while i < s.len() {
+        if (s[i] & 0xC0) != 0x80 { n += 1 }
+        i += 1
+    }
+    n
+}
+
+/// The byte offset of the `n`th code point, or the length if there are fewer.
+pub fn char_offset(s: [u8], n: u64) -> u64 {
+    let i: u64 = 0
+    let left = n
+    while left > 0 && i < s.len() {
+        i += char_len(s, i)
+        left -= 1
+    }
+    std.num.min(i, s.len())
+}
+
+/// Python's `str.isspace` for one code point.
+pub fn is_space(c: u32) -> bool {
+    if c < 0x80 { return c == 32 || (c >= 9 && c <= 13) || (c >= 0x1C && c <= 0x1F) }
+    c == 0x85 || c == 0xA0 || c == 0x1680 || (c >= 0x2000 && c <= 0x200A) || c == 0x2028 || c == 0x2029
+        || c == 0x202F || c == 0x205F || c == 0x3000
+}
+
+/// Where Python's `lstrip` would start.
+pub fn strip_start(s: [u8]) -> u64 {
+    let i: u64 = 0
+    while i < s.len() {
+        if !is_space(char_at(s, i)) { return i }
+        i += char_len(s, i)
+    }
+    s.len()
+}
+
+/// Where Python's `rstrip` would end.
+pub fn strip_end(s: [u8]) -> u64 {
+    let e = s.len()
+    while e > 0 {
+        let i = e - 1
+        while i > 0 && (s[i] & 0xC0) == 0x80 { i -= 1 }
+        if !is_space(char_at(s, i)) { return e }
+        e = i
+    }
+    0
+}
+
+/// Python's `strip`.
+pub fn strip(s: [u8]) -> [u8] from { s } {
+    let a = strip_start(s)
+    if a == s.len() { return s[0..0] }
+    s[a..strip_end(s)]
+}
+
+/// Append `x` the way Python's `repr` writes a float: shortest digits, always with a point or exponent.
+pub fn push_float(mut out: std.bytes.Bytes, x: f64) {
+    if x == x.trunc() && x < 1e16 && x > -1e16 {
+        out.push_i64(x.to_i64())
+        out.push_str(".0")
+        return
+    }
+    let s = ""
+    std.text.push_f64_shortest(mut s, x)
+    out.push_str(s)
+}
+
+/// Round to two decimals, as `coord_precision=2` does.
+pub fn round2(x: f64) -> f64 { (x * 100.0).round() / 100.0 }
+
+/// Where `what` first occurs at or after `from`, or the length of `s`.
+pub fn find(s: [u8], from: u64, what: [u8]) -> u64 {
+    if what.len() == 0 || s.len() < what.len() { return s.len() }
+    let i = from
+    let last = s.len() - what.len()
+    while i <= last {
+        i = std.bytes.find_byte(s, i, s.len(), what[0])
+        if i > last { return s.len() }
+        if s[i..i + what.len()] == what { return i }
+        i += 1
+    }
+    s.len()
+}
+
+/// The end of a line, as Python's `str.splitlines` finds it, and the start of the next one.
+pub fn line_end(s: [u8], from: u64) -> (u64, u64) {
+    for i in from..s.len() {
+        let b = s[i]
+        if b >= 0x20 && b < 0xC2 { continue }
+        if b == '\r' && i + 1 < s.len() && s[i + 1] == '\n' { return (i, i + 2) }
+        if (b >= 0x0A && b <= 0x0D) || (b >= 0x1C && b <= 0x1E) { return (i, i + 1) }
+        if b == 0xC2 && i + 1 < s.len() && s[i + 1] == 0x85 { return (i, i + 2) }
+        if b == 0xE2 && i + 2 < s.len() && s[i + 1] == 0x80 && (s[i + 2] == 0xA8 || s[i + 2] == 0xA9) { return (i, i + 3) }
+    }
+    (s.len(), s.len())
+}

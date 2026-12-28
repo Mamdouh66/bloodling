@@ -1,0 +1,151 @@
+/// Pictures inside documents. Upstream decodes every picture and writes it again as PNG. Here the
+/// original bytes are kept, and only an export that embeds pictures converts the ones that are not PNG.
+namespace docling.image
+
+/// Upstream's default resolution for pictures from office files.
+pub const DPI: u32 = 72
+
+priv fn caps() -> image.Caps { image.Caps { max_pixels: image.MAX_RASTER_PIXELS } }
+
+/// Width and height of an image file, or `None` if it is broken or of a format that is not supported
+/// (PNG, JPEG, GIF, WebP, BMP and common kinds of TIFF are).
+pub fn size(bytes: [u8]) -> Option<(u32, u32)> {
+    if is_tiff(bytes) {
+        let t = tiff_info(bytes) ?? return .None
+        return .Some((t.w.to_u32(), t.h.to_u32()))
+    }
+    if bytes.starts_with(b"\x89PNG") && !png_head_valid(bytes) { return .None }
+    let h = image.probe(bytes, caps()) ?? return .None
+    if h.w == 0 || h.h == 0 { return .None }
+    .Some((h.w, h.h))
+}
+
+/// Whether the chunks of a PNG file in front of the pixels have the right checksums. Upstream drops a picture where one
+/// of them is wrong, also in a chunk that has nothing to do with the pixels.
+priv fn png_head_valid(s: [u8]) -> bool {
+    let i: u64 = 8
+    while i + 12 <= s.len() {
+        let size = std.bytes.load_u32_be(s, i).to_u64()
+        let kind = s[i + 4..i + 8]
+        if std.bytes.eq(kind, "IDAT") || std.bytes.eq(kind, "IEND") { return true }
+        if size > s.len() - i - 12 { return false }
+        if std.hash.crc32(s[i + 4..i + 8 + size]) != std.bytes.load_u32_be(s, i + 8 + size) { return false }
+        i += 12 + size
+    }
+    true
+}
+
+/// Where the picture in a PNG file ends. Some programs leave bytes behind it, which upstream ignores.
+priv fn png_end(s: [u8]) -> u64 {
+    if !s.starts_with(b"\x89PNG") { return s.len() }
+    let i: u64 = 8
+    while i + 12 <= s.len() {
+        let size = std.bytes.load_u32_be(s, i).to_u64()
+        if size > s.len() - i - 12 { break }
+        i += 12 + size
+        if std.bytes.eq(s[i - 8 - size..i - 4 - size], "IEND") { return i }
+    }
+    s.len()
+}
+
+/// The pixels of an image file, or `None` if it is broken or not supported.
+priv fn decode(bytes: [u8]) -> Option<image.Image> {
+    if is_tiff(bytes) { return tiff_decode(bytes) }
+    match try image.decode(bytes[..png_end(bytes)], caps()) { .Ok(x) => .Some(x), .Err(_) => .None }
+}
+
+/// Whether the pixels can be read, which a valid header alone does not tell. Decoding is slow, so files that cannot be
+/// cut or damaged are taken as they are: a PNG file where all checksums are right, and a JPEG file with an end, because
+/// the library that upstream uses reads over damage inside of one.
+pub fn readable(bytes: [u8]) -> bool {
+    if bytes.starts_with(b"\x89PNG") && image.probe(bytes, caps()).is_some() && png_intact(bytes) { return true }
+    if bytes.starts_with(b"\xff\xd8\xff") && image.probe(bytes, caps()).is_some() && jpeg_ends(bytes) { return true }
+    decode(bytes).is_some()
+}
+
+priv fn png_intact(s: [u8]) -> bool {
+    let i: u64 = 8
+    while i + 12 <= s.len() {
+        let size = std.bytes.load_u32_be(s, i).to_u64()
+        if size > s.len() - i - 12 || std.hash.crc32(s[i + 4..i + 8 + size]) != std.bytes.load_u32_be(s, i + 8 + size) { return false }
+        if std.bytes.eq(s[i + 4..i + 8], "IEND") { return true }
+        i += 12 + size
+    }
+    false
+}
+
+/// Whether the end marker is among the last bytes. Some programs leave a few behind it.
+priv fn jpeg_ends(s: [u8]) -> bool {
+    let i = s.len()
+    let stop = if i > 66 { i - 64 } else { 2 }
+    while i > stop {
+        i -= 1
+        if s[i] == 0xd9 && s[i - 1] == 0xff { return true }
+    }
+    false
+}
+
+/// Attach an image file to a picture node. Returns the index in `Doc.images`, which other nodes with
+/// the same image can share through `Node.image`, or `NONE` if the file is not a supported image.
+pub fn attach(mut d: docling.doc.Doc, id: u32, move bytes: Vec<u8>, dpi: u32) -> u32 {
+    let (w, h) = size(bytes) ?? return docling.doc.NONE
+    d.set_image(id, move bytes, "image/png", w.to_f64(), h.to_f64(), dpi)
+    d.nodes[id.to_u64()].image
+}
+
+/// An image file as PNG. A file that is PNG already, or that turns out to be broken, stays as it is.
+pub fn to_png(bytes: [u8]) -> Vec<u8> {
+    if !is_tiff(bytes) {
+        let h = image.probe(bytes, caps()) ?? return bytes.to_vec()
+        if h.format == image.Format.Png { return bytes[..png_end(bytes)].to_vec() }
+    }
+    let pixels = decode(bytes) ?? return bytes.to_vec()
+    try { image.png_encode(pixels)? } catch { _ => bytes.to_vec() }
+}
+
+/// Append `data:image/png;base64,...` for an image file. A file that turns out to be broken is embedded
+/// as it is, under its own type.
+pub fn push_data_uri(mut out: std.bytes.Bytes, bytes: [u8]) {
+    let kind = if is_tiff(bytes) { "image/tiff" } else {
+        match image.probe(bytes, caps()) { .Some(head) => head.format.mime(), .None => "image/png" }
+    }
+    if kind != "image/png" {
+        let png = to_png(bytes)
+        let start: [u8] = png
+        let broken = !start.starts_with(b"\x89PNG")
+        out.push_str("data:")
+        out.push_str(if broken { kind } else { "image/png" })
+        out.push_str(";base64,")
+        docling.base64.encode(mut out, png)
+        return
+    }
+    out.push_str("data:image/png;base64,")
+    docling.base64.encode(mut out, bytes[..png_end(bytes)])
+}
+
+/// Whether upstream takes an image for a layout spacer: 25 pixels or less, all white, or all
+/// transparent.
+pub fn is_spacer(bytes: [u8]) -> bool {
+    let h = image.probe(bytes, caps()) ?? return false
+    if h.w.to_u64() * h.h.to_u64() <= 25 { return true }
+    // One color compresses extremely well. An image with more bytes than this cannot be uniform, and
+    // that answers the question for nearly all pictures without decoding them.
+    let blocks = (h.w.to_u64() + 15) / 16 * ((h.h.to_u64() + 15) / 16)
+    let limit = match h.format {
+        .Png | .Webp => h.w.to_u64() * h.h.to_u64() * 4 / 200 + 4096,
+        .Jpeg => blocks * 12 + 8192,
+        .Bmp => std.u64.MAX,
+        _ => return false,
+    }
+    if bytes.len() > limit || h.channels < 2 { return false }
+    let pixels = (try { image.decode(bytes, caps())? } catch { _ => return false }).pixels
+    let white = !h.has_alpha
+    let clear = h.has_alpha
+    let i: u64 = 0
+    while i + 4 <= pixels.len() && (white || clear) {
+        if pixels[i + 3] != 0 { clear = false }
+        if pixels[i] != 255 || pixels[i + 1] != 255 || pixels[i + 2] != 255 { white = false }
+        i += 4
+    }
+    white || clear
+}

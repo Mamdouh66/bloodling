@@ -1,0 +1,192 @@
+// SPDX-FileCopyrightText: The Docling Contributors
+// SPDX-License-Identifier: MIT
+namespace docling.webvtt
+
+@derive(Copy)
+priv struct Cue {
+    priv start: f64
+    priv end: f64
+    priv identifier: docling.doc.Span
+    priv first: u64
+    priv last: u64
+}
+
+@derive(Copy)
+priv struct Piece {
+    priv text: docling.doc.Span
+    priv voice: docling.doc.Span
+    priv fmt: u8
+    priv line: u64
+}
+
+priv fn timestamp(s: [u8]) -> f64 {
+    let n = s.len()
+    if n < 9 || (n != 9 && (n < 12 || s[n-10] != ':')) ||
+        s[n-7] != ':' || s[n-4] != '.' { return -1.0 }
+    let hours: f64 = 0.0
+    if n > 9 {
+        for b in s[..n-10] {
+            if b < '0' || b > '9' || hours > 1e290 { return -1.0 }
+            hours = hours * 10.0 + (b - '0').to_f64()
+        }
+    }
+    let digits: u64 = 0
+    for i in n-9..n {
+        if i == n-7 || i == n-4 { continue }
+        if s[i] < '0' || s[i] > '9' { return -1.0 }
+        digits = digits * 10 + (s[i] - '0').to_u64()
+    }
+    let mm = digits / 100000
+    let ss = digits / 1000 % 100
+    if mm > 59 || ss > 59 { return -1.0 }
+    hours * 3600.0 + (mm * 60 + ss).to_f64() + (digits % 1000).to_f64() / 1000.0
+}
+
+priv fn arrow(s: [u8]) -> bool { s.find(0, s.len(), "-->") < s.len() }
+
+priv fn line_end(s: [u8], start: u64) -> u64 { s.find_byte(start, s.len(), '\n') }
+
+priv fn after(s: [u8], end: u64) -> u64 { std.num.min(end + 1, s.len()) }
+
+priv fn starts_cue(s: [u8], start: u64) -> bool {
+    let end = line_end(s, start)
+    if end == start { return false }
+    let second = after(s, end)
+    arrow(s[start..end]) || arrow(s[second..line_end(s, second)])
+}
+
+priv fn ignored(s: [u8]) -> bool {
+    let n: u64 = if s.starts_with("NOTE") { 4 } else if s.starts_with("STYLE") { 5 }
+        else if s.starts_with("REGION") { 6 } else { return false }
+    if n == s.len() { return true }
+    let .Ok(c) = try std.bytes.decode_utf8_at(s, n) else { return false }
+    c.c != 95 && !docling.unicode.is_alnum(c.c)
+}
+
+/// A malformed cue is dropped independently, as in WebVTTFile.parse.
+priv fn parse_block(s: [u8], mut doc: docling.doc.Doc, mut pieces: Vec<Piece>, mut cues: Vec<Cue>) fails { docling.Error } {
+    let i: u64 = 0
+    let end = line_end(s, i)
+    while i < s.len() && docling.text.strip(s[i..end]).len() == 0 {
+        i = after(s, end)
+        end = line_end(s, i)
+    }
+    let identifier = docling.doc.NO_SPAN
+    if !arrow(s[i..end]) {
+        identifier = doc.put(s[i..end])
+        i = after(s, end)
+        end = line_end(s, i)
+    }
+    let sep = s.find(i, end, "-->")
+    if sep == end { return }
+    let start = timestamp(docling.text.strip(s[i..sep]))
+    let tail = docling.text.strip(s[sep+3..end])
+    if start < 0.0 || arrow(tail) { return }
+    let stop = timestamp(tail[..tail.find_byte2(0, tail.len(), ' ', '\t')])
+    if stop <= start { return }
+    let first = pieces.len()
+    if !payload(s[after(s, end)..], mut doc, mut pieces)? { return }
+    if cues.len() >= 500000 { fail .TooLarge { what: "WebVTT cues" } }
+    cues.push(Cue { start, end: stop, identifier, first, last: pieces.len() })
+}
+
+priv fn cue_order(a: Cue, b: Cue) -> Ordering {
+    if a.start < b.start { return .Less }
+    if a.start > b.start { return .Greater }
+    if a.first < b.first { return .Less }
+    if a.first > b.first { return .Greater }
+    .Equal
+}
+
+priv fn emit(mut doc: docling.doc.Doc, pieces: [Piece], cues: [Cue]) fails { docling.Error } {
+    if cues.len() == 0 { return }
+    let annotations: u64 = 0
+    let track = doc.add(docling.doc.Node { kind: .Track, label: .Track, layer: .Body }, docling.doc.BODY)
+    for cue in cues {
+        let i = cue.first
+        while i < cue.last {
+            let end = i + 1
+            while end < cue.last && pieces[end].line == pieces[i].line { end += 1 }
+            let parent = if end > i + 1 {
+                doc.group(.Inline, "WebVTT cue span", track)
+            } else { track }
+            for part in pieces[i..end] {
+                annotations += cue.identifier.len.to_u64() + part.voice.len.to_u64()
+                if annotations > 134217728 { fail .TooLarge { what: "WebVTT repeated annotations" } }
+                let id = doc.add(docling.doc.Node {
+                    kind: .Text, label: .Text, layer: .Body, text: part.text, orig: part.text, fmt: part.fmt
+                }, parent)
+                doc.set_source(id, docling.doc.Source {
+                    start: cue.start, end: cue.end, identifier: cue.identifier, voice: part.voice
+                })
+            }
+            i = end
+        }
+    }
+}
+
+priv fn parse(s: [u8], info: docling.Info) -> docling.doc.Doc fails { docling.Error } {
+    if !s.starts_with("WEBVTT") || (s.len() > 6 && s[6] != ' ' && s[6] != '\t' && s[6] != '\n') {
+        fail .Malformed { what: "invalid WebVTT signature" }
+    }
+    let filename = if info.filename.is_empty() { "file" } else { info.filename.clone() }
+    let doc = docling.doc.Doc.new(if info.filename.is_empty() { "file" } else { info.stem() })
+    doc.origin = .Some(docling.doc.Origin { filename, hash: 0, mime: "text/vtt" })
+    let title_end = line_end(s, 6)
+    let title = docling.text.strip(s[6..title_end])
+    if title.len() > 0 { let _ = doc.text(.Title, title, docling.doc.BODY) }
+    let i = after(s, title_end)
+    while i < s.len() {
+        let end = line_end(s, i)
+        if i == end || arrow(s[i..end]) { break }
+        i = after(s, end)
+    }
+    let cues: Vec<Cue> = []
+    let pieces: Vec<Piece> = []
+    while i < s.len() {
+        if s[i] == '\n' {
+            i += 1
+            continue
+        }
+        let start = i
+        let end = line_end(s, i)
+        if ignored(s[i..end]) {
+            i = after(s, end)
+            while i < s.len() && s[i] != '\n' {
+                end = line_end(s, i)
+                if arrow(s[i..end]) { break }
+                i = after(s, end)
+            }
+            continue
+        }
+        while i < s.len() && s[i] != '\n' {
+            end = line_end(s, i)
+            let blank = docling.text.strip(s[i..end]).len() == 0
+            i = after(s, end)
+            if blank && starts_cue(s, i) { break }
+        }
+        parse_block(s[start..end], mut doc, mut pieces, mut cues)?
+    }
+    cues.sort_by(cue_order)
+    emit(mut doc, pieces, cues)?
+    doc
+}
+
+pub fn convert(data: [u8], info: docling.Info) -> docling.doc.Doc fails { docling.Error } {
+    if data.len() > 64 * 1024 * 1024 { fail .TooLarge { what: "WebVTT input" } }
+    if !std.bytes.is_valid_utf8(data) { fail .Malformed { what: "invalid WebVTT UTF-8" } }
+    let start: u64 = if data.starts_with(b"\xef\xbb\xbf") { 3 } else { 0 }
+    let cr = data.find_byte(start, data.len(), '\r')
+    if cr == data.len() { return parse(data[start..], info)? }
+    let out = std.bytes.Bytes.with_capacity(data.len())
+    let i = start
+    while cr < data.len() {
+        out.push_bytes(data[i..cr])
+        out.push_byte('\n')
+        i = cr + 1
+        if i < data.len() && data[i] == '\n' { i += 1 }
+        cr = data.find_byte(i, data.len(), '\r')
+    }
+    out.push_bytes(data[i..])
+    parse(out, info)?
+}

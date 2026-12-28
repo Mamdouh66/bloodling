@@ -1,0 +1,859 @@
+{
+ "table": {
+  "docx": {
+   "equal": 488,
+   "files": 521,
+   "md": 489,
+   "json": 488,
+   "exact": 424,
+   "bad": 0,
+   "both refuse": 24,
+   "only ours": 6,
+   "different": 2,
+   "only docling": 1,
+   "converted": 491
+  },
+  "total": {
+   "equal": 1089,
+   "files": 1177,
+   "md": 1090,
+   "json": 1089,
+   "exact": 951,
+   "bad": 0,
+   "both refuse": 58,
+   "only ours": 19,
+   "different": 6,
+   "only docling": 4,
+   "stopped": 1,
+   "converted": 1099
+  },
+  "xlsx": {
+   "equal": 356,
+   "files": 387,
+   "md": 356,
+   "json": 356,
+   "exact": 340,
+   "bad": 0,
+   "both refuse": 19,
+   "only ours": 7,
+   "only docling": 3,
+   "stopped": 1,
+   "different": 1,
+   "converted": 360
+  },
+  "pptx": {
+   "equal": 245,
+   "files": 269,
+   "md": 245,
+   "json": 245,
+   "exact": 187,
+   "bad": 0,
+   "both refuse": 15,
+   "only ours": 6,
+   "different": 3,
+   "converted": 248
+  }
+ },
+ "not_equal": [
+  {
+   "file": "poi/test-data/document/clusterfuzz-testcase-minimized-POIXWPFFuzzer-4791943399604224.docx",
+   "kind": "docx",
+   "seconds": 0.012,
+   "mb": 3.0,
+   "class": "both refuse",
+   "docling": "ValueError: ConversionStatus.FAILURE: MsWordDocumentBackend could not load document with hash 096a1119c0fd110d7fb7b93db16bd1a302513732d8dd0bd7641ecedafbe36f43",
+   "ours": "poi/test-data/document/clusterfuzz-testcase-minimized-POIXWPFFuzzer-4791943399604224.docx: this file is damaged: not a readable ZIP archive"
+  },
+  {
+   "file": "poi/test-data/document/clusterfuzz-testcase-minimized-POIXWPFFuzzer-6733884933668864.docx",
+   "kind": "docx",
+   "seconds": 0.016,
+   "mb": 4.1,
+   "class": "only ours",
+   "docling": "ValueError: ConversionStatus.FAILURE: MsWordDocumentBackend could not load document with hash a1f9d9fd811700ea52b571c72aaaceea012d53f83ef2e6baace0238168c4b206",
+   "ours": ""
+  },
+  {
+   "file": "poi/test-data/document/clusterfuzz-testcase-minimized-POIXWPFFuzzer-6120975439364096.docx",
+   "kind": "docx",
+   "seconds": 0.007,
+   "mb": 3.0,
+   "class": "both refuse",
+   "docling": "ValueError: ConversionStatus.FAILURE: MsWordDocumentBackend could not load document with hash 7d34e905b8df2a09b9b671e1e1243c7898da94cf935797b98fc4131faeb55f25",
+   "ours": "poi/test-data/document/clusterfuzz-testcase-minimized-POIXWPFFuzzer-6120975439364096.docx: this file is damaged: not a readable ZIP archive"
+  },
+  {
+   "file": "poi/test-data/document/deep-table-cell.docx",
+   "kind": "docx",
+   "seconds": 0.007,
+   "mb": 5.9,
+   "class": "both refuse",
+   "docling": "ValueError: ConversionStatus.FAILURE: MsWordDocumentBackend could not load document with hash 31c5bfe1f68c98699cb356891de2e02fe223f633706d666c430ca79fd2cdf6bb",
+   "ours": "error: poi/test-data/document/deep-table-cell.docx: this file is damaged: XML: elements are nested too deeply"
+  },
+  {
+   "file": "poi/test-data/document/clusterfuzz-testcase-minimized-POIXWPFFuzzer-4961551840247808.docx",
+   "kind": "docx",
+   "seconds": 0.005,
+   "mb": 3.0,
+   "class": "both refuse",
+   "docling": "ValueError: ConversionStatus.FAILURE: MsWordDocumentBackend could not load document with hash 04a57da257ee6af6d33ba88999e2c12a54d266c1d1ffb56eefc1cd04bd1c9be6",
+   "ours": "poi/test-data/document/clusterfuzz-testcase-minimized-POIXWPFFuzzer-4961551840247808.docx: this file is damaged: not a readable ZIP archive"
+  },
+  {
+   "file": "poi/test-data/document/clusterfuzz-testcase-minimized-POIXWPFFuzzer-5166796835258368.docx",
+   "kind": "docx",
+   "seconds": 0.015,
+   "mb": 3.0,
+   "class": "both refuse",
+   "docling": "ValueError: ConversionStatus.FAILURE: MsWordDocumentBackend could not load document with hash 9a78086d1bfd6aab90fa1c1e12569c166267a1d7e1e6c5d36e4bfb64c5ee10b9",
+   "ours": "poi/test-data/document/clusterfuzz-testcase-minimized-POIXWPFFuzzer-5166796835258368.docx: this file is damaged: not a readable ZIP archive"
+  },
+  {
+   "file": "poi/test-data/document/60316b.dotx",
+   "kind": "docx",
+   "seconds": 0.008,
+   "mb": 4.2,
+   "class": "only ours",
+   "docling": "ValueError: ConversionStatus.FAILURE: MsWordDocumentBackend could not load document with hash 76a161dde2ea86aacc6bf6e183364452a9919ecd3dbf9b64c1efe0532f25dd93",
+   "ours": ""
+  },
+  {
+   "file": "poi/test-data/document/crash-517626e815e0afa9decd0ebb6d1dee63fb9907dd.docx",
+   "kind": "docx",
+   "seconds": 0.013,
+   "mb": 3.0,
+   "class": "both refuse",
+   "docling": "ValueError: ConversionStatus.FAILURE: MsWordDocumentBackend could not load document with hash 4fa1dc1cd5bddeaa5a14169d9a4f5abdc687d732c3beb06901cf9a701533d466",
+   "ours": "error: poi/test-data/document/crash-517626e815e0afa9decd0ebb6d1dee63fb9907dd.docx: this file is damaged: not a readable ZIP archive"
+  },
+  {
+   "file": "poi/test-data/document/cpansearch.perl.org_src_tobyink_acme-rundoc-0.001_word-lib_hello_world.docm",
+   "kind": "docx",
+   "seconds": 0.107,
+   "mb": 3.0,
+   "class": "both refuse",
+   "docling": "ValueError: ConversionStatus.FAILURE: An unexpected error occurred while opening the document cpansearch.perl.org_src_tobyink_acme-rundoc-0.001_word-lib_hello_world.docm.",
+   "ours": "poi/test-data/document/cpansearch.perl.org_src_tobyink_acme-rundoc-0.001_word-lib_hello_world.docm: this file is damaged: not a readable ZIP archive"
+  },
+  {
+   "file": "poi/test-data/openxml4j/OPCCompliance_DerivedPartNameFAIL.docx",
+   "kind": "docx",
+   "seconds": 0.036,
+   "mb": 4.2,
+   "class": "only ours",
+   "docling": "ValueError: ConversionStatus.FAILURE: MsWordDocumentBackend could not load document with hash a57fe168c5dcd49a877b4c41ec453571181c3a0644b5b305c76c6ff385b39c29",
+   "ours": ""
+  },
+  {
+   "file": "poi/test-data/document/clusterfuzz-testcase-minimized-POIXWPFFuzzer-5313273089884160.docx",
+   "kind": "docx",
+   "seconds": 0.031,
+   "mb": 3.0,
+   "class": "both refuse",
+   "docling": "ValueError: ConversionStatus.FAILURE: MsWordDocumentBackend could not load document with hash b418f2b0e307e6f526f85ef90979fe582d5c2644a4597a882597ccd18300d838",
+   "ours": "poi/test-data/document/clusterfuzz-testcase-minimized-POIXWPFFuzzer-5313273089884160.docx: this file is damaged: not a readable ZIP archive"
+  },
+  {
+   "file": "poi/test-data/document/bug53475-password-is-solrcell.docx",
+   "kind": "docx",
+   "seconds": 0.007,
+   "mb": 3.0,
+   "class": "both refuse",
+   "docling": "ValueError: ConversionStatus.FAILURE: MsWordDocumentBackend could not load document with hash cde5752f65238b42fefeaa28c0a10ef3b75bd6232cd6427b3920113c91c5909d",
+   "ours": "error: poi/test-data/document/bug53475-password-is-solrcell.docx: this file is damaged: not a readable ZIP archive"
+  },
+  {
+   "file": "poi/test-data/poifs/protected_agile.docx",
+   "kind": "docx",
+   "seconds": 0.023,
+   "mb": 3.0,
+   "class": "both refuse",
+   "docling": "ValueError: ConversionStatus.FAILURE: An unexpected error occurred while opening the document protected_agile.docx.",
+   "ours": "error: poi/test-data/poifs/protected_agile.docx: this file is damaged: not a readable ZIP archive"
+  },
+  {
+   "file": "poi/test-data/document/60293.docx",
+   "kind": "docx",
+   "seconds": 0.008,
+   "mb": 4.3,
+   "exact": false,
+   "md": true,
+   "json": false,
+   "first": "json:37: '      }' | '      },'",
+   "class": "different"
+  },
+  {
+   "file": "poi/test-data/document/ExternalEntityInText.docx",
+   "kind": "docx",
+   "seconds": 0.005,
+   "mb": 4.1,
+   "class": "only ours",
+   "docling": "ValueError: ConversionStatus.FAILURE: argument of type '_cython_3_3_2.cython_function_or_method' is not iterable",
+   "ours": ""
+  },
+  {
+   "file": "poi/test-data/document/truncated62886.docx",
+   "kind": "docx",
+   "seconds": 0.007,
+   "mb": 3.0,
+   "class": "both refuse",
+   "docling": "ValueError: ConversionStatus.FAILURE: MsWordDocumentBackend could not load document with hash 39619851dab09369e91f926a94499caba0749ca2fa57d30b2fc2bc4a937292d0",
+   "ours": "error: poi/test-data/document/truncated62886.docx: this file is damaged: not a readable ZIP archive"
+  },
+  {
+   "file": "poi/test-data/document/clusterfuzz-testcase-minimized-POIXWPFFuzzer-4959857092198400.docx",
+   "kind": "docx",
+   "seconds": 0.006,
+   "mb": 3.1,
+   "class": "both refuse",
+   "docling": "ValueError: ConversionStatus.FAILURE: MsWordDocumentBackend could not load document with hash f45e20bb8d8c4ed61413c9874927a784307b75e22a6d7be775e6485dc60e1abb",
+   "ours": "poi/test-data/document/clusterfuzz-testcase-minimized-POIXWPFFuzzer-4959857092198400.docx: this file is damaged: not a readable ZIP archive"
+  },
+  {
+   "file": "poi/test-data/document/clusterfuzz-testcase-minimized-POIFuzzer-6709287337197568.docx",
+   "kind": "docx",
+   "seconds": 0.012,
+   "mb": 3.0,
+   "class": "both refuse",
+   "docling": "ValueError: ConversionStatus.FAILURE: MsWordDocumentBackend could not load document with hash dda9dd500d6922d60205d5045adb7496bc3ff431a4dad702da1c26af030766fc",
+   "ours": "poi/test-data/document/clusterfuzz-testcase-minimized-POIFuzzer-6709287337197568.docx: this file is damaged: not a readable ZIP archive"
+  },
+  {
+   "file": "poi/test-data/integration/stress025.docx",
+   "kind": "docx",
+   "seconds": 0.011,
+   "mb": 3.4,
+   "class": "both refuse",
+   "docling": "ValueError: ConversionStatus.FAILURE: MsWordDocumentBackend could not load document with hash 80bd96317d8557f82f908cd919480b02cff7304c96620a53a517694b12bb7ddd",
+   "ours": "error: poi/test-data/integration/stress025.docx: this file is damaged: not a Word document"
+  },
+  {
+   "file": "poi/test-data/document/clusterfuzz-testcase-minimized-POIXWPFFuzzer-6442791109263360.docx",
+   "kind": "docx",
+   "seconds": 0.007,
+   "mb": 3.0,
+   "class": "both refuse",
+   "docling": "ValueError: ConversionStatus.FAILURE: MsWordDocumentBackend could not load document with hash dbb8b118a4bc0a3d75a65722805f4ab039d3067626c98b209dde41a2f0af86f8",
+   "ours": "poi/test-data/document/clusterfuzz-testcase-minimized-POIXWPFFuzzer-6442791109263360.docx: this file is damaged: not a readable ZIP archive"
+  },
+  {
+   "file": "poi/test-data/document/bug53475-password-is-pass.docx",
+   "kind": "docx",
+   "seconds": 0.008,
+   "mb": 3.0,
+   "class": "both refuse",
+   "docling": "ValueError: ConversionStatus.FAILURE: An unexpected error occurred while opening the document bug53475-password-is-pass.docx.",
+   "ours": "error: poi/test-data/document/bug53475-password-is-pass.docx: this file is damaged: not a readable ZIP archive"
+  },
+  {
+   "file": "poi/test-data/document/clusterfuzz-testcase-minimized-POIXWPFFuzzer-5564805011079168.docx",
+   "kind": "docx",
+   "seconds": 0.006,
+   "mb": 3.0,
+   "class": "both refuse",
+   "docling": "ValueError: ConversionStatus.FAILURE: MsWordDocumentBackend could not load document with hash d9eb560e2285db6cf38c5b2ed0edd7a44b1b4de45343085c9232b82426c51632",
+   "ours": "poi/test-data/document/clusterfuzz-testcase-minimized-POIXWPFFuzzer-5564805011079168.docx: this file is damaged: not a readable ZIP archive"
+  },
+  {
+   "file": "poi/test-data/document/clusterfuzz-testcase-minimized-POIXWPFFuzzer-6061520554164224.docx",
+   "kind": "docx",
+   "seconds": 0.008,
+   "mb": 3.0,
+   "class": "both refuse",
+   "docling": "ValueError: ConversionStatus.FAILURE: MsWordDocumentBackend could not load document with hash af0490674ff7c414b1d34ae6bae2140e9e2a3166e5b7ef524201ffb576c74d57",
+   "ours": "poi/test-data/document/clusterfuzz-testcase-minimized-POIXWPFFuzzer-6061520554164224.docx: this file is damaged: not a readable ZIP archive"
+  },
+  {
+   "file": "poi/test-data/spreadsheet/clusterfuzz-testcase-minimized-POIXSSFFuzzer-5937385319563264.xlsx",
+   "kind": "xlsx",
+   "seconds": 0.023,
+   "mb": 4.6,
+   "class": "both refuse",
+   "docling": "ValueError: ConversionStatus.FAILURE: MsExcelDocumentBackend could not load document with hash 150097f203a5d18f29c4799a477e403565c95d16a7f03d9503cba73429f4266a",
+   "ours": "poi/test-data/spreadsheet/clusterfuzz-testcase-minimized-POIXSSFFuzzer-5937385319563264.xlsx: this file is damaged: not a readable ZIP archive"
+  },
+  {
+   "file": "poi/test-data/spreadsheet/clusterfuzz-testcase-minimized-POIXSSFFuzzer-4828727001088000.xlsx",
+   "kind": "xlsx",
+   "seconds": 0.007,
+   "mb": 3.0,
+   "class": "both refuse",
+   "docling": "ValueError: ConversionStatus.FAILURE: MsExcelDocumentBackend could not load document with hash 95d38f6b6ba90f977a30428ae11ea673a1519984165827f7818a8a310964d34d",
+   "ours": "poi/test-data/spreadsheet/clusterfuzz-testcase-minimized-POIXSSFFuzzer-4828727001088000.xlsx: this file is damaged: not a readable ZIP archive"
+  },
+  {
+   "file": "poi/test-data/openxml4j/invalid.xlsx",
+   "kind": "xlsx",
+   "seconds": 0.006,
+   "mb": 3.0,
+   "class": "both refuse",
+   "docling": "ValueError: ConversionStatus.FAILURE: MsExcelDocumentBackend could not load document with hash 8739c76e681f900923b900c9df0ef75cf421d39cabb54650c4b9ad19b6a76d85",
+   "ours": "error: poi/test-data/openxml4j/invalid.xlsx: this file is damaged: missing Office part: xl/workbook.xml"
+  },
+  {
+   "file": "poi/test-data/spreadsheet/58616.xlsx",
+   "kind": "xlsx",
+   "seconds": 0.009,
+   "mb": 3.1,
+   "class": "both refuse",
+   "docling": "ValueError: ConversionStatus.FAILURE: An unexpected error occurred while opening the document 58616.xlsx.",
+   "ours": "error: poi/test-data/spreadsheet/58616.xlsx: this file is damaged: not a readable ZIP archive"
+  },
+  {
+   "file": "poi/test-data/spreadsheet/picture.xlsx",
+   "kind": "xlsx",
+   "seconds": 0.062,
+   "mb": 19.4,
+   "class": "only ours",
+   "docling": "ValueError: ConversionStatus.FAILURE: MsExcelDocumentBackend could not load document with hash fea2f13189e87d06297d7b5313abca4d0b6cd8747d5ca450e4db11273b265279",
+   "ours": ""
+  },
+  {
+   "file": "poi/test-data/spreadsheet/style-alternate-content.xlsx",
+   "kind": "xlsx",
+   "seconds": 0.006,
+   "mb": 4.7,
+   "class": "only ours",
+   "docling": "ValueError: ConversionStatus.FAILURE: MsExcelDocumentBackend could not load document with hash 43dd13d6bd6c4683aeea8f5baee8d0abb75e788986819a3debf3690e9d1b26ad",
+   "ours": ""
+  },
+  {
+   "file": "poi/test-data/spreadsheet/54764.xlsx",
+   "kind": "xlsx",
+   "seconds": 0.004,
+   "mb": 3.8,
+   "class": "both refuse",
+   "docling": "ValueError: ConversionStatus.FAILURE: MsExcelDocumentBackend could not load document with hash 9b200eadb9ec0bc0f9c9b088a2f4f8bb3d73983e45a947a8929c9c22fd635886",
+   "ours": "error: poi/test-data/spreadsheet/54764.xlsx: this file is damaged: invalid XLSX worksheet"
+  },
+  {
+   "file": "poi/test-data/spreadsheet/clusterfuzz-testcase-minimized-POIXSSFFuzzer-6448258963341312.xlsx",
+   "kind": "xlsx",
+   "seconds": 0.006,
+   "mb": 3.0,
+   "class": "both refuse",
+   "docling": "ValueError: ConversionStatus.FAILURE: MsExcelDocumentBackend could not load document with hash 002b86de5d3bc0764bbba7f52ca7416c7d813640a205a23b55529dd50669c3d9",
+   "ours": "poi/test-data/spreadsheet/clusterfuzz-testcase-minimized-POIXSSFFuzzer-6448258963341312.xlsx: this file is damaged: not a readable ZIP archive"
+  },
+  {
+   "file": "poi/test-data/spreadsheet/64420.xlsm",
+   "kind": "xlsx",
+   "seconds": 0.005,
+   "mb": 4.0,
+   "class": "only docling",
+   "ours": "error: poi/test-data/spreadsheet/64420.xlsm: this file is damaged: invalid XLSX worksheet"
+  },
+  {
+   "file": "poi/test-data/spreadsheet/LIBRE_OFFICE-116306-0.xlsx",
+   "kind": "xlsx",
+   "seconds": 0.577,
+   "mb": 143.5,
+   "class": "stopped",
+   "docling": "stopped at 3000 MB of memory",
+   "ours": ""
+  },
+  {
+   "file": "poi/test-data/spreadsheet/invalid_cell_reference.xlsx",
+   "kind": "xlsx",
+   "seconds": 0.006,
+   "mb": 3.8,
+   "class": "both refuse",
+   "docling": "ValueError: ConversionStatus.FAILURE: MsExcelDocumentBackend could not load document with hash dcef0b8054b8a24944c95e60307f8a6fc2cb408ba33e60af7e59538a28043eb4",
+   "ours": "error: poi/test-data/spreadsheet/invalid_cell_reference.xlsx: this file is damaged: invalid XLSX worksheet"
+  },
+  {
+   "file": "poi/test-data/spreadsheet/clusterfuzz-testcase-minimized-POIXSSFFuzzer-5265527465181184.xlsx",
+   "kind": "xlsx",
+   "seconds": 0.006,
+   "mb": 3.2,
+   "class": "both refuse",
+   "docling": "ValueError: ConversionStatus.FAILURE: MsExcelDocumentBackend could not load document with hash 3df2702db5e10050701637415465bad583d97e8126121660c229b331c3e3c439",
+   "ours": "poi/test-data/spreadsheet/clusterfuzz-testcase-minimized-POIXSSFFuzzer-5265527465181184.xlsx: this file is damaged: not a readable ZIP archive"
+  },
+  {
+   "file": "poi/test-data/spreadsheet/xlmmacro.xlsm",
+   "kind": "xlsx",
+   "seconds": 0.006,
+   "mb": 3.9,
+   "class": "only docling",
+   "ours": "error: poi/test-data/spreadsheet/xlmmacro.xlsm: this file is damaged: invalid XLSX worksheet"
+  },
+  {
+   "file": "poi/test-data/spreadsheet/sample.strict.xlsx",
+   "kind": "xlsx",
+   "seconds": 0.007,
+   "mb": 4.4,
+   "class": "only ours",
+   "docling": "ValueError: ConversionStatus.FAILURE: MsExcelDocumentBackend could not load document with hash 0696839769a9e5b44639b64ca9b1b6bf18ce8fead412c28f11f98e6bbd658de0",
+   "ours": ""
+  },
+  {
+   "file": "poi/test-data/spreadsheet/protected_passtika.xlsx",
+   "kind": "xlsx",
+   "seconds": 0.006,
+   "mb": 3.0,
+   "class": "both refuse",
+   "docling": "ValueError: ConversionStatus.FAILURE: An unexpected error occurred while opening the document protected_passtika.xlsx.",
+   "ours": "error: poi/test-data/spreadsheet/protected_passtika.xlsx: this file is damaged: not a readable ZIP archive"
+  },
+  {
+   "file": "poi/test-data/spreadsheet/clusterfuzz-testcase-minimized-POIXSSFFuzzer-6123461607817216.xlsx",
+   "kind": "xlsx",
+   "seconds": 0.006,
+   "mb": 3.0,
+   "class": "both refuse",
+   "docling": "ValueError: ConversionStatus.FAILURE: MsExcelDocumentBackend could not load document with hash 759df2993da5c960644be3f51e01073502a8a80b2d63c52253f4ec853bf32f5d",
+   "ours": "poi/test-data/spreadsheet/clusterfuzz-testcase-minimized-POIXSSFFuzzer-6123461607817216.xlsx: this file is damaged: not a readable ZIP archive"
+  },
+  {
+   "file": "poi/test-data/spreadsheet/clusterfuzz-testcase-minimized-XLSX2CSVFuzzer-5636439151607808.xlsx",
+   "kind": "xlsx",
+   "seconds": 0.005,
+   "mb": 3.0,
+   "class": "both refuse",
+   "docling": "ValueError: ConversionStatus.FAILURE: MsExcelDocumentBackend could not load document with hash 57c472b9fbb1a5ca1337189465c010cfab59516d532e446b172f2a4d5f88e23f",
+   "ours": "poi/test-data/spreadsheet/clusterfuzz-testcase-minimized-XLSX2CSVFuzzer-5636439151607808.xlsx: this file is damaged: not a readable ZIP archive"
+  },
+  {
+   "file": "poi/test-data/spreadsheet/clusterfuzz-testcase-minimized-XLSX2CSVFuzzer-5025401116950528.xlsx",
+   "kind": "xlsx",
+   "seconds": 0.005,
+   "mb": 3.0,
+   "class": "both refuse",
+   "docling": "ValueError: ConversionStatus.FAILURE: MsExcelDocumentBackend could not load document with hash 2471661d4400985eaaa1d3f41de214da43b84c8ace42b0a9e9cfb386d910509a",
+   "ours": "poi/test-data/spreadsheet/clusterfuzz-testcase-minimized-XLSX2CSVFuzzer-5025401116950528.xlsx: this file is damaged: not a readable ZIP archive"
+  },
+  {
+   "file": "poi/test-data/poifs/extenxls_pwd123.xlsx",
+   "kind": "xlsx",
+   "seconds": 0.006,
+   "mb": 3.0,
+   "class": "both refuse",
+   "docling": "ValueError: ConversionStatus.FAILURE: MsExcelDocumentBackend could not load document with hash 24d908d34dd5248de420962ff88ff46fe1f5b6800ed1e00b88b04e98b4b390a4",
+   "ours": "error: poi/test-data/poifs/extenxls_pwd123.xlsx: this file is damaged: not a readable ZIP archive"
+  },
+  {
+   "file": "poi/test-data/spreadsheet/poc-xmlbomb.xlsx",
+   "kind": "xlsx",
+   "seconds": 0.005,
+   "mb": 3.9,
+   "class": "both refuse",
+   "docling": "ValueError: ConversionStatus.FAILURE: MsExcelDocumentBackend could not load document with hash 5edcd16d3efccd3a8ae5e0bddd7ae5ed52abb0359ba71af81370cbf869ab8d56",
+   "ours": "error: poi/test-data/spreadsheet/poc-xmlbomb.xlsx: this file is damaged: invalid XLSX worksheet"
+  },
+  {
+   "file": "poi/test-data/spreadsheet/crash-9bf3cd4bd6f50a8a9339d363c2c7af14b536865c.xlsx",
+   "kind": "xlsx",
+   "seconds": 0.004,
+   "mb": 3.0,
+   "class": "both refuse",
+   "docling": "ValueError: ConversionStatus.FAILURE: An unexpected error occurred while opening the document crash-9bf3cd4bd6f50a8a9339d363c2c7af14b536865c.xlsx.",
+   "ours": "rror: poi/test-data/spreadsheet/crash-9bf3cd4bd6f50a8a9339d363c2c7af14b536865c.xlsx: this file is damaged: not a readable ZIP archive"
+  },
+  {
+   "file": "poi/test-data/spreadsheet/LIBRE_OFFICE-128382-0.xlsx",
+   "kind": "xlsx",
+   "seconds": 0.034,
+   "mb": 22.9,
+   "class": "only ours",
+   "docling": "ValueError: ConversionStatus.FAILURE: MsExcelDocumentBackend could not load document with hash e6dbe8f5da66804b39f17f02183a63005a7c418d636ad5d43f21b9d39f22e800",
+   "ours": ""
+  },
+  {
+   "file": "poi/test-data/slideshow/clusterfuzz-testcase-minimized-POIXSLFFuzzer-6372932378820608.pptx",
+   "kind": "pptx",
+   "seconds": 0.005,
+   "mb": 3.1,
+   "class": "both refuse",
+   "docling": "ValueError: ConversionStatus.FAILURE: MsPowerpointDocumentBackend could not load document with hash 62c8407d18590a32039424926e33a0bfedf15c35fa364eb8779c1051d2b49dbb",
+   "ours": "poi/test-data/slideshow/clusterfuzz-testcase-minimized-POIXSLFFuzzer-6372932378820608.pptx: this file is damaged: not a readable ZIP archive"
+  },
+  {
+   "file": "poi/test-data/slideshow/Divino_Revelado.pptx",
+   "kind": "pptx",
+   "seconds": 0.006,
+   "mb": 3.5,
+   "class": "both refuse",
+   "docling": "ValueError: ConversionStatus.FAILURE: MsPowerpointDocumentBackend could not load document with hash bf2f960bee0b06969534f7fe3cad57e50427f7e7e73ce26383cd6e5afa7d30cb",
+   "ours": "error: poi/test-data/slideshow/Divino_Revelado.pptx: this file is damaged: not a readable ZIP archive"
+  },
+  {
+   "file": "poi/test-data/slideshow/clusterfuzz-testcase-minimized-POIXSLFFuzzer-4986044400861184.pptx",
+   "kind": "pptx",
+   "seconds": 0.007,
+   "mb": 3.1,
+   "class": "both refuse",
+   "docling": "ValueError: ConversionStatus.FAILURE: MsPowerpointDocumentBackend could not load document with hash 8a40f3c434103aaa959ef3deb3d1d7e19230a615cb817188a1fea755faa8f00d",
+   "ours": "poi/test-data/slideshow/clusterfuzz-testcase-minimized-POIXSLFFuzzer-4986044400861184.pptx: this file is damaged: not a readable ZIP archive"
+  },
+  {
+   "file": "poi/test-data/slideshow/clusterfuzz-testcase-minimized-POIXSLFFuzzer-6254434927378432.pptx",
+   "kind": "pptx",
+   "seconds": 0.008,
+   "mb": 3.0,
+   "class": "both refuse",
+   "docling": "ValueError: ConversionStatus.FAILURE: MsPowerpointDocumentBackend could not load document with hash 27fb0d0641003899ab36e96e1aa1811eac43c5e1ac496a148b9d1f217db31ffc",
+   "ours": "poi/test-data/slideshow/clusterfuzz-testcase-minimized-POIXSLFFuzzer-6254434927378432.pptx: this file is damaged: not a readable ZIP archive"
+  },
+  {
+   "file": "poi/test-data/slideshow/clusterfuzz-testcase-minimized-POIXSLFFuzzer-5471515212382208.pptx",
+   "kind": "pptx",
+   "seconds": 0.006,
+   "mb": 3.0,
+   "class": "both refuse",
+   "docling": "ValueError: ConversionStatus.FAILURE: MsPowerpointDocumentBackend could not load document with hash 433b17dd0f7ab6b528033f506c40fdd886f2dd0b3a269ce587cec6933b83245b",
+   "ours": "poi/test-data/slideshow/clusterfuzz-testcase-minimized-POIXSLFFuzzer-5471515212382208.pptx: this file is damaged: not a readable ZIP archive"
+  },
+  {
+   "file": "poi/test-data/slideshow/clusterfuzz-testcase-minimized-POIXSLFFuzzer-6071540680032256.pptx",
+   "kind": "pptx",
+   "seconds": 0.005,
+   "mb": 3.0,
+   "class": "both refuse",
+   "docling": "ValueError: ConversionStatus.FAILURE: MsPowerpointDocumentBackend could not load document with hash eebc0ddd70073edbc37b7ba26d942c16179ae94fd2825aad8569d12d23215545",
+   "ours": "poi/test-data/slideshow/clusterfuzz-testcase-minimized-POIXSLFFuzzer-6071540680032256.pptx: this file is damaged: not a readable ZIP archive"
+  },
+  {
+   "file": "poi/test-data/slideshow/clusterfuzz-testcase-minimized-POIXSLFFuzzer-6435650376957952.pptx",
+   "kind": "pptx",
+   "seconds": 0.004,
+   "mb": 3.1,
+   "class": "both refuse",
+   "docling": "ValueError: ConversionStatus.FAILURE: MsPowerpointDocumentBackend could not load document with hash d825a57baa28f20513c50849e076ea166a69451cf52eb60acec73bdba61d00b7",
+   "ours": "poi/test-data/slideshow/clusterfuzz-testcase-minimized-POIXSLFFuzzer-6435650376957952.pptx: this file is damaged: not a readable ZIP archive"
+  },
+  {
+   "file": "poi/test-data/slideshow/crash-57308ca363f5b71763c489d1b432aff009d4bc4f.pptx",
+   "kind": "pptx",
+   "seconds": 0.022,
+   "mb": 3.8,
+   "class": "both refuse",
+   "docling": "ValueError: ConversionStatus.FAILURE: MsPowerpointDocumentBackend could not load document with hash 133d4b668ae3d116eaeda20ec21746c784038fe295d9069a0ed772fca73e85ee",
+   "ours": "error: poi/test-data/slideshow/crash-57308ca363f5b71763c489d1b432aff009d4bc4f.pptx: this file is damaged: not a readable ZIP archive"
+  },
+  {
+   "file": "poi/test-data/slideshow/clusterfuzz-testcase-minimized-POIXSLFFuzzer-5463285576892416.pptx",
+   "kind": "pptx",
+   "seconds": 0.02,
+   "mb": 3.0,
+   "class": "both refuse",
+   "docling": "ValueError: ConversionStatus.FAILURE: MsPowerpointDocumentBackend could not load document with hash d135b4f69cf7e7195c73d711a702dbd0b665c3e61bd6d29f6b79fdd3a5d26d45",
+   "ours": "poi/test-data/slideshow/clusterfuzz-testcase-minimized-POIXSLFFuzzer-5463285576892416.pptx: this file is damaged: not a readable ZIP archive"
+  },
+  {
+   "file": "poi/test-data/slideshow/clusterfuzz-testcase-minimized-POIXSLFFuzzer-4838644450394112.pptx",
+   "kind": "pptx",
+   "seconds": 0.006,
+   "mb": 3.0,
+   "class": "both refuse",
+   "docling": "ValueError: ConversionStatus.FAILURE: MsPowerpointDocumentBackend could not load document with hash b09ec6479441ec761a3736c09453a6c6cc8ad413c571e738d3810b8338893270",
+   "ours": "poi/test-data/slideshow/clusterfuzz-testcase-minimized-POIXSLFFuzzer-4838644450394112.pptx: this file is damaged: not a readable ZIP archive"
+  },
+  {
+   "file": "poi/test-data/integration/stress022.pptx",
+   "kind": "pptx",
+   "seconds": 0.222,
+   "mb": 19.4,
+   "class": "only ours",
+   "docling": "ValueError: ConversionStatus.FAILURE: MsPowerpointDocumentBackend could not load document with hash 0bd000a429c378fe2ac933665527407f9b5d2155e3bf110911c8985f20e32c36",
+   "ours": ""
+  },
+  {
+   "file": "poi/poi-ooxml/src/main/resources/org/apache/poi/xslf/usermodel/empty.pptx",
+   "kind": "pptx",
+   "seconds": 0.064,
+   "mb": 3.8,
+   "class": "only ours",
+   "docling": "ValueError: ConversionStatus.FAILURE: Document has 0 pages, fewer than the requested page_range start 1.",
+   "ours": ""
+  },
+  {
+   "file": "poi/test-data/slideshow/testPPT.ppsx",
+   "kind": "pptx",
+   "seconds": 0.026,
+   "mb": 4.3,
+   "class": "only ours",
+   "docling": "ValueError: ConversionStatus.FAILURE: MsPowerpointDocumentBackend could not load document with hash 82dcd905dfeb155d8ffea9d4f7e69d03a39895148407c32fa971a1addbea5656",
+   "ours": ""
+  },
+  {
+   "file": "poi/test-data/slideshow/clusterfuzz-testcase-minimized-POIFuzzer-5205835528404992.pptx",
+   "kind": "pptx",
+   "seconds": 0.018,
+   "mb": 3.1,
+   "class": "both refuse",
+   "docling": "ValueError: ConversionStatus.FAILURE: MsPowerpointDocumentBackend could not load document with hash f568b01439e5012760839f4d0d197dba99c57ca72a66b277515428fb07e0e136",
+   "ours": "poi/test-data/slideshow/clusterfuzz-testcase-minimized-POIFuzzer-5205835528404992.pptx: this file is damaged: not a readable ZIP archive"
+  },
+  {
+   "file": "poi/test-data/slideshow/bug59273.potx",
+   "kind": "pptx",
+   "seconds": 0.008,
+   "mb": 4.6,
+   "class": "only ours",
+   "docling": "ValueError: ConversionStatus.FAILURE: MsPowerpointDocumentBackend could not load document with hash a69207b33c69e171dd35fab165e498802a46759bca24f5eb614deb3503aa5ee6",
+   "ours": ""
+  },
+  {
+   "file": "poi/test-data/slideshow/clusterfuzz-testcase-minimized-POIXSLFFuzzer-5611274456596480.pptx",
+   "kind": "pptx",
+   "seconds": 0.006,
+   "mb": 3.0,
+   "class": "both refuse",
+   "docling": "ValueError: ConversionStatus.FAILURE: MsPowerpointDocumentBackend could not load document with hash e098775305cc81413b8a53a3c28df3862cd73ffc4eacf2395649bef0afc0d1ec",
+   "ours": "poi/test-data/slideshow/clusterfuzz-testcase-minimized-POIXSLFFuzzer-5611274456596480.pptx: this file is damaged: not a readable ZIP archive"
+  },
+  {
+   "file": "poi/test-data/slideshow/testPPT.ppsm",
+   "kind": "pptx",
+   "seconds": 0.01,
+   "mb": 4.3,
+   "class": "only ours",
+   "docling": "ValueError: ConversionStatus.FAILURE: MsPowerpointDocumentBackend could not load document with hash a59f5f63571880c9e1d153d165847c51122969a0bb8d6f5a3258e694eaf754e4",
+   "ours": ""
+  },
+  {
+   "file": "tika/tika-parsers/tika-parsers-standard/tika-parsers-standard-modules/tika-parser-microsoft-module/src/test/resources/test-documents/casing/protected_upper_case.docx",
+   "kind": "docx",
+   "seconds": 0.006,
+   "mb": 3.0,
+   "class": "both refuse",
+   "docling": "ValueError: ConversionStatus.FAILURE: An unexpected error occurred while opening the document protected_upper_case.docx.",
+   "ours": "rs/tika-parsers-standard/tika-parsers-standard-modules/tika-parser-microsoft-module/src/test/resources/test-documents/casing/protected_upper_case.docx: this file is damaged: not a readable ZIP archive"
+  },
+  {
+   "file": "tika/tika-parsers/tika-parsers-standard/tika-parsers-standard-modules/tika-parser-microsoft-module/src/test/resources/test-documents/testWORD_protected_passtika.docx",
+   "kind": "docx",
+   "seconds": 0.004,
+   "mb": 3.0,
+   "class": "both refuse",
+   "docling": "ValueError: ConversionStatus.FAILURE: An unexpected error occurred while opening the document testWORD_protected_passtika.docx.",
+   "ours": "rs/tika-parsers-standard/tika-parsers-standard-modules/tika-parser-microsoft-module/src/test/resources/test-documents/testWORD_protected_passtika.docx: this file is damaged: not a readable ZIP archive"
+  },
+  {
+   "file": "tika/tika-parsers/tika-parsers-standard/tika-parsers-standard-modules/tika-parser-microsoft-module/src/test/resources/test-documents/testWORD_truncated.docx",
+   "kind": "docx",
+   "seconds": 0.005,
+   "mb": 3.0,
+   "class": "both refuse",
+   "docling": "ValueError: ConversionStatus.FAILURE: MsWordDocumentBackend could not load document with hash 8bb91125cc08ec4a5a771e86ff20cfd0646998b2c1da4361e0241036816a471f",
+   "ours": "ika-parsers/tika-parsers-standard/tika-parsers-standard-modules/tika-parser-microsoft-module/src/test/resources/test-documents/testWORD_truncated.docx: this file is damaged: not a readable ZIP archive"
+  },
+  {
+   "file": "tika/tika-parsers/tika-parsers-standard/tika-parsers-standard-modules/tika-parser-microsoft-module/src/test/resources/test-documents/casing/protected_normal_case.docx",
+   "kind": "docx",
+   "seconds": 0.005,
+   "mb": 3.0,
+   "class": "both refuse",
+   "docling": "ValueError: ConversionStatus.FAILURE: An unexpected error occurred while opening the document protected_normal_case.docx.",
+   "ours": "s/tika-parsers-standard/tika-parsers-standard-modules/tika-parser-microsoft-module/src/test/resources/test-documents/casing/protected_normal_case.docx: this file is damaged: not a readable ZIP archive"
+  },
+  {
+   "file": "tika/tika-parsers/tika-parsers-standard/tika-parsers-standard-modules/tika-parser-microsoft-module/src/test/resources/test-documents/testEXCEL_protected_passtika_2.xlsx",
+   "kind": "xlsx",
+   "seconds": 0.004,
+   "mb": 3.0,
+   "class": "both refuse",
+   "docling": "ValueError: ConversionStatus.FAILURE: An unexpected error occurred while opening the document testEXCEL_protected_passtika_2.xlsx.",
+   "ours": "tika-parsers-standard/tika-parsers-standard-modules/tika-parser-microsoft-module/src/test/resources/test-documents/testEXCEL_protected_passtika_2.xlsx: this file is damaged: not a readable ZIP archive"
+  },
+  {
+   "file": "tika/tika-parsers/tika-parsers-standard/tika-parsers-standard-modules/tika-parser-microsoft-module/src/test/resources/test-documents/protectedFile.xlsx",
+   "kind": "xlsx",
+   "seconds": 0.005,
+   "mb": 3.0,
+   "class": "both refuse",
+   "docling": "ValueError: ConversionStatus.FAILURE: An unexpected error occurred while opening the document protectedFile.xlsx.",
+   "ours": "ika/tika-parsers/tika-parsers-standard/tika-parsers-standard-modules/tika-parser-microsoft-module/src/test/resources/test-documents/protectedFile.xlsx: this file is damaged: not a readable ZIP archive"
+  },
+  {
+   "file": "tika/tika-parsers/tika-parsers-standard/tika-parsers-standard-modules/tika-parser-microsoft-module/src/test/resources/test-documents/testRecordSizeExceeded.xlsx",
+   "kind": "xlsx",
+   "seconds": 0.014,
+   "mb": 14.8,
+   "class": "both refuse",
+   "docling": "ValueError: ConversionStatus.FAILURE: Archive member xl/worksheets/sheet1.xml decompresses to 327956216 bytes, exceeding the max_file_bytes limit of 134217728.",
+   "ours": "ika-parsers-standard/tika-parsers-standard-modules/tika-parser-microsoft-module/src/test/resources/test-documents/testRecordSizeExceeded.xlsx: too large: an archive member expands to more than 256 MiB"
+  },
+  {
+   "file": "tika/tika-parsers/tika-parsers-standard/tika-parsers-standard-modules/tika-parser-microsoft-module/src/test/resources/test-documents/testDdeLink.xlsx",
+   "kind": "xlsx",
+   "seconds": 0.026,
+   "mb": 3.9,
+   "class": "only ours",
+   "docling": "ValueError: ConversionStatus.FAILURE: MsExcelDocumentBackend could not load document with hash 99e35606ced8985ded26a7203a821de9bdac77c3e75f51b55ef90d0fc06eaf60",
+   "ours": ""
+  },
+  {
+   "file": "tika/tika-parsers/tika-parsers-standard/tika-parsers-standard-modules/tika-parser-microsoft-module/src/test/resources/test-documents/testEXCEL.strict.xlsx",
+   "kind": "xlsx",
+   "seconds": 0.01,
+   "mb": 4.3,
+   "class": "only ours",
+   "docling": "ValueError: ConversionStatus.FAILURE: MsExcelDocumentBackend could not load document with hash cbfff2096b33055de1686ae99ff649f78f3cc97d7271c242840be6b40837f6e6",
+   "ours": ""
+  },
+  {
+   "file": "tika/tika-parsers/tika-parsers-standard/tika-parsers-standard-modules/tika-parser-microsoft-module/src/test/resources/test-documents/testPPT_embeded.pptx",
+   "kind": "pptx",
+   "seconds": 0.006,
+   "mb": 5.2,
+   "exact": false,
+   "md": false,
+   "first": "md: length",
+   "json": false,
+   "class": "different"
+  },
+  {
+   "file": "tika/tika-parsers/tika-parsers-standard/tika-parsers-standard-modules/tika-parser-microsoft-module/src/test/resources/test-documents/testPPT.potm",
+   "kind": "pptx",
+   "seconds": 0.019,
+   "mb": 4.3,
+   "class": "only ours",
+   "docling": "ValueError: ConversionStatus.FAILURE: MsPowerpointDocumentBackend could not load document with hash 4c795ce701a8ae1e796f6732798d0aebd32422430ccf6c6f2ef3bfe9954a6326",
+   "ours": ""
+  },
+  {
+   "file": "tika/tika-parsers/tika-parsers-standard/tika-parsers-standard-modules/tika-parser-microsoft-module/src/test/resources/test-documents/testPPT_2imgs.pptx",
+   "kind": "pptx",
+   "seconds": 0.033,
+   "mb": 5.1,
+   "exact": false,
+   "md": false,
+   "first": "md: length",
+   "json": false,
+   "class": "different"
+  },
+  {
+   "file": "tika/tika-parsers/tika-parsers-standard/tika-parsers-standard-modules/tika-parser-microsoft-module/src/test/resources/test-documents/testPPT_protected_passtika.pptx",
+   "kind": "pptx",
+   "seconds": 0.028,
+   "mb": 3.0,
+   "class": "both refuse",
+   "docling": "ValueError: ConversionStatus.FAILURE: An unexpected error occurred while opening the document testPPT_protected_passtika.pptx.",
+   "ours": "ers/tika-parsers-standard/tika-parsers-standard-modules/tika-parser-microsoft-module/src/test/resources/test-documents/testPPT_protected_passtika.pptx: this file is damaged: not a readable ZIP archive"
+  },
+  {
+   "file": "tika/tika-parsers/tika-parsers-standard/tika-parsers-standard-modules/tika-parser-microsoft-module/src/test/resources/test-documents/testPPT_embedded_two_slides.pptx",
+   "kind": "pptx",
+   "seconds": 0.009,
+   "mb": 5.3,
+   "exact": false,
+   "md": false,
+   "first": "md:11: '![Image](data:image/png;base64,)' | '# The quick brown fox jumps over the lazy dog'",
+   "json": false,
+   "class": "different"
+  },
+  {
+   "file": "libreoffice/sw/qa/extras/ooxmlexport/data/n779642.docx",
+   "kind": "docx",
+   "seconds": 0.006,
+   "mb": 4.5,
+   "class": "only ours",
+   "docling": "ValueError: ConversionStatus.FAILURE: MsWordDocumentBackend could not load document with hash a43588d5aa50e259c376edac7021db341dbf20168d87d48a45c4de397e521c61",
+   "ours": ""
+  },
+  {
+   "file": "libreoffice/sw/qa/core/data/ooxml/fail/ofz14422-1.docx",
+   "kind": "docx",
+   "seconds": 0.007,
+   "mb": 3.4,
+   "class": "both refuse",
+   "docling": "ValueError: ConversionStatus.FAILURE: MsWordDocumentBackend could not load document with hash 4b0da2c34a5fe0da8030ffc90d72eb72ebd7ae1eacfcba24eb0cdbc3a04f6d2c",
+   "ours": "error: libreoffice/sw/qa/core/data/ooxml/fail/ofz14422-1.docx: this file is damaged: not a readable ZIP archive"
+  },
+  {
+   "file": "libreoffice/package/qa/cppunit/data/unicode-path.docx",
+   "kind": "docx",
+   "seconds": 0.01,
+   "mb": 4.0,
+   "exact": false,
+   "md": false,
+   "first": "md:1: '2' | '1'",
+   "json": false,
+   "class": "different"
+  },
+  {
+   "file": "libreoffice/sw/qa/extras/odfimport/data/tdf76322_columnBreakInHeader.docx",
+   "kind": "docx",
+   "seconds": 0.009,
+   "mb": 3.1,
+   "class": "only docling",
+   "ours": "error: libreoffice/sw/qa/extras/odfimport/data/tdf76322_columnBreakInHeader.docx: this file is damaged: the package has no main document"
+  },
+  {
+   "file": "libreoffice/sw/qa/core/data/ooxml/fail/ofz37458-1.docx",
+   "kind": "docx",
+   "seconds": 0.012,
+   "mb": 3.4,
+   "class": "both refuse",
+   "docling": "ValueError: ConversionStatus.FAILURE: MsWordDocumentBackend could not load document with hash 1d77b53db182751b9de81cf49d2325764b5db9e2c867877426f78f26d3e2d179",
+   "ours": "error: libreoffice/sw/qa/core/data/ooxml/fail/ofz37458-1.docx: this file is damaged: not a readable ZIP archive"
+  },
+  {
+   "file": "libreoffice/sw/qa/extras/uiwriter/data/tdf155685.docx",
+   "kind": "docx",
+   "seconds": 0.008,
+   "mb": 4.6,
+   "class": "only ours",
+   "docling": "ValueError: ConversionStatus.FAILURE: MsWordDocumentBackend could not load document with hash aab5e6c5aeb507360cea046bdcbcf84837901b5ea6e453bba86f8d3b7fb118a4",
+   "ours": ""
+  },
+  {
+   "file": "libreoffice/sc/qa/unit/data/xlsx/tdf131575.xlsx",
+   "kind": "xlsx",
+   "seconds": 0.009,
+   "mb": 3.2,
+   "class": "both refuse",
+   "docling": "ValueError: ConversionStatus.FAILURE: MsExcelDocumentBackend could not load document with hash 734da58777193e9e4239dbb331c500b2efdfa561e0e05f10fc376910da5b3383",
+   "ours": "error: libreoffice/sc/qa/unit/data/xlsx/tdf131575.xlsx: this file is damaged: missing Office part: xl/workbook.xml"
+  },
+  {
+   "file": "libreoffice/sc/qa/unit/data/xlsx/too-many-cols-rows.xlsx",
+   "kind": "xlsx",
+   "seconds": 0.004,
+   "mb": 3.9,
+   "class": "only docling",
+   "ours": "error: libreoffice/sc/qa/unit/data/xlsx/too-many-cols-rows.xlsx: this file is damaged: invalid XLSX worksheet"
+  },
+  {
+   "file": "libreoffice/sc/qa/unit/data/functions/dynamic_array/xlsx/UnionSpillIntersectionOperatorTest.xlsx",
+   "kind": "xlsx",
+   "seconds": 0.007,
+   "mb": 6.4,
+   "exact": false,
+   "md": false,
+   "first": "md:59: '| 0.01       | 0.01       | True      | =@(F28#%)                                   |                   |                      |         |       |' | '| 1.00\\xa0%     | 0.01       | True      | =@(F28#%)                                   |                   |                      |         |       |'",
+   "json": false,
+   "class": "different"
+  },
+  {
+   "file": "libreoffice/sc/qa/unit/data/xlsx/pivot-table/shared-group-field.xlsx",
+   "kind": "xlsx",
+   "seconds": 0.007,
+   "mb": 5.1,
+   "class": "only ours",
+   "docling": "ValueError: ConversionStatus.FAILURE: MsExcelDocumentBackend could not load document with hash 58da5bbaf5f3f9e8d8fca21dbe5f0930baae1663fd7af902d00ba9e78a705870",
+   "ours": ""
+  },
+  {
+   "file": "libreoffice/sd/qa/unit/data/pptx/pass/CVE-2014-4114.ppsx",
+   "kind": "pptx",
+   "seconds": 0.005,
+   "mb": 3.1,
+   "class": "both refuse",
+   "docling": "ValueError: ConversionStatus.FAILURE: MsPowerpointDocumentBackend could not load document with hash afe1f82e16d751bd05c0e048329c00b2ebedb5a0b0ea66df9b3b27a74b91c717",
+   "ours": "error: libreoffice/sd/qa/unit/data/pptx/pass/CVE-2014-4114.ppsx: this file is damaged: not a readable ZIP archive"
+  },
+  {
+   "file": "libreoffice/sd/qa/unit/data/pptx/fail/ofz35597-1.pptx",
+   "kind": "pptx",
+   "seconds": 0.008,
+   "mb": 3.6,
+   "class": "both refuse",
+   "docling": "ValueError: ConversionStatus.FAILURE: MsPowerpointDocumentBackend could not load document with hash 51dc1599b4c08ace9ab2d28b84edfe596122546a283c7af7b026adef0e1bbf77",
+   "ours": "error: libreoffice/sd/qa/unit/data/pptx/fail/ofz35597-1.pptx: this file is damaged: not a readable ZIP archive"
+  }
+ ]
+}

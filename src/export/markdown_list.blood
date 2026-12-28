@@ -1,0 +1,258 @@
+/// Lists: markers, continuation blocks and indentation.
+namespace docling.markdown
+
+/// Spaces for each list level.
+const INDENT: u64 = 4
+
+/// Whether a marker works in Markdown as it is: `-`, `*`, `+` or digits and a point.
+priv fn is_valid_marker(s: [u8]) -> bool {
+    if s.len() == 0 { return false }
+    if s.len() == 1 { return s[0] == '-' || s[0] == '*' || s[0] == '+' }
+    if s[s.len() - 1] != '.' { return false }
+    let i: u64 = 0
+    while i < s.len() - 1 {
+        if !docling.unicode.is_decimal(docling.text.char_at(s, i)) { return false }
+        i += docling.text.char_len(s, i)
+    }
+    true
+}
+
+/// Whether a marker says more than "bullet": it has a letter or a digit.
+priv fn is_informative(s: [u8]) -> bool {
+    let i: u64 = 0
+    while i < s.len() {
+        if docling.unicode.is_alnum(docling.text.char_at(s, i)) { return true }
+        i += docling.text.char_len(s, i)
+    }
+    false
+}
+
+priv fn starts_enumerated(d: docling.doc.Doc, list: u32) -> bool {
+    let c = d.nodes[list.to_u64()].first
+    if c == NONE { return false }
+    d.nodes[c.to_u64()].label is .ListItem && d.nodes[c.to_u64()].enumerated
+}
+
+/// The position of a child in its parent, starting at 1. Items are asked for in order, so the search goes on from the
+/// last one.
+priv fn Md.position(mut m: Md, d: docling.doc.Doc, parent: u32, child: u32) -> u64 {
+    if m.last_child != NONE && d.nodes[m.last_child.to_u64()].parent == parent {
+        let c = m.last_child
+        let pos = m.last_position
+        while c != NONE && c != child {
+            pos += 1
+            c = d.nodes[c.to_u64()].next
+        }
+        if c != NONE {
+            m.last_child = child
+            m.last_position = pos
+            return pos
+        }
+    }
+    let pos: u64 = 1
+    let c = d.nodes[parent.to_u64()].first
+    while c != NONE && c != child {
+        pos += 1
+        c = d.nodes[c.to_u64()].next
+    }
+    m.last_child = c
+    m.last_position = pos
+    pos
+}
+
+fn Md.list_item(mut m: Md, d: docling.doc.Doc, id: u32, ctx: Ctx) -> u32 {
+    let n = d.nodes[id.to_u64()]
+    let marker = d.get(n.marker)
+    let start = m.out.len()
+    let valid = is_valid_marker(marker)
+    if !valid {
+        let numbered = marker.len() == 0 && n.parent != NONE && d.nodes[n.parent.to_u64()].label is .List | .OrderedList
+            && starts_enumerated(d, n.parent)
+        if numbered {
+            let pos = m.position(d, n.parent, id)
+            m.out.push_u64(pos)
+            m.out.push_byte('.')
+        } else {
+            m.out.push_byte('-')
+        }
+    } else {
+        m.out.push_bytes(marker)
+    }
+    let content = docling.text.count_chars(m.out.view_range(start, m.out.len())) + 1
+    m.out.push_byte(' ')
+    if !valid && is_informative(marker) {
+        m.out.push_bytes(marker)
+        m.out.push_byte(' ')
+    }
+    let at = m.out.len()
+    let g = content_group(d, n)
+    if g != NONE {
+        let spans = m.spans.len()
+        let _ = m.node(d, g, Ctx { cell: ctx.cell, nested: ctx.nested })
+        m.spans.truncate(spans)
+    } else {
+        m.escaped(d.get(n.text), .Break)
+        m.decorate(d, at, n)
+    }
+    m.span(id)
+    if !m.has_blocks(d, n.first) { return id }
+
+    // Blocks after the text of the item, indented to its content column.
+    let sep: view str = if ctx.inline { " " } else { "\n\n" }
+    // A blank line after a marker without text would end the item.
+    let first_sep: view str = if g == NONE && n.text.len == 0 { "\n" } else { sep }
+    let some = false
+    let walk = docling.doc.Walk.new(id, m.opts.layers, false)
+    while walk.next(d) is .Some(s) {
+        if m.has(s.node, VISITED) || m.has(s.node, SATELLITE) { continue }
+        let before = m.out.len()
+        m.out.push_str(if some { sep } else { first_sep })
+        let part = m.out.len()
+        let _ = m.node(d, s.node, Ctx { cell: ctx.cell, nested: ctx.nested })
+        if m.out.len() == part {
+            m.out.truncate(before)
+        } else {
+            m.indent(part, content)
+            some = true
+        }
+    }
+    if some { m.out.push_byte('\n') }
+    id
+}
+
+/// Whether an item has children that are neither written yet nor sub-lists.
+fn Md.has_blocks(m: Md, d: docling.doc.Doc, first: u32) -> bool {
+    let c = first
+    while c != NONE {
+        let n = d.nodes[c.to_u64()]
+        if !m.has(c, VISITED) && !(n.kind is .Group && n.label is .List | .OrderedList) { return true }
+        c = n.next
+    }
+    false
+}
+
+/// The length of the line break at `i` as Python's `splitlines` sees it, or 0.
+priv fn line_break(s: [u8], i: u64) -> u64 {
+    let c = s[i]
+    if c >= 0x20 && c < 0xC2 { return 0 }
+    if c == '\n' || c == 0x0B || c == 0x0C || (c >= 0x1C && c <= 0x1E) { return 1 }
+    if c == '\r' { return if i + 1 < s.len() && s[i + 1] == '\n' { 2 } else { 1 } }
+    if c == 0xC2 && i + 1 < s.len() && s[i + 1] == 0x85 { return 2 }
+    if c == 0xE2 && i + 2 < s.len() && s[i + 1] == 0x80 && (s[i + 2] == 0xA8 || s[i + 2] == 0xA9) { return 3 }
+    0
+}
+
+/// Indent the lines written since `start`. Lines with only whitespace stay as they are.
+fn Md.indent(mut m: Md, start: u64, spaces: u64) {
+    if spaces == 0 || m.out.len() == start { return }
+    m.scratch.clear()
+    m.scratch.push_bytes(m.out.view_range(start, m.out.len()))
+    m.out.truncate(start)
+    let s = m.scratch.view_of()
+    let line: u64 = 0
+    while line < s.len() {
+        let e = line
+        while e < s.len() && line_break(s, e) == 0 { e += 1 }
+        let next = if e < s.len() { e + line_break(s, e) } else { e }
+        if docling.text.strip_start(s[line..e]) < e - line {
+            for _ in 0..spaces { m.out.push_byte(' ') }
+        }
+        m.out.push_bytes(s[line..next])
+        line = next
+    }
+}
+
+/// The child of `list` that a document item belongs to, if that child is a list itself.
+priv fn sublist_of(d: docling.doc.Doc, span: u32, list: u32) -> u32 {
+    let i = span
+    while i != NONE {
+        let p = d.nodes[i.to_u64()].parent
+        if p == list {
+            let n = d.nodes[i.to_u64()]
+            return if n.kind is .Group && n.label is .List | .OrderedList { i } else { NONE }
+        }
+        i = p
+    }
+    NONE
+}
+
+/// Finish one part of a list: indent it, or hang a sub-list without an item before it on an empty item.
+fn Md.close_part(mut m: Md, d: docling.doc.Doc, start: u64, list: u32, span: u32, seen: bool, indent: u64) {
+    if m.out.len() == start { return }
+    let sub = if seen { NONE } else { sublist_of(d, span, list) }
+    if sub == NONE {
+        if m.out.byte(start) != ' ' { m.indent(start, indent) }
+        return
+    }
+    m.scratch.clear()
+    m.scratch.push_bytes(m.out.view_range(start, m.out.len()))
+    m.out.truncate(start)
+    for _ in 0..indent { m.out.push_byte(' ') }
+    let at = m.out.len()
+    if starts_enumerated(d, list) {
+        let pos = m.position(d, list, sub)
+        m.out.push_u64(pos)
+        m.out.push_byte('.')
+    } else {
+        m.out.push_byte('-')
+    }
+    let used = m.out.len() - at
+    let gap = if used < INDENT { INDENT - used } else { 1 }
+    for _ in 0..gap { m.out.push_byte(' ') }
+    m.out.push_bytes(m.scratch.view_range(docling.text.strip_start(m.scratch), m.scratch.len()))
+}
+
+fn Md.list(mut m: Md, d: docling.doc.Doc, id: u32, ctx: Ctx) -> u32 {
+    let inner = Ctx { list_level: ctx.list_level + 1, inline: ctx.inline, cell: ctx.cell, nested: ctx.nested }
+    let indent = ctx.list_level * INDENT
+    let begin = m.out.len()
+    let first = NONE
+    let seen = false
+    let walk = docling.doc.Walk.new(id, m.opts.layers, false)
+    while walk.next(d) is .Some(s) {
+        if m.has(s.node, VISITED) || m.has(s.node, SATELLITE) { continue }
+        let before = m.out.len()
+        if seen { m.out.push_byte('\n') }
+        let at = m.out.len()
+        let span = m.node(d, s.node, inner)
+        if m.out.len() == at {
+            m.out.truncate(before)
+            continue
+        }
+        if first == NONE { first = span }
+        if seen && in_inline(d, span) {
+            m.join_line(d, before, span, indent)
+            continue
+        }
+        m.close_part(d, at, id, span, seen, indent)
+        seen = true
+    }
+    let end = m.out.len()
+    while end > begin && m.out.byte(end - 1) == '\n' { end -= 1 }
+    m.out.truncate(end)
+    first
+}
+
+/// Whether an item is a run of an inline group.
+priv fn in_inline(d: docling.doc.Doc, span: u32) -> bool {
+    if span == NONE || d.nodes[span.to_u64()].parent == NONE { return false }
+    let g = d.nodes[d.nodes[span.to_u64()].parent.to_u64()]
+    g.kind is .Group && g.label is .Inline
+}
+
+/// Runs of an inline group continue the line before them: replace the newline at `at` with nothing,
+/// or with a space if the group belongs to an item that has a text of its own.
+fn Md.join_line(mut m: Md, d: docling.doc.Doc, at: u64, span: u32, indent: u64) {
+    let run = m.out.view_range(at + 1, m.out.len())
+    m.scratch.clear()
+    m.scratch.push_bytes(run)
+    m.out.truncate(at)
+    let host = d.nodes[d.nodes[span.to_u64()].parent.to_u64()].parent
+    if host != NONE && d.nodes[host.to_u64()].kind is .Text && d.nodes[host.to_u64()].text.len > 0 {
+        m.out.push_byte(' ')
+    }
+    let start = m.out.len()
+    m.out.push_bytes(m.scratch)
+    let eol = std.bytes.find_byte(m.out, start, m.out.len(), '\n')
+    if eol < m.out.len() { m.indent(eol + 1, indent) }
+}

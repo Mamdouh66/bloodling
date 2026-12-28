@@ -1,0 +1,119 @@
+namespace docling.md
+
+/// The document as `level: label: text` lines.
+priv fn outline(s: str) -> str fails { docling.Error, std.Malformed } {
+    let d = convert(s, docling.Info { filename: "test.md", dir: "" })?
+    let all = docling.itxt.write(d, docling.itxt.Options {}).to_str()?
+    let out = ""
+    for line in all.split("\n") {
+        if line.len == 0 || line.starts_with("item-0 ") { continue }
+        if out.len > 0 { out.push("\n") }
+        // A line without a level belongs to the text before it.
+        let at = line.find(" at level ") ?? 0
+        let from = if at > 0 { at + 10 } else { 0 }
+        out.push(line[from..])
+    }
+    out
+}
+
+test "blocks go on lazily" {
+    assert outline("> a\nb\n> - c\nd\n\ne\n")? == "1: text: a b\n1: list: group list\n2: list_item: c d\n1: text: e"
+    assert outline("- a\n\n  b\n- c\n    - d\n")?
+        == "1: list: group list\n2: list_item: a\n2: text: b\n2: list_item: c\n3: list: group list\n4: list_item: d"
+    assert outline("1. a\n2. b\n   3) c\n")? == "1: list: group list\n2: list_item: a\n2: list_item: b 3) c"
+    assert outline("-\ta\n\n\tb\n")? == "1: list: group list\n2: list_item: a\n2: text: b"
+}
+
+test "tables end where another block starts" {
+    assert outline("|a|b|\n|-|:-:|\n|c|\n|d|e|f|\n> q\n")? == "1: table with [3x2]\n1: text: q"
+    assert outline("- |a|\n- |-|\n")? == "1: list: group list\n2: table with [1x1]"
+    assert outline("a|b\n-|-\n\\|c|`d|e`\n")? == "1: table with [2x2]"
+    assert outline("text\n|a|\n|-|\n")? == "1: text: text\n1: table with [1x1]"
+}
+
+test "emphasis follows the rule of three" {
+    assert outline("a***b**c*\n")? == "1: inline: group group\n2: text: a\n2: text: b\n2: text: c"
+    assert outline("*a **b** c*\n")? == "1: text: a \n1: text: b\n1: text:  c"
+    assert outline("**a*\n")? == "1: inline: group group\n2: text: *\n2: text: a"
+    assert outline("_a_b_ *c*d\n")? == "1: inline: group group\n2: text: a_b\n2: text:  \n2: text: c\n2: text: d"
+    assert outline("*a _b* c_\n")? == "1: inline: group group\n2: text: a _b\n2: text:  c_"
+}
+
+test "links, images and definitions" {
+    assert outline("[a][B]\n\n[b]: /u 'T'\n")? == "1: text: a"
+    assert outline("![x](y \"cap\")\n")? == "1: picture\n2: caption: cap\n2: caption: cap\n1: text: x"
+    assert outline("[a [b](c) d](e)\n")? == "1: inline: group group\n2: text: [a \n2: text: b\n2: text:  d](e)"
+    assert outline("[a]: b\n\"t\nx\n\n[a]\n")? == "1: text: \"t x\n1: text: a"
+    assert outline("<http://a.b> www.c.d/e). f@g.h\n")?
+        == "1: inline: group group\n2: text: http://a.b\n2: text:  \n2: text: www.c.d/e)\n2: text: . \n2: text: f@g.h"
+    assert outline("# [a](b) c\n")? == "1: title: \n2: inline: group group\n3: text: a\n3: text:  c"
+}
+
+test "references and escapes" {
+    assert outline("&amp;lt; &copy &#0; &#x41; \\&amp; \\*a*\n")? == "1: text: &lt; &copy � A &amp; *a*"
+    assert outline("&nbsp;a&nbsp;\n")? == "1: text: \u{a0}a\u{a0}"
+    assert outline("`&amp;` <b>x</b>\n")? == "1: inline: group group\n2: code: &amp;\n2: text:  \n2: text: x"
+}
+
+test "breaks join texts" {
+    assert outline("a\nb  \nc\\\nd\n")? == "1: text: a b\nc\nd"
+    assert outline("# a<br>b\n")? == "1: title: a\nb"
+    assert outline("a\n*b*\nc\n")? == "1: inline: group group\n2: text: a\n2: text:  b\n2: text:  c"
+    assert outline("- a\n  b\n")? == "1: list: group list\n2: list_item: a b"
+}
+
+test "code" {
+    assert outline("```Python x\n  a\n\n```\n")? == "1: code:   a"
+    assert outline("    a\n\n     b\n\nc\n")? == "1: code: a\n b\n1: text: c"
+    assert outline("~~~\nopen\n")? == "1: code: open"
+    assert outline("- a\n\n      b\n")? == "1: list: group list\n2: list_item: a\n2: code: b"
+}
+
+test "text before parsing" {
+    assert outline("---\na: 1\n---\nb\n")? == "1: text: b"
+    assert outline("---\n- a\n---\nb\n")? == "1: list: group list\n2: list_item: a\n1: text: b"
+    assert outline("\u{feff}# a\r\nb\rc\n")? == "1: title: a\n1: text: b c"
+    assert outline("- - - - - - - - - - - - a\n")? == "1: list: group list\n2: list_item: a"
+    assert outline("a____________________b\n")? == "1: text: a__________b"
+}
+
+test "HTML goes through a page" {
+    assert outline("<p>a</p>\n\n*b* ![c](d)\n\n- e\n")?
+        == "1: text: a\n1: text: b\n1: picture\n1: text: c\n1: list: group list\n2: list_item: e"
+    assert outline("a <!-- b --> c\n")? == "1: inline: group group\n2: text: a \n2: text:  c"
+    assert outline("<!-- x -->\n\n|a|\n|-|\n|`b`|\n")?
+        == "1: table with [2x1]\n2: unspecified: group rich_cell_group_1_0_1\n3: inline: group group\n4: code: b"
+}
+
+/// `s` as often as given.
+priv fn times(s: str, n: u64) -> str {
+    let out = ""
+    for _ in 0..n { out.push(s) }
+    out
+}
+
+test "nesting has a limit" {
+    let info = docling.Info { filename: "test.md", dir: "" }
+    let _ = convert("${times("> ", 190)}a", info)?
+    assert (try convert("${times("> ", 300)}a", info)) is .Err(.TooLarge { .. })
+    assert (try convert("${times("* ", 300)}a", info)) is .Err(.TooLarge { .. })
+    assert (try convert("${times("![", 300)}${times("](a)", 300)}", info)) is .Err(.TooLarge { .. })
+}
+
+test "openers without an end take no time" {
+    let info = docling.Info { filename: "test.md", dir: "" }
+    for s in ["[", "![", "[a](", "*a ", "**a*", "*_", "a`b``", "a<!--", "a<?", "a<!b", "<a b='", "_a@", "a@b.", "&a;", "www.", "[a]: b '\n", "|a|\n"] {
+        let _ = convert(times(s, 40_000), info)?
+    }
+}
+
+test "files that are no text" {
+    let info = docling.Info { filename: "test.md", dir: "" }
+    // Windows-1252, then UTF-8 with a broken character, then UTF-16.
+    let text = docling.markdown.write(convert(b"caf\xE9", info)?, docling.markdown.Options {})?
+    assert text.view_of() == b"caf\xC3\xA9"
+    assert (try convert(b"\xC3\xA9\xC3\xA9\xE9", info)) is .Err(.Malformed { .. })
+    let _ = convert(b"\xFF\xFEa\x00", info)?
+    assert (try convert(b"\xFF\xFEa", info)) is .Err(.Malformed { .. })
+    let _ = convert("", info)?
+}

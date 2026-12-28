@@ -1,0 +1,376 @@
+/// HTML tag and attribute names as small numbers, and what each tag means to the converter.
+namespace docling.html
+
+/// A tag this program has no rule for.
+priv const T_OTHER: u8 = 0
+priv const T_A: u8 = 1
+priv const T_ABBR: u8 = 2
+priv const T_ADDRESS: u8 = 3
+priv const T_AREA: u8 = 4
+priv const T_ARTICLE: u8 = 5
+priv const T_ASIDE: u8 = 6
+priv const T_B: u8 = 7
+priv const T_BASE: u8 = 8
+priv const T_BASEFONT: u8 = 9
+priv const T_BDI: u8 = 10
+priv const T_BDO: u8 = 11
+priv const T_BGSOUND: u8 = 12
+priv const T_BLOCKQUOTE: u8 = 13
+priv const T_BODY: u8 = 14
+priv const T_BR: u8 = 15
+priv const T_CAPTION: u8 = 16
+priv const T_CITE: u8 = 17
+priv const T_CODE: u8 = 18
+priv const T_COL: u8 = 19
+priv const T_COMMAND: u8 = 20
+priv const T_DATA: u8 = 21
+priv const T_DD: u8 = 22
+priv const T_DEL: u8 = 23
+priv const T_DETAILS: u8 = 24
+priv const T_DFN: u8 = 25
+priv const T_DIV: u8 = 26
+priv const T_DL: u8 = 27
+priv const T_DT: u8 = 28
+priv const T_EM: u8 = 29
+priv const T_EMBED: u8 = 30
+priv const T_FIELDSET: u8 = 31
+priv const T_FIGCAPTION: u8 = 32
+priv const T_FIGURE: u8 = 33
+priv const T_FOOTER: u8 = 34
+priv const T_FORM: u8 = 35
+priv const T_FRAME: u8 = 36
+priv const T_H1: u8 = 37
+priv const T_H2: u8 = 38
+priv const T_H3: u8 = 39
+priv const T_H4: u8 = 40
+priv const T_H5: u8 = 41
+priv const T_H6: u8 = 42
+priv const T_HEAD: u8 = 43
+priv const T_HEADER: u8 = 44
+priv const T_HR: u8 = 45
+priv const T_HTML: u8 = 46
+priv const T_I: u8 = 47
+priv const T_IFRAME: u8 = 48
+priv const T_IMAGE: u8 = 49
+priv const T_IMG: u8 = 50
+priv const T_INLINE_FORMULA: u8 = 51
+priv const T_INPUT: u8 = 52
+priv const T_INS: u8 = 53
+priv const T_ISINDEX: u8 = 54
+priv const T_KBD: u8 = 55
+priv const T_KEYGEN: u8 = 56
+priv const T_LABEL: u8 = 57
+priv const T_LI: u8 = 58
+priv const T_LINK: u8 = 59
+priv const T_MAIN: u8 = 60
+priv const T_MARK: u8 = 61
+priv const T_MENU: u8 = 62
+priv const T_MENUITEM: u8 = 63
+priv const T_META: u8 = 64
+priv const T_NAV: u8 = 65
+priv const T_NEXTID: u8 = 66
+priv const T_NOEMBED: u8 = 67
+priv const T_NOFRAMES: u8 = 68
+priv const T_NOSCRIPT: u8 = 69
+priv const T_OL: u8 = 70
+priv const T_OPTION: u8 = 71
+priv const T_P: u8 = 72
+priv const T_PARAM: u8 = 73
+priv const T_PLAINTEXT: u8 = 74
+priv const T_PRE: u8 = 75
+priv const T_Q: u8 = 76
+priv const T_RP: u8 = 77
+priv const T_RT: u8 = 78
+priv const T_S: u8 = 79
+priv const T_SAMP: u8 = 80
+priv const T_SCRIPT: u8 = 81
+priv const T_SECTION: u8 = 82
+priv const T_SELECT: u8 = 83
+priv const T_SIGNATURE: u8 = 84
+priv const T_SMALL: u8 = 85
+priv const T_SOURCE: u8 = 86
+priv const T_SPACER: u8 = 87
+priv const T_SPAN: u8 = 88
+priv const T_STAMP: u8 = 89
+priv const T_STRONG: u8 = 90
+priv const T_STYLE: u8 = 91
+priv const T_SUB: u8 = 92
+priv const T_SUMMARY: u8 = 93
+priv const T_SUP: u8 = 94
+priv const T_TABLE: u8 = 95
+priv const T_TBODY: u8 = 96
+priv const T_TD: u8 = 97
+priv const T_TEMPLATE: u8 = 98
+priv const T_TEXTAREA: u8 = 99
+priv const T_TFOOT: u8 = 100
+priv const T_TH: u8 = 101
+priv const T_THEAD: u8 = 102
+priv const T_TITLE: u8 = 103
+priv const T_TR: u8 = 104
+priv const T_TRACK: u8 = 105
+priv const T_U: u8 = 106
+priv const T_UL: u8 = 107
+priv const T_VAR: u8 = 108
+priv const T_WBR: u8 = 109
+priv const T_XMP: u8 = 110
+
+/// Starts a document item of its own (`_BLOCK_TAGS`).
+priv const F_BLOCK: u32 = 0x1
+/// May not be inside a `<p>` (`_PARA_BREAKERS`).
+priv const F_BREAKER: u32 = 0x2
+/// Changes the formatting (`_FORMAT_TAG_MAP`).
+priv const F_FORMAT: u32 = 0x4
+/// Its text joins the text around it (`_INLINE_HTML_TAGS`).
+priv const F_INLINE: u32 = 0x8
+/// `<ul>`, `<ol>` or `<dl>`.
+priv const F_LIST: u32 = 0x10
+/// Never has content.
+priv const F_VOID: u32 = 0x20
+/// `<h1>` to `<h6>`.
+priv const F_HEADING: u32 = 0x40
+/// Its text is set off with spaces (`_TEXT_BLOCK_TAGS`).
+priv const F_TEXT_BLOCK: u32 = 0x80
+/// Holds raw text up to its end tag, without references.
+priv const F_RAW: u32 = 0x100
+/// Holds text with references, but no tags.
+priv const F_RCDATA: u32 = 0x200
+/// Whitespace-only text stays as it is.
+priv const F_KEEP_SPACE: u32 = 0x400
+/// Its text does not count as main content.
+priv const F_SPECIAL_TEXT: u32 = 0x800
+/// `<code>`, `<kbd>` or `<samp>`.
+priv const F_CODE: u32 = 0x1000
+/// `<thead>`, `<tbody>` or `<tfoot>`.
+priv const F_SECTION_ROWS: u32 = 0x2000
+/// Its end tag may be left out.
+priv const F_IMPLIED: u32 = 0x4000
+/// Its content is never shown.
+priv const F_REMOVED: u32 = 0x8000
+/// `<input>`, `<select>` or `<textarea>`.
+priv const F_FORM_CONTROL: u32 = 0x10000
+/// Adds a space after its text in form values.
+priv const F_LOOSE_END: u32 = 0x20000
+
+/// What each tag is, as `F_` bits.
+priv const TAG_FLAGS: [u32; 111] = [
+    0x0, 0x8, 0x8, 0x3, 0x20, 0x2, 0x2, 0xc, 0x20, 0x20,
+    0x8, 0x8, 0x20, 0x2, 0x0, 0x20, 0x0, 0x8, 0x100c, 0x20,
+    0x20, 0x8, 0x4000, 0x4, 0x1, 0x8, 0x20002, 0x13, 0x4000, 0xc,
+    0x20, 0x2, 0x2, 0x3, 0x3, 0x2, 0x20, 0x43, 0x43, 0x43,
+    0x43, 0x43, 0x43, 0x0, 0x2, 0x22, 0x0, 0xc, 0x100, 0x20,
+    0x21, 0x0, 0x10020, 0x4, 0x20, 0x100c, 0x20, 0x20008, 0x24082, 0x20,
+    0x2, 0x8, 0x0, 0x20, 0x20, 0x2, 0x20, 0x100, 0x100, 0x8000,
+    0x13, 0x0, 0x20083, 0x20, 0x100, 0x403, 0x8, 0x800, 0x800, 0xc,
+    0x100c, 0x8900, 0x2, 0x10000, 0x1, 0x8, 0x20, 0x20, 0x20008, 0x1,
+    0xc, 0x8900, 0xc, 0x1, 0xc, 0x3, 0x2002, 0x24082, 0x8800, 0x10600,
+    0x2002, 0x24080, 0x2002, 0x200, 0x4002, 0x20, 0xc, 0x13, 0xc, 0x20,
+    0x100,
+]
+
+/// An attribute this program has no use for.
+priv const A_OTHER: u8 = 0
+priv const A_HREF: u8 = 1
+priv const A_SRC: u8 = 2
+priv const A_ALT: u8 = 3
+priv const A_CLASS: u8 = 4
+priv const A_ID: u8 = 5
+priv const A_STYLE: u8 = 6
+priv const A_HIDDEN: u8 = 7
+priv const A_LANG: u8 = 8
+priv const A_XML_LANG: u8 = 9
+priv const A_TYPE: u8 = 10
+priv const A_VALUE: u8 = 11
+priv const A_PLACEHOLDER: u8 = 12
+priv const A_NAME: u8 = 13
+priv const A_FOR: u8 = 14
+priv const A_START: u8 = 15
+priv const A_SCOPE: u8 = 16
+priv const A_COLSPAN: u8 = 17
+priv const A_ROWSPAN: u8 = 18
+priv const A_ARIA_HIDDEN: u8 = 19
+priv const A_ARIA_CHECKED: u8 = 20
+priv const A_DATA_CHECKED: u8 = 21
+priv const A_CHECKED: u8 = 22
+priv const A_SELECTED: u8 = 23
+priv const A_ARIA_LABELLEDBY: u8 = 24
+priv const A_DATA_DOCLING_ID: u8 = 25
+priv const A_DATA_MATH_TEX: u8 = 26
+priv const A_SHADOWROOTMODE: u8 = 27
+
+/// The number of a tag name. `key` is its first eight bytes, in lower case.
+priv fn tag_id(key: u64, name: [u8]) -> u8 {
+    let n = name.len()
+    let (id, len): (u8, u64) = match key {
+        0x61 => (T_A, 1),
+        0x72626261 => (T_ABBR, 4),
+        0x73736572646461 => (T_ADDRESS, 7),
+        0x61657261 => (T_AREA, 4),
+        0x656C6369747261 => (T_ARTICLE, 7),
+        0x6564697361 => (T_ASIDE, 5),
+        0x62 => (T_B, 1),
+        0x65736162 => (T_BASE, 4),
+        0x746E6F6665736162 => (T_BASEFONT, 8),
+        0x696462 => (T_BDI, 3),
+        0x6F6462 => (T_BDO, 3),
+        0x646E756F736762 => (T_BGSOUND, 7),
+        0x6F75716B636F6C62 => (T_BLOCKQUOTE, 10),
+        0x79646F62 => (T_BODY, 4),
+        0x7262 => (T_BR, 2),
+        0x6E6F6974706163 => (T_CAPTION, 7),
+        0x65746963 => (T_CITE, 4),
+        0x65646F63 => (T_CODE, 4),
+        0x6C6F63 => (T_COL, 3),
+        0x646E616D6D6F63 => (T_COMMAND, 7),
+        0x61746164 => (T_DATA, 4),
+        0x6464 => (T_DD, 2),
+        0x6C6564 => (T_DEL, 3),
+        0x736C6961746564 => (T_DETAILS, 7),
+        0x6E6664 => (T_DFN, 3),
+        0x766964 => (T_DIV, 3),
+        0x6C64 => (T_DL, 2),
+        0x7464 => (T_DT, 2),
+        0x6D65 => (T_EM, 2),
+        0x6465626D65 => (T_EMBED, 5),
+        0x746573646C656966 => (T_FIELDSET, 8),
+        0x6974706163676966 => (T_FIGCAPTION, 10),
+        0x657275676966 => (T_FIGURE, 6),
+        0x7265746F6F66 => (T_FOOTER, 6),
+        0x6D726F66 => (T_FORM, 4),
+        0x656D617266 => (T_FRAME, 5),
+        0x3168 => (T_H1, 2),
+        0x3268 => (T_H2, 2),
+        0x3368 => (T_H3, 2),
+        0x3468 => (T_H4, 2),
+        0x3568 => (T_H5, 2),
+        0x3668 => (T_H6, 2),
+        0x64616568 => (T_HEAD, 4),
+        0x726564616568 => (T_HEADER, 6),
+        0x7268 => (T_HR, 2),
+        0x6C6D7468 => (T_HTML, 4),
+        0x69 => (T_I, 1),
+        0x656D61726669 => (T_IFRAME, 6),
+        0x6567616D69 => (T_IMAGE, 5),
+        0x676D69 => (T_IMG, 3),
+        0x662D656E696C6E69 => (T_INLINE_FORMULA, 14),
+        0x7475706E69 => (T_INPUT, 5),
+        0x736E69 => (T_INS, 3),
+        0x7865646E697369 => (T_ISINDEX, 7),
+        0x64626B => (T_KBD, 3),
+        0x6E656779656B => (T_KEYGEN, 6),
+        0x6C6562616C => (T_LABEL, 5),
+        0x696C => (T_LI, 2),
+        0x6B6E696C => (T_LINK, 4),
+        0x6E69616D => (T_MAIN, 4),
+        0x6B72616D => (T_MARK, 4),
+        0x756E656D => (T_MENU, 4),
+        0x6D657469756E656D => (T_MENUITEM, 8),
+        0x6174656D => (T_META, 4),
+        0x76616E => (T_NAV, 3),
+        0x64697478656E => (T_NEXTID, 6),
+        0x6465626D656F6E => (T_NOEMBED, 7),
+        0x73656D6172666F6E => (T_NOFRAMES, 8),
+        0x7470697263736F6E => (T_NOSCRIPT, 8),
+        0x6C6F => (T_OL, 2),
+        0x6E6F6974706F => (T_OPTION, 6),
+        0x70 => (T_P, 1),
+        0x6D61726170 => (T_PARAM, 5),
+        0x7865746E69616C70 => (T_PLAINTEXT, 9),
+        0x657270 => (T_PRE, 3),
+        0x71 => (T_Q, 1),
+        0x7072 => (T_RP, 2),
+        0x7472 => (T_RT, 2),
+        0x73 => (T_S, 1),
+        0x706D6173 => (T_SAMP, 4),
+        0x747069726373 => (T_SCRIPT, 6),
+        0x6E6F6974636573 => (T_SECTION, 7),
+        0x7463656C6573 => (T_SELECT, 6),
+        0x727574616E676973 => (T_SIGNATURE, 9),
+        0x6C6C616D73 => (T_SMALL, 5),
+        0x656372756F73 => (T_SOURCE, 6),
+        0x726563617073 => (T_SPACER, 6),
+        0x6E617073 => (T_SPAN, 4),
+        0x706D617473 => (T_STAMP, 5),
+        0x676E6F727473 => (T_STRONG, 6),
+        0x656C797473 => (T_STYLE, 5),
+        0x627573 => (T_SUB, 3),
+        0x7972616D6D7573 => (T_SUMMARY, 7),
+        0x707573 => (T_SUP, 3),
+        0x656C626174 => (T_TABLE, 5),
+        0x79646F6274 => (T_TBODY, 5),
+        0x6474 => (T_TD, 2),
+        0x6574616C706D6574 => (T_TEMPLATE, 8),
+        0x6165726174786574 => (T_TEXTAREA, 8),
+        0x746F6F6674 => (T_TFOOT, 5),
+        0x6874 => (T_TH, 2),
+        0x6461656874 => (T_THEAD, 5),
+        0x656C746974 => (T_TITLE, 5),
+        0x7274 => (T_TR, 2),
+        0x6B63617274 => (T_TRACK, 5),
+        0x75 => (T_U, 1),
+        0x6C75 => (T_UL, 2),
+        0x726176 => (T_VAR, 3),
+        0x726277 => (T_WBR, 3),
+        0x706D78 => (T_XMP, 3),
+        _ => (T_OTHER, 0),
+    }
+    if len != n { return T_OTHER }
+    if n <= 8 { return id }
+    let rest: view str = match id {
+        T_BLOCKQUOTE => "te",
+        T_FIGCAPTION => "on",
+        T_INLINE_FORMULA => "ormula",
+        T_PLAINTEXT => "t",
+        T_SIGNATURE => "e",
+        _ => return T_OTHER,
+    }
+    if name.eq_ignore_ascii_case(8, n, rest) { id } else { T_OTHER }
+}
+
+/// The number of an attribute name. `key` is its first eight bytes, in lower case.
+priv fn attr_id(key: u64, name: [u8]) -> u8 {
+    let n = name.len()
+    let (id, len): (u8, u64) = match key {
+        0x66657268 => (A_HREF, 4),
+        0x637273 => (A_SRC, 3),
+        0x746C61 => (A_ALT, 3),
+        0x7373616C63 => (A_CLASS, 5),
+        0x6469 => (A_ID, 2),
+        0x656C797473 => (A_STYLE, 5),
+        0x6E6564646968 => (A_HIDDEN, 6),
+        0x676E616C => (A_LANG, 4),
+        0x676E616C3A6C6D78 => (A_XML_LANG, 8),
+        0x65707974 => (A_TYPE, 4),
+        0x65756C6176 => (A_VALUE, 5),
+        0x6C6F686563616C70 => (A_PLACEHOLDER, 11),
+        0x656D616E => (A_NAME, 4),
+        0x726F66 => (A_FOR, 3),
+        0x7472617473 => (A_START, 5),
+        0x65706F6373 => (A_SCOPE, 5),
+        0x6E6170736C6F63 => (A_COLSPAN, 7),
+        0x6E617073776F72 => (A_ROWSPAN, 7),
+        0x6469682D61697261 => (A_ARIA_HIDDEN, 11),
+        0x6568632D61697261 => (A_ARIA_CHECKED, 12),
+        0x6568632D61746164 => (A_DATA_CHECKED, 12),
+        0x64656B63656863 => (A_CHECKED, 7),
+        0x64657463656C6573 => (A_SELECTED, 8),
+        0x62616C2D61697261 => (A_ARIA_LABELLEDBY, 15),
+        0x636F642D61746164 => (A_DATA_DOCLING_ID, 15),
+        0x74616D2D61746164 => (A_DATA_MATH_TEX, 13),
+        0x6F72776F64616873 => (A_SHADOWROOTMODE, 14),
+        _ => (A_OTHER, 0),
+    }
+    if len != n { return A_OTHER }
+    if n <= 8 { return id }
+    let rest: view str = match id {
+        A_PLACEHOLDER => "der",
+        A_ARIA_HIDDEN => "den",
+        A_ARIA_CHECKED => "cked",
+        A_DATA_CHECKED => "cked",
+        A_ARIA_LABELLEDBY => "elledby",
+        A_DATA_DOCLING_ID => "ling-id",
+        A_DATA_MATH_TEX => "h-tex",
+        A_SHADOWROOTMODE => "otmode",
+        _ => return A_OTHER,
+    }
+    if name.eq_ignore_ascii_case(8, n, rest) { id } else { A_OTHER }
+}

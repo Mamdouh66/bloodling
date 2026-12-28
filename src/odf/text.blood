@@ -1,0 +1,796 @@
+/// ODF text extraction (matching odfdo's text_recursive / text_content / inner_text),
+/// inline text runs, headings, paragraphs, lists, charts, images, and comment threads.
+namespace docling.odf
+
+pub struct OdfRun {
+    pub text: std.bytes.Bytes
+    pub fmt: u8
+    pub has_link: bool
+    pub hyperlink: std.bytes.Bytes
+}
+
+pub struct OdfListState {
+    pub group: u32
+    pub last_item: u32
+    pub enumerated: bool
+    pub next_counter: ListCounter
+}
+
+pub struct CommentThread {
+    pub index: u64
+    pub anchor: u32 // XML node id in current DOM, or docling.xml.NONE
+    pub comments: Vec<std.bytes.Bytes>
+    pub attached: bool
+}
+
+pub struct OdfComments {
+    pub threads: Vec<CommentThread>
+    /// The threads sorted by anchor, then by index.
+    priv order: Vec<u32>
+    /// How many repeated cells enclose the current place. Nothing attaches there.
+    pub copies: u32 = 0
+}
+
+pub fn OdfComments.empty() -> OdfComments { OdfComments { threads: [], order: [] } }
+
+pub fn OdfComments.new(move threads: Vec<CommentThread>) -> OdfComments {
+    let keys: Vec<u64> = []
+    for i in 0..threads.len() { keys.push((threads[i].anchor.to_u64() << 32) | i) }
+    keys.sort()
+    let order: Vec<u32> = []
+    for k in keys { order.push((k & 0xFFFF_FFFF).to_u32()) }
+    OdfComments { threads, order }
+}
+
+priv fn add_comment_group(
+    mut doc: docling.doc.Doc,
+    item: u32,
+    index: u64,
+    comments: Vec<std.bytes.Bytes>,
+) {
+    let parent = if item == docling.doc.NONE { docling.doc.BODY } else { item }
+    let gname = std.bytes.Bytes.new()
+    gname.push_str("comment-")
+    gname.push_u64(index)
+    let grp = doc.group(.CommentSection, gname.view_of(), parent)
+    doc.set_layer(grp, .Notes)
+    for i in 0..comments.len() {
+        let cid = doc.text(.Text, comments[i].view_of(), grp)
+        doc.set_layer(cid, .Notes)
+    }
+    if item != docling.doc.NONE {
+        let k = doc.nodes[item.to_u64()].kind
+        if k != .Body && k != .Furniture && k != .Group {
+            doc.add_comment_ref(item, grp, false, 0, 0)
+        }
+    }
+}
+
+pub fn OdfComments.attach(mut cs: OdfComments, mut doc: docling.doc.Doc, item: u32, blocks: [u32]) {
+    if cs.copies > 0 { return }
+    for bi in 0..blocks.len() {
+        let b = blocks[bi]
+        let lo: u64 = 0
+        let hi = cs.order.len()
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            if cs.threads[cs.order[mid].to_u64()].anchor < b { lo = mid + 1 } else { hi = mid }
+        }
+        while lo < cs.order.len() && cs.threads[cs.order[lo].to_u64()].anchor == b {
+            let ti = cs.order[lo].to_u64()
+            if !cs.threads[ti].attached {
+                cs.threads[ti].attached = true
+                add_comment_group(mut doc, item, cs.threads[ti].index, cs.threads[ti].comments)
+            }
+            lo += 1
+        }
+    }
+}
+
+pub fn OdfComments.attach_rest(mut cs: OdfComments, mut doc: docling.doc.Doc) {
+    // Threads are already stored in ascending `index` order (1..N).
+    for ti in 0..cs.threads.len() {
+        if !cs.threads[ti].attached {
+            cs.threads[ti].attached = true
+            add_comment_group(mut doc, docling.doc.NONE, cs.threads[ti].index, cs.threads[ti].comments)
+        }
+    }
+}
+
+/// Shared conversion context passed through ODF walkers.
+pub struct OdfCtx {
+    pub names: docling.xml.Names
+    pub on: OdfNames
+    pub content: docling.xml.Dom
+    pub has_styles: bool
+    pub styles: docling.xml.Dom
+    pub idx: StyleIndex
+    pub deleted_content: Vec<bool>
+    pub deleted_styles: Vec<bool>
+}
+
+pub fn make_bytes(s: [u8]) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    b.push_bytes(s)
+    b
+}
+
+pub fn is_deleted(deleted: [bool], node: u32) -> bool {
+    let i = node.to_u64()
+    i < deleted.len() && deleted[i]
+}
+
+// =========================================================================
+// odfdo-compatible text extraction (`inner_text`, `text_recursive`, `text_content`)
+// =========================================================================
+
+/// Append odfdo's `str(element)` into `out` (skipping `deleted` nodes and optionally `text:note`).
+pub fn push_odf_str(
+    dom: docling.xml.Dom,
+    on: OdfNames,
+    deleted: [bool],
+    node: u32,
+    skip_notes: bool,
+    depth: u32,
+    mut out: std.bytes.Bytes,
+) {
+    if depth >= docling.MAX_DEPTH || is_deleted(deleted, node) { return }
+    let nm = dom.name(node)
+    if skip_notes && nm == on.text_note { return }
+
+    if nm == on.text_s {
+        let count: u64 = match dom.attr(node, on.text_c) {
+            .Some(v) => std.num.min(parse_odf_span(v).to_u64(), 10_000),
+            .None => 1u64,
+        }
+        for _ in 0..count { out.push_byte(' ') }
+        return
+    }
+    if nm == on.text_tab {
+        out.push_byte('\t')
+        return
+    }
+    if nm == on.text_line_break {
+        out.push_byte('\n')
+        return
+    }
+    if nm == on.draw_image {
+        out.push_byte('(')
+        if dom.attr(node, on.xlink_href) is .Some(u) { out.push_bytes(u) }
+        out.push_byte(')')
+        return
+    }
+    if nm == on.text_a {
+        let inner = std.bytes.Bytes.new()
+        push_odf_inner_text(dom, on, deleted, node, skip_notes, depth + 1, mut inner)
+        let tr = docling.text.strip(inner.view_of())
+        let href: [u8] = match dom.attr(node, on.xlink_href) {
+            .Some(u) => u,
+            .None => "",
+        }
+        if tr.len() > 0 {
+            out.push_byte('[')
+            out.push_bytes(tr)
+            out.push_str("](")
+            out.push_bytes(href)
+            out.push_byte(')')
+        } else {
+            out.push_byte('(')
+            out.push_bytes(href)
+            out.push_byte(')')
+        }
+        return
+    }
+    if nm == on.text_note {
+        // `Note.__str__`: `f"{citation}. {body}"` if citation else `body`
+        let cit_node = dom.child(node, on.text_note_citation)
+        let cit = if cit_node != docling.xml.NONE {
+            let b = std.bytes.Bytes.new()
+            push_odf_inner_text(dom, on, deleted, cit_node, false, depth + 1, mut b)
+            b
+        } else {
+            std.bytes.Bytes.new()
+        }
+        let body_node = dom.child(node, on.text_note_body)
+        let body = if body_node != docling.xml.NONE {
+            odf_text_content(dom, on, deleted, body_node)
+        } else {
+            std.bytes.Bytes.new()
+        }
+        if cit.len() > 0 {
+            out.push_bytes(cit.view_of())
+            out.push_str(". ")
+        }
+        out.push_bytes(body.view_of())
+        return
+    }
+
+    if nm == on.office_annotation {
+        // `Annotation.__str__`: the body, then the creator and the date on a line of their own.
+        let body = odf_text_content(dom, on, deleted, node)
+        out.push_bytes(body.view_of())
+        out.push_byte('\n')
+        let creator = dom.child(node, on.dc_creator)
+        let who: [u8] = if creator != docling.xml.NONE { dom.head_text(creator) } else { "None" }
+        out.push_bytes(who)
+        out.push_byte(' ')
+        let date = dom.child(node, on.dc_date)
+        if date == docling.xml.NONE {
+            out.push_str("None")
+        } else {
+            let when = docling.text.strip(dom.head_text(date))
+            out.push_bytes(date_text(when).view_of())
+            if when.len() == 10 { out.push_str(" 00:00:00") }
+        }
+        return
+    }
+
+    if nm == on.table_table {
+        push_table_text(dom, on, deleted, node, depth + 1, mut out)
+        return
+    }
+
+    push_odf_inner_text(dom, on, deleted, node, skip_notes, depth + 1, mut out)
+    if nm == on.text_p || nm == on.text_h {
+        out.push_byte('\n')
+    }
+}
+
+pub fn push_odf_inner_text(
+    dom: docling.xml.Dom,
+    on: OdfNames,
+    deleted: [bool],
+    node: u32,
+    skip_notes: bool,
+    depth: u32,
+    mut out: std.bytes.Bytes,
+) {
+    if depth >= docling.MAX_DEPTH || is_deleted(deleted, node) { return }
+    let nm = dom.name(node)
+    if nm == on.text_s {
+        let count: u64 = match dom.attr(node, on.text_c) {
+            .Some(v) => std.num.min(parse_odf_span(v).to_u64(), 10_000),
+            .None => 1u64,
+        }
+        for _ in 0..count { out.push_byte(' ') }
+        return
+    }
+    if nm == on.text_tab {
+        out.push_byte('\t')
+        return
+    }
+    if nm == on.text_line_break {
+        out.push_byte('\n')
+        return
+    }
+    let c = dom.first(node)
+    while c != docling.xml.NONE {
+        if dom.is_text(c) {
+            out.push_bytes(dom.text(c))
+        } else if !is_deleted(deleted, c) {
+            push_odf_str(dom, on, deleted, c, skip_notes, depth + 1, mut out)
+        }
+        c = dom.next(c)
+    }
+}
+
+/// Match `element.text_recursive` (with optional note skipping).
+pub fn odf_text_recursive(
+    dom: docling.xml.Dom,
+    on: OdfNames,
+    deleted: [bool],
+    node: u32,
+    skip_notes: bool,
+) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    push_odf_inner_text(dom, on, deleted, node, skip_notes, 0, mut out)
+    let tail = dom.tail(node)
+    if tail.len() > 0 { out.push_bytes(tail) }
+    out
+}
+
+/// Match `element.text_content`: concat `str(p)` for descendant `text:p`, strip one trailing `\n`.
+pub fn odf_text_content(
+    dom: docling.xml.Dom,
+    on: OdfNames,
+    deleted: [bool],
+    node: u32,
+) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    let end = dom.end(node)
+    let c = node + 1
+    while c < end {
+        if is_deleted(deleted, c) {
+            c = dom.end(c)
+            continue
+        }
+        if dom.name(c) == on.text_p {
+            push_odf_str(dom, on, deleted, c, false, 0, mut out)
+        }
+        c += 1
+    }
+    let v = out.view_of()
+    if v.len() > 0 && v[v.len() - 1] == '\n' {
+        return make_bytes(v[0..v.len() - 1])
+    }
+    out
+}
+
+/// Split `text` into trimmed non-empty lines (`_clean_odf_text_lines`).
+pub fn clean_text_lines(s: [u8]) -> Vec<std.bytes.Bytes> {
+    let lines: Vec<std.bytes.Bytes> = []
+    let at: u64 = 0
+    while at < s.len() {
+        let (end, next) = docling.text.line_end(s, at)
+        let tr = docling.text.strip(s[at..end])
+        at = next
+        if tr.len() > 0 { lines.push(make_bytes(tr)) }
+    }
+    lines
+}
+
+// =========================================================================
+// Inline text runs (`_odf_text_runs`, `_normalize_odf_text_runs`)
+// =========================================================================
+
+pub fn odf_text_runs(
+    dom: docling.xml.Dom,
+    ctx: OdfCtx,
+    deleted: [bool],
+    node: u32,
+    inherited_fmt: u8,
+    inherited_has_link: bool,
+    inherited_href: [u8],
+    depth: u32,
+) -> Vec<OdfRun> {
+    let runs: Vec<OdfRun> = []
+    if depth >= docling.MAX_DEPTH || is_deleted(deleted, node) { return runs }
+
+    let nm = dom.name(node)
+    if nm == ctx.on.text_note { return runs }
+
+    let sname: [u8] = match dom.attr(node, ctx.on.text_style_name) {
+        .Some(v) => v,
+        .None => "",
+    }
+    let fmt = formatting_from_text_style(ctx.content, ctx.styles, ctx.idx, ctx.on, sname, inherited_fmt)
+
+    let has_link = inherited_has_link
+    let href_buf = make_bytes(inherited_href)
+    if nm == ctx.on.text_a {
+        has_link = false
+        href_buf.clear()
+        if dom.attr(node, ctx.on.xlink_href) is .Some(raw_h) {
+            if normalize_odf_href(raw_h) is .Some(nh) {
+                has_link = true
+                href_buf = nh
+            }
+        }
+    }
+
+    if nm == ctx.on.text_line_break {
+        runs.push(OdfRun {
+            text: make_bytes("\n")
+            fmt
+            has_link
+            hyperlink: if has_link { make_bytes(href_buf.view_of()) } else { std.bytes.Bytes.new() }
+        })
+        return runs
+    }
+    if nm == ctx.on.text_tab {
+        runs.push(OdfRun {
+            text: make_bytes("\t")
+            fmt
+            has_link
+            hyperlink: if has_link { make_bytes(href_buf.view_of()) } else { std.bytes.Bytes.new() }
+        })
+        return runs
+    }
+    if nm == ctx.on.text_s {
+        let count: u64 = match dom.attr(node, ctx.on.text_c) {
+            .Some(v) => std.num.min(parse_odf_span(v).to_u64(), 10_000),
+            .None => 1u64,
+        }
+        let sp = std.bytes.Bytes.with_capacity(count)
+        for _ in 0..count { sp.push_byte(' ') }
+        if sp.len() > 0 {
+            runs.push(OdfRun {
+                text: sp
+                fmt
+                has_link
+                hyperlink: if has_link { make_bytes(href_buf.view_of()) } else { std.bytes.Bytes.new() }
+            })
+        }
+        return runs
+    }
+
+    let c = dom.first(node)
+    while c != docling.xml.NONE {
+        if dom.is_text(c) {
+            let tv = dom.text(c)
+            if tv.len() > 0 {
+                runs.push(OdfRun {
+                    text: make_bytes(tv)
+                    fmt
+                    has_link
+                    hyperlink: if has_link { make_bytes(href_buf.view_of()) } else { std.bytes.Bytes.new() }
+                })
+            }
+        } else if !is_deleted(deleted, c) {
+            let child_runs = odf_text_runs(
+                dom, ctx, deleted, c, fmt, has_link, href_buf.view_of(), depth + 1
+            )
+            for cr in move child_runs { runs.push(move cr) }
+        }
+        c = dom.next(c)
+    }
+    runs
+}
+
+pub fn normalize_odf_runs(move raw_runs: Vec<OdfRun>) -> Vec<OdfRun> {
+    let merged: Vec<OdfRun> = []
+    for run in move raw_runs {
+        if run.text.len() == 0 { continue }
+        if merged.len() > 0 {
+            let last = merged.len() - 1
+            if merged[last].fmt == run.fmt
+                && merged[last].has_link == run.has_link
+                && (!run.has_link || merged[last].hyperlink.view_of() == run.hyperlink.view_of()) {
+                merged[last].text.push_bytes(run.text.view_of())
+                continue
+            }
+        }
+        merged.push(move run)
+    }
+    // `trim_run_edges`
+    let n = merged.len()
+    let start: u64 = 0
+    while start < n {
+        let v = merged[start].text.view_of()
+        let a = docling.text.strip_start(v)
+        if a < v.len() {
+            merged[start].text = make_bytes(v[a..v.len()])
+            break
+        }
+        start += 1
+    }
+    let end = n
+    while end > start {
+        let v = merged[end - 1].text.view_of()
+        let b = docling.text.strip_end(v)
+        if b > 0 {
+            merged[end - 1].text = make_bytes(v[0..b])
+            break
+        }
+        end -= 1
+    }
+    let out: Vec<OdfRun> = []
+    let idx: u64 = 0
+    for r in move merged {
+        if idx >= start && idx < end && r.text.len() > 0 {
+            out.push(move r)
+        }
+        idx += 1
+    }
+    out
+}
+
+pub fn text_from_runs(runs: Vec<OdfRun>) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    for i in 0..runs.len() { b.push_bytes(runs[i].text.view_of()) }
+    make_bytes(docling.text.strip(b.view_of()))
+}
+
+pub fn add_odf_text_runs(
+    mut doc: docling.doc.Doc,
+    move raw_runs: Vec<OdfRun>,
+    label: docling.doc.Label,
+    parent: u32,
+    layer: docling.doc.Layer,
+) -> u32 {
+    let runs = normalize_odf_runs(move raw_runs)
+    if runs.len() == 0 { return docling.doc.NONE }
+    if runs.len() == 1 {
+        let id = doc.text(label, runs[0].text.view_of(), parent)
+        doc.set_layer(id, layer)
+        if runs[0].fmt != 0 { doc.set_fmt(id, runs[0].fmt) }
+        if runs[0].has_link { doc.set_href(id, runs[0].hyperlink.view_of()) }
+        return id
+    }
+    let grp = doc.group(.Inline, "group", parent)
+    doc.set_layer(grp, layer)
+    for r in move runs {
+        let id = doc.text(label, r.text.view_of(), grp)
+        doc.set_layer(id, layer)
+        if r.fmt != 0 { doc.set_fmt(id, r.fmt) }
+        if r.has_link { doc.set_href(id, r.hyperlink.view_of()) }
+    }
+    grp
+}
+
+/// Add a heading or title from runs (`_add_odf_rich_block`).
+/// `heading_level == 0` emits `.Title`, `>= 1` emits `.SectionHeader` with that level.
+pub fn add_odf_rich_block(
+    mut doc: docling.doc.Doc,
+    move raw_runs: Vec<OdfRun>,
+    heading_level: u32,
+    parent: u32,
+    layer: docling.doc.Layer,
+) -> u32 {
+    let runs = normalize_odf_runs(move raw_runs)
+    if runs.len() == 0 { return docling.doc.NONE }
+    if runs.len() == 1 {
+        let id = if heading_level == 0 {
+            doc.text(.Title, runs[0].text.view_of(), parent)
+        } else {
+            doc.heading(runs[0].text.view_of(), heading_level, parent)
+        }
+        doc.set_layer(id, layer)
+        if runs[0].fmt != 0 { doc.set_fmt(id, runs[0].fmt) }
+        if runs[0].has_link { doc.set_href(id, runs[0].hyperlink.view_of()) }
+        return id
+    }
+    let blk = if heading_level == 0 {
+        doc.text(.Title, "", parent)
+    } else {
+        doc.heading("", heading_level, parent)
+    }
+    doc.set_layer(blk, layer)
+    let grp = doc.group(.Inline, "group", blk)
+    doc.set_layer(grp, layer)
+    for r in move runs {
+        let id = doc.text(.Text, r.text.view_of(), grp)
+        doc.set_layer(id, layer)
+        if r.fmt != 0 { doc.set_fmt(id, r.fmt) }
+        if r.has_link { doc.set_href(id, r.hyperlink.view_of()) }
+    }
+    blk
+}
+
+// =========================================================================
+// Images & Charts
+// =========================================================================
+
+pub fn collect_descendant_images(dom: docling.xml.Dom, on: OdfNames, deleted: [bool], node: u32) -> Vec<u32> {
+    let imgs: Vec<u32> = []
+    let end = dom.end(node)
+    let c = node + 1
+    while c < end {
+        if is_deleted(deleted, c) {
+            c = dom.end(c)
+            continue
+        }
+        if dom.name(c) == on.draw_image { imgs.push(c) }
+        c += 1
+    }
+    imgs
+}
+
+/// Strip `(href)` and `(href_without_dot_slash)` occurrences from `text` (`_strip_odf_image_reference_text`).
+pub fn strip_image_ref_text(dom: docling.xml.Dom, on: OdfNames, text: [u8], images: [u32]) -> std.bytes.Bytes {
+    let cur = make_bytes(text)
+    for i in 0..images.len() {
+        if dom.attr(images[i], on.xlink_href) is .Some(raw_h) {
+            let h = docling.text.strip(raw_h)
+            if h.len() == 0 { continue }
+            let pat1 = std.bytes.Bytes.with_capacity(h.len() + 2)
+            pat1.push_byte('(')
+            pat1.push_bytes(h)
+            pat1.push_byte(')')
+            cur = remove_all_substr(cur.view_of(), pat1.view_of())
+            if h.len() >= 2 && h[0] == '.' && h[1] == '/' {
+                let pat2 = std.bytes.Bytes.with_capacity(h.len())
+                pat2.push_byte('(')
+                pat2.push_bytes(h[2..h.len()])
+                pat2.push_byte(')')
+                cur = remove_all_substr(cur.view_of(), pat2.view_of())
+            }
+        }
+    }
+    cur
+}
+
+/// Decode a `data:...;base64,...` URI into raw bytes if valid.
+priv fn decode_data_uri(uri: [u8]) -> Option<Vec<u8>> {
+    if uri.len() < 13 || uri[0..5] != b"data:" { return .None }
+    let marker = std.bytes.find(uri, 5, uri.len(), ";base64,")
+    if marker >= uri.len() { return .None }
+    let payload = uri[marker + 8..uri.len()]
+    decode_base64(payload)
+}
+
+/// Try to load image bytes for a `<draw:image>` element from the ODF zip archive or data URI.
+pub fn load_odf_image_bytes(
+    dom: docling.xml.Dom,
+    on: OdfNames,
+    mut zip: docling.zip.Zip,
+    img_node: u32,
+) -> Option<Vec<u8>> {
+    let (has_mime, mime): (bool, [u8]) = match dom.attr(img_node, on.draw_mime_type) {
+        .Some(m) => (true, m),
+        .None => (false, b""),
+    }
+    let (has_url, url): (bool, [u8]) = match dom.attr(img_node, on.xlink_href) {
+        .Some(u) => (true, u),
+        .None => (false, b""),
+    }
+    if !image_can_be_bitmap(has_mime, mime, has_url, url) {
+        return .None
+    }
+    if !has_url || url.len() == 0 { return .None }
+
+    // 1. Check ZIP archive member (with and without leading `./`).
+    let clean_url = if url.len() >= 2 && url[0] == '.' && url[1] == '/' { url[2..url.len()] } else { url }
+    let from_zip = try { zip.read(clean_url)? } catch { _ => .None }
+    if from_zip is .Some(bytes) { return .Some(bytes) }
+    if clean_url.len() != url.len() {
+        let from_zip2 = try { zip.read(url)? } catch { _ => .None }
+        if from_zip2 is .Some(bytes) { return .Some(bytes) }
+    }
+    // 2. Check data: URI (used by `test_ods_table_cell_data_uri_image_creates_rich_cell_picture`).
+    if decode_data_uri(url) is .Some(bytes) { return .Some(bytes) }
+    .None
+}
+
+pub fn add_odf_images(
+    dom: docling.xml.Dom,
+    on: OdfNames,
+    mut zip: docling.zip.Zip,
+    mut doc: docling.doc.Doc,
+    images: [u32],
+    parent: u32,
+    layer: docling.doc.Layer,
+    skip_object_replacements: bool,
+) -> u64 {
+    let count: u64 = 0
+    for i in 0..images.len() {
+        let img = images[i]
+        if skip_object_replacements {
+            if dom.attr(img, on.xlink_href) is .Some(u) {
+                let cu = if u.len() >= 2 && u[0] == '.' && u[1] == '/' { u[2..u.len()] } else { u }
+                if cu.len() >= 19 && cu[0..19] == b"ObjectReplacements/" {
+                    continue
+                }
+            }
+        }
+        if load_odf_image_bytes(dom, on, mut zip, img) is .Some(bytes) {
+            // A valid header alone does not mean that Pillow can read the pixels.
+            if docling.image.size(bytes) is .Some(_) && docling.image.readable(bytes) {
+                let pid = doc.picture(parent)
+                doc.set_layer(pid, layer)
+                let _ = docling.image.attach(mut doc, pid, move bytes, docling.image.DPI)
+                count += 1
+            }
+        }
+    }
+    count
+}
+
+priv fn chart_classification(cdom: docling.xml.Dom, cnames: docling.xml.Names) -> view str {
+    let n = cdom.len()
+    // First pass: chart:chart/@chart:class
+    for i in 0..n {
+        if cdom.is_text(i) { continue }
+        if cnames.local(cdom.name(i)) == b"chart" {
+            for a in cdom.attrs(i) {
+                if cnames.local(a.name) == b"class" {
+                    let cls = chart_class_name(cdom.value(a))
+                    if cls.len() > 0 { return cls }
+                }
+            }
+        }
+    }
+    // Second pass: chart:series/@chart:class
+    for i in 0..n {
+        if cdom.is_text(i) { continue }
+        if cnames.local(cdom.name(i)) == b"series" {
+            for a in cdom.attrs(i) {
+                if cnames.local(a.name) == b"class" {
+                    let cls = chart_class_name(cdom.value(a))
+                    if cls.len() > 0 { return cls }
+                }
+            }
+        }
+    }
+    "other_chart"
+}
+
+priv fn chart_title(cdom: docling.xml.Dom, cnames: docling.xml.Names, on: OdfNames) -> std.bytes.Bytes {
+    let empty_del: [bool; 0] = []
+    let n = cdom.len()
+    for i in 0..n {
+        if cdom.is_text(i) { continue }
+        if cnames.local(cdom.name(i)) == b"title" {
+            let tc = odf_text_content(cdom, on, empty_del, i)
+            let tr = docling.text.strip(tc.view_of())
+            if tr.len() > 0 { return make_bytes(tr) }
+        }
+    }
+    std.bytes.Bytes.new()
+}
+
+/// Collect `<draw:object xlink:href="...">` paths for charts inside `element` (or `element` itself if a frame).
+pub fn collect_odf_chart_paths(
+    dom: docling.xml.Dom,
+    on: OdfNames,
+    deleted: [bool],
+    element: u32,
+) -> Vec<std.bytes.Bytes> {
+    let frames: Vec<u32> = []
+    if dom.name(element) == on.draw_frame {
+        frames.push(element)
+    }
+    let end = dom.end(element)
+    let c = element + 1
+    while c < end {
+        if is_deleted(deleted, c) {
+            c = dom.end(c)
+            continue
+        }
+        if dom.name(c) == on.draw_frame { frames.push(c) }
+        c += 1
+    }
+    let paths: Vec<std.bytes.Bytes> = []
+    for fi in 0..frames.len() {
+        let obj = dom.child(frames[fi], on.draw_object)
+        if obj == docling.xml.NONE { continue }
+        if dom.attr(obj, on.xlink_href) is .Some(href) {
+            paths.push(embedded_content_path(href))
+        }
+    }
+    paths
+}
+
+/// Add embedded ODF charts from pre-collected archive `content.xml` paths.
+pub fn add_odf_charts_from_paths(
+    mut zip: docling.zip.Zip,
+    paths: [std.bytes.Bytes],
+    mut doc: docling.doc.Doc,
+    parent: u32,
+    layer: docling.doc.Layer,
+) -> u64 {
+    let chart_count: u64 = 0
+    for fi in 0..paths.len() {
+        let raw_opt = try { zip.read(paths[fi].view_of())? } catch { _ => .None }
+        let raw = match raw_opt {
+            .Some(b) => b,
+            .None => continue,
+        }
+        let cnames = docling.xml.Names.new()
+        let con = intern_odf_names(mut cnames)
+        let cdom = match try docling.xml.parse(mut cnames, move raw, docling.xml.Options {}) {
+            .Ok(d) => d,
+            .Err(_) => continue,
+        }
+        let cls = chart_classification(cdom, cnames)
+        let title = chart_title(cdom, cnames, con)
+        // Find `<table:table table:name="local-table">`
+        let cn = cdom.len()
+        let t = cdom.find_from(0, cn, con.table_table)
+        while t != docling.xml.NONE {
+            if cdom.attr(t, con.table_name) is .Some(tname) && tname == b"local-table" {
+                let empty_del: [bool; 0] = []
+                if extract_table_data_only(cdom, con, empty_del, t, mut doc) is .Some(tdata_idx) {
+                    let cap_id: u32 = if title.len() > 0 {
+                        let cid = doc.text(.Caption, title.view_of(), parent)
+                        doc.set_layer(cid, layer)
+                        cid
+                    } else {
+                        docling.doc.NONE
+                    }
+                    let pic_id = doc.picture(parent)
+                    doc.set_layer(pic_id, layer)
+                    if cap_id != docling.doc.NONE { doc.add_caption(pic_id, cap_id) }
+                    let m_idx = doc.meta(pic_id)
+                    doc.metas[m_idx].classification = doc.put(cls)
+                    doc.metas[m_idx].chart = tdata_idx
+                    if title.len() > 0 { doc.metas[m_idx].chart_title = doc.put(title.view_of()) }
+                    chart_count += 1
+                }
+                break
+            }
+            t = cdom.find_from(t + 1, cn, con.table_table)
+        }
+    }
+    chart_count
+}

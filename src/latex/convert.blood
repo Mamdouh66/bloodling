@@ -1,0 +1,251 @@
+// SPDX-FileCopyrightText: The Docling Contributors
+// SPDX-FileCopyrightText: 2015-2019 Philippe Faist (pylatexenc)
+// SPDX-License-Identifier: MIT
+namespace docling.latex
+
+priv fn source_commands(mut c: Conv, t: Walker, commands: [SourceCommand]) fails { docling.Error } {
+    let index: u64 = 0
+    let i: u64 = 1
+    let preamble = true
+    while i < t.nodes.len() || index < commands.len() {
+        let id = NONE
+        if index < commands.len() && (i == t.nodes.len() || commands[index].pos <= t.nodes[i].start) {
+            id = c.d.text(.Text,commands[index].text,docling.doc.BODY)
+            index += 1
+        } else {
+            let n = t.nodes[i]
+            if n.k == .Environment {
+                let key = name(t,i)
+                if key == "document" { preamble = false }
+                if key == "verbatim" || key == "lstlisting" || key == "minted" { i = n.end; continue }
+            }
+            if n.k == .Macro {
+                let key = name(t,i)
+                register_call(mut c,t,i)?
+                if (preamble || key.starts_with("new")) && is_macros_ignored(key) {
+                    charge(mut c,n.stop-n.start)?
+                    id = c.d.text(.Text,raw(t,i),docling.doc.BODY)
+                }
+            }
+            i += 1
+        }
+        if id != NONE { c.d.set_layer(id,.Furniture) }
+    }
+}
+
+priv fn role_parent(mut c: Conv, parent: u32, role: str) -> u32 {
+    let root = parent == docling.doc.BODY
+    let group = if root { c.metadata } else { NONE }
+    if group == NONE {
+        group = c.d.group(.Unspecified,"metadata",parent)
+        if root { c.metadata = group }
+    }
+    let author = role == "author"
+    let affiliation = role == "affiliation" || role == "affil" || role == "altaffiliation" || role == "address" || role == "institute"
+    if !author && !affiliation { return group }
+    let sub = if author { c.authors } else { c.affiliations }
+    if sub == NONE || !root {
+        sub = c.d.group(.Unspecified,if author { "authors" } else { "affiliations" },group)
+        if root {
+            if author { c.authors = sub } else { c.affiliations = sub }
+        }
+    }
+    sub
+}
+
+priv fn metadata(mut c: Conv, t: Walker, i: u64, parent: u32, preamble: bool) fails { docling.Error } {
+    let role = name(t,i)
+    let body = t.nodes[t.nodes[i].last]
+    if body.k != .Group { return }
+    let p = if role == "footnote" && !preamble { parent } else { role_parent(mut c,parent,role) }
+    let label: docling.doc.Label = match role {
+        "title" => .Title,
+        "thanks" | "footnote" | "altaffiliation" => .Footnote,
+        _ => .Text,
+    }
+    let f = Frame { parent: p, label, metadata: true }
+    let line = Line {}
+    if role == "altaffiliation" {
+        let opt = t.nodes[arg(t,i,0)]
+        if opt.k == .Group && opt.body < opt.end {
+            append(mut c,t,opt.body,opt.end,f,mut line,false)?
+            line.text.push(" ")
+        }
+    }
+    append(mut c,t,body.body,body.end,f,mut line,false)?
+    flush(mut c,f,mut line)?
+}
+
+priv fn process(mut c: Conv, t: Walker, start: u64, end: u64, f: Frame) fails { docling.Error } {
+    let line = Line {}
+    append(mut c,t,start,end,f,mut line,false)?
+    flush(mut c,f,mut line)?
+}
+
+priv fn level(key: str) -> u32 {
+    match key { "subsection" => 2, "subsubsection" => 3, "paragraph" => 4, "subparagraph" => 5, _ => 1 }
+}
+
+priv fn structural(mut c: Conv, t: Walker, i: u64, f: Frame) fails { docling.Error } {
+    let key = name(t,i)
+    let last = t.nodes[i].last
+    let a = t.nodes[last]
+    if is_macros_metadata(key) { metadata(mut c,t,i,f.parent,false)? }
+    else if is_macros_heading(key) && a.k == .Group {
+        process(mut c,t,a.body,a.end,Frame { parent: f.parent, heading: level(key) })?
+    } else if (key == "caption" || key == "captionof") && a.k == .Group {
+        process(mut c,t,a.body,a.end,Frame { parent: f.parent, label: .Caption })?
+    } else if key == "marginpar" {
+        let text = argument(mut c,t,last)?
+        if !text.is_empty() { let _ = c.d.text(.Footnote,normalize(text,false),f.parent) }
+    } else if key == "includegraphics" || key == "include" || key == "input" {
+        include_source(mut c,t,i,f)?
+    } else if key == "bibliography" && a.k == .Group {
+        process(mut c,t,a.body,a.end,Frame { parent: f.parent })?
+    } else if key == "newline" {
+        // docling adds an item for the line break, and its text ends up as a space.
+        let _ = paragraph(mut c.d,Frame { heading: 0, ..f }," ")
+    }
+}
+
+priv fn append(mut c: Conv, t: Walker, start: u64, end: u64, f: Frame, mut line: Line, inline: bool) fails { docling.Error } {
+    if c.depth > 96 { fail limit() }
+    c.depth += 1
+    let i = start
+    while i < end {
+        let n = t.nodes[i]
+        let next = n.end
+        // Only a text right after an item's label loses its first spaces.
+        if n.k != .Chars { line.trim_next = false }
+        if n.k == .Chars { chars(mut c,f,mut line,raw(t,i))? }
+        else if n.k == .Special { line.text.push(special_text(raw(t,i))) }
+        else if n.k == .Group {
+            if inline || text_only(t,n.body,n.end) {
+                if inline || has_math(c,t,n.body,n.end) { append(mut c,t,n.body,n.end,f,mut line,true)? }
+                else { line.text.push(plain(mut c,t,n.body,n.end,false)?) }
+            } else {
+                flush(mut c,f,mut line)?
+                process(mut c,t,n.body,n.end,Frame { heading: 0, ..f })?
+            }
+        } else if n.k == .Inline || (n.k == .Environment && name(t,i) == "math") {
+            let value = clean_math(mut c,t,i)?
+            if !value.is_empty() { inline_formula(mut line,value) }
+        } else if n.k == .Display {
+            flush(mut c,f,mut line)?
+            let value = clean_math(mut c,t,i)?
+            display(mut c,f,value)
+        } else if n.k == .Environment && !inline {
+            flush(mut c,f,mut line)?
+            let child = f
+            child.heading = 0
+            environment(mut c,t,i,child)?
+        } else if n.k == .Macro {
+            let key = name(t,i)
+            let a = t.nodes[n.last]
+            let styled = is_macros_text_formatting(key) || is_macros_text_style(key) || is_macros_color_inline(key)
+            if styled && a.k == .Group && has_math(c,t,a.body,a.end) {
+                append(mut c,t,a.body,a.end,f,mut line,true)?
+            } else if f.metadata && key == "parbox" {
+                append(mut c,t,a.body,a.end,f,mut line,false)?
+            } else if f.metadata && key == "and" { flush(mut c,f,mut line)? }
+            else if f.metadata && key == "inst" && a.k == .Group {
+                let marker = inner(t,n.last)
+                if !marker.is_empty() { inline_formula(mut line,"^{$marker}") }
+            } else if key == "ensuremath" {
+                if a.k == .Group && a.stop > a.start+1 {
+                    // The backend strips the first and last characters,
+                    // including on an unterminated group.
+                    let stop = a.stop-1
+                    while stop > a.start+1 && (t.s.byte(stop) & 0xc0) == 0x80 { stop -= 1 }
+                    let value = strip(t.s[a.start+1..stop]).to_owned()
+                    if !value.is_empty() { inline_formula(mut line,expand_math(mut c,value)?) }
+                }
+            } else if custom(c,key) is .Some(id) {
+                let call = invocation(mut c,t,i,end,id)?
+                next = call.next
+                let handled = false
+                if call.expanded && !c.defs.items[id].active && (call.value.contains("$$") || call.value.contains("\\ensuremath")) {
+                    let fragment = parse(call.value.clone(),[])?
+                    if has_math(c,fragment,1,fragment.nodes.len()) {
+                        c.defs.items[id].active = c.defs.items[id].count == 0
+                        append(mut c,fragment,1,fragment.nodes.len(),f,mut line,true)?
+                        c.defs.items[id].active = false
+                        if !raw(t,i).trim_end_view().ends_with(raw(t,i)) { line.text.push(" ") }
+                        handled = true
+                    }
+                }
+                if !handled { line.text.push(parsed_expansion(mut c,id,call.value)?) }
+                if !call.tail.is_empty() { chars(mut c,f,mut line,call.tail)? }
+            } else if key == "item" {
+                flush(mut c,f,mut line)?
+                let term = macro_text(mut c,t,i,true)?
+                line.text.push(term)
+                line.trim_next = !term.is_empty()
+            } else if key == "label" {
+                // A label does not interrupt the text around it.
+            } else if is_macros_structural(key) && !styled && symbol(key).is_empty() {
+                flush(mut c,f,mut line)?
+                structural(mut c,t,i,Frame { heading: 0, ..f })?
+            } else { line.text.push(macro_text(mut c,t,i,true)?) }
+        }
+        if line.text.len() > 33554432 { fail limit() }
+        i = next
+    }
+    c.depth -= 1
+}
+
+/// Damaged source can put the document environment inside a group or
+/// formula. Upstream searches for it independently of metadata traversal.
+priv fn document(t: Walker, start: u64, end: u64, depth: u32) -> u64 {
+    let i = start
+    while i < end {
+        let n = t.nodes[i]
+        if n.k == .Environment && name(t,i) == "document" { return i }
+        if depth < 10 && n.end > i+1 {
+            let found = document(t,i+1,n.end,depth+1)
+            if found != 0 { return found }
+        }
+        i = n.end
+    }
+    0
+}
+
+priv fn preamble(mut c: Conv, t: Walker, start: u64, end: u64, depth: u32) fails { docling.Error } {
+    let i = start
+    while i < end {
+        let n = t.nodes[i]
+        if n.k == .Environment && name(t,i) == "document" { break }
+        if n.k == .Macro && is_macros_metadata(name(t,i)) {
+            metadata(mut c,t,i,docling.doc.BODY,true)?
+        } else if depth < 10 && n.end > i+1 { preamble(mut c,t,i+1,n.end,depth+1)? }
+        i = n.end
+    }
+}
+
+pub fn convert(data: [u8], info: docling.Info) -> docling.doc.Doc fails { docling.Error } {
+    convert_with(data,info,Options {})?
+}
+
+pub fn convert_with(data: [u8], info: docling.Info, move options: Options) -> docling.doc.Doc fails { docling.Error } {
+    let c = Conv { files: options.resources, d: docling.doc.Doc.new(info.stem()), remaining: std.num.min(options.max_macro_expansions,50000),
+        chars: std.num.min(options.max_macro_expansion_chars,2000000) }
+    let source = decode(data)?.replace("\r\n","\n").replace("\r","\n")
+    let commands: Vec<SourceCommand> = []
+    let prepared = preprocess(mut c.defs,mut commands,source)?
+    let zeros: Vec<str> = []
+    for def in c.defs.items {
+        if def.count == 0 && !macro_spec(def.name).is_empty() { zeros.push(def.name.clone()) }
+    }
+    let t = parse(prepared,zeros)?
+    source_commands(mut c,t,commands)?
+    for j in 1..t.nodes.len() {
+        if t.nodes[j].k == .Macro && (name(t,j) == "newacronym" || name(t,j) == "newglossaryentry") {
+            register_glossary(mut c,t,j)?
+        }
+    }
+    preamble(mut c,t,1,t.nodes.len(),0)?
+    let id = document(t,1,t.nodes.len(),0)
+    if id == 0 { process(mut c,t,1,t.nodes.len(),Frame {})? }
+    else { process(mut c,t,t.nodes[id].body,t.nodes[id].end,Frame {})? }
+    c.d
+}

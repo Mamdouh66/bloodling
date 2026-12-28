@@ -1,0 +1,67 @@
+/// Video and audio in ODF slides, as `_add_odf_media_track` in upstream.
+namespace docling.odf
+
+/// `video/` or `audio/` for a MIME type, or else for a file name. Empty if it is neither.
+priv fn media_kind(mime: [u8], name: [u8]) -> view str {
+    let m = docling.text.strip(mime)
+    if m.len() >= 6 && m.eq_ignore_ascii_case(0, 6, "video/") { return "video/" }
+    if m.len() >= 6 && m.eq_ignore_ascii_case(0, 6, "audio/") { return "audio/" }
+    let guess = media_type(name)
+    if guess.starts_with("video/") { "video/" } else if guess.starts_with("audio/") { "audio/" } else { "" }
+}
+
+/// The MIME type of a media file by its extension.
+priv fn media_type(name: [u8]) -> view str {
+    let end = name.find_byte(0, name.find_byte(0, name.len(), '?'), '#')
+    let dot = std.bytes.rfind_byte(name[..end], '.') ?? return ""
+    if end - dot > 6 { return "" }
+    let ext = std.text.from_utf8_slice(name[dot + 1..end]) ?? return ""
+    match ext.lower() {
+        "mp4" => "video/mp4",
+        "webm" => "video/webm",
+        "mkv" => "video/x-matroska",
+        "mov" => "video/quicktime",
+        "m4v" => "video/x-m4v",
+        "wmv" => "video/x-ms-wmv",
+        "asf" => "video/x-ms-asf",
+        "avi" => "video/x-msvideo",
+        "mpg" | "mpeg" => "video/mpeg",
+        "flv" => "video/x-flv",
+        "mp3" => "audio/mpeg",
+        "m4a" => "audio/mp4",
+        "aac" => "audio/aac",
+        "ogg" => "audio/ogg",
+        "wav" => "audio/wav",
+        "flac" => "audio/flac",
+        "wma" => "audio/x-ms-wma",
+        "aiff" | "aif" => "audio/x-aiff",
+        _ => "",
+    }
+}
+
+/// Turn the media of a frame into a track. It takes the place of the frame's first picture, `picture`, and keeps the
+/// image as its cover.
+priv fn add_track(ctx: OdfCtx, mut doc: docling.doc.Doc, frame: u32, parent: u32, picture: u32) {
+    let dom = ctx.content
+    let plugin = dom.find_from(frame + 1, dom.end(frame), ctx.on.draw_plugin)
+    if plugin == docling.xml.NONE { return }
+    let place = dom.attr(plugin, ctx.on.xlink_href) ?? return
+    if place.starts_with("./") { place = place[2..] }
+    if place.len() == 0 || place.len() > 16384 || place.starts_with("data:") { return }
+    let name = std.text.from_utf8_slice(place) ?? return
+    let kind = media_kind(dom.attr(plugin, ctx.on.draw_mime_type) ?? b"", b"")
+    if kind == "" {
+        let listed = ctx.idx.manifest.get(name) ?? ""
+        kind = media_kind(listed, place)
+    }
+    let mime = media_type(place)
+    if kind == "audio/" && mime == "video/mp4" { mime = "audio/mp4" }
+    if kind == "" || !mime.starts_with(kind) { return }
+    let uri = std.bytes.Bytes.new()
+    docling.url.normalize(mut uri, name)
+    if picture == docling.doc.NONE {
+        let _ = doc.track(parent, mime, uri.view_of())
+        return
+    }
+    doc.to_track(picture, mime, uri.view_of())
+}

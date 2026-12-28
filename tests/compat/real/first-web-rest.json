@@ -1,0 +1,1172 @@
+{
+ "table": {
+  "html": {
+   "equal": 270,
+   "files": 274,
+   "md": 270,
+   "json": 270,
+   "exact": 270,
+   "bad": 0,
+   "different": 4,
+   "converted": 274
+  },
+  "total": {
+   "equal": 2459,
+   "files": 2572,
+   "md": 2497,
+   "json": 2459,
+   "exact": 2263,
+   "bad": 0,
+   "different": 56,
+   "only ours": 39,
+   "both refuse": 16,
+   "only docling": 1,
+   "stopped": 1,
+   "converted": 2516
+  },
+  "odf": {
+   "equal": 2189,
+   "files": 2298,
+   "md": 2227,
+   "json": 2189,
+   "exact": 1993,
+   "bad": 0,
+   "different": 52,
+   "only ours": 39,
+   "both refuse": 16,
+   "only docling": 1,
+   "stopped": 1,
+   "converted": 2242
+  }
+ },
+ "not_equal": [
+  {
+   "file": "libreoffice/sw/qa/core/data/html/pass/ofz391962477-1.html",
+   "kind": "html",
+   "seconds": 0.006,
+   "mb": 4.2,
+   "exact": false,
+   "md": false,
+   "first": "md:5: 'v align col/colgrouOLS=0 GUTTER=24marquee /&gt;&lt;\u00b2arquee /&gt;/&gt; v align col/colgrouOLS=2 GUTTER=32767&gt; &gt; Test Name: **ODF icons**' | 'v align col/colgrouOLS=0 GUTTER=24marquee /&gt;&lt;\ufffdarquee /&gt;/&gt; v align col/colgrouOLS=2 GUTTER=32767&gt; &gt; Test Name: **ODF icons**'",
+   "json": false,
+   "class": "different"
+  },
+  {
+   "file": "libreoffice/sw/qa/extras/layout/data/forcepoint91.html",
+   "kind": "html",
+   "seconds": 0.007,
+   "mb": 4.9,
+   "exact": false,
+   "md": false,
+   "first": "md:17: '| <!-- \ud83d\uddbc\ufe0f\u274c Image not available. Please use `PdfPipelineOptions(generate_picture_images=True)` -->  &lt;\u017btd&gt; |    |' | '| <!-- \ud83d\uddbc\ufe0f\u274c Image not available. Please use `PdfPipelineOptions(generate_picture_images=True)` -->  &lt;\u00aftd&gt; |    |'",
+   "json": false,
+   "class": "different"
+  },
+  {
+   "file": "libreoffice/sw/qa/core/data/html/pass/ofz53680-1.html",
+   "kind": "html",
+   "seconds": 0.005,
+   "mb": 4.1,
+   "exact": false,
+   "md": false,
+   "first": "md:1: '\u0157\u0117\u010c\\x12S\\x7fi\u0157\u0117\u00c4\u016a\u00a8\u00ae\u0157\u0117\u00c4\u016a\u0160\u00f6' | '\ufffd\ufffd\ufffd\\x12S\\x7fi\ufffd\ufffd\ufffd\ufffd\ufffd\ufffd\ufffd\ufffd\ufffd\ufffd\ufffd'",
+   "json": false,
+   "class": "different"
+  },
+  {
+   "file": "libreoffice/sw/qa/core/data/html/pass/ofz-msan-1.html",
+   "kind": "html",
+   "seconds": 0.006,
+   "mb": 4.2,
+   "exact": false,
+   "md": false,
+   "first": "md:3: '# /&gt;&lt; /&gt; p&gt; Policg&gt; e&gt; .c { margin: 10px; width: 350px; min-]height: 50px; borderr clear=all&gt; 2) lorem ipsum dol lore&gt; lorem ipsum dolro' | '# /&gt;&lt; /&gt; p&gt; Policg&gt; e&gt; .c { margin: 10px; width: 350px; min-]height: 50px; borderr clear=all&gt; 2) lorem ipsum dol lore&gt; lorem ipsum dolro'",
+   "json": false,
+   "class": "different"
+  },
+  {
+   "file": "libreoffice/sc/qa/uitest/data/tdf100793.ods",
+   "kind": "odf",
+   "seconds": 0.019,
+   "mb": 14.3,
+   "exact": false,
+   "md": false,
+   "first": "md:1308: '| \u00c9ch\u00e9ances   | 100 200 300 400 500 600 101 201 301 401 501 601   |' | '| \u00c9ch\u00e9ances   | 100\\r200\\r300\\r400\\r500\\r600\\r101\\r201\\r301\\r401\\r501\\r601   |'",
+   "json": false,
+   "class": "different"
+  },
+  {
+   "file": "libreoffice/odk/examples/basic/text/modifying_text_automatically/changing_appearance.odt",
+   "kind": "odf",
+   "seconds": 0.008,
+   "mb": 4.0,
+   "class": "only ours",
+   "docling": "ValueError: ConversionStatus.FAILURE: URI 'http://www.w3.org/2000/svg' not found",
+   "ours": ""
+  },
+  {
+   "file": "libreoffice/chart2/qa/extras/chart2dump/data/multiple_categories.ods",
+   "kind": "odf",
+   "seconds": 0.008,
+   "mb": 6.2,
+   "exact": false,
+   "md": true,
+   "json": false,
+   "first": "json:95: '          \"title\": \"Chart Title\",' | '          \"chart_data\": {'",
+   "class": "different"
+  },
+  {
+   "file": "libreoffice/sd/qa/unit/data/odp/tdf53970_linked.odp",
+   "kind": "odf",
+   "seconds": 0.005,
+   "mb": 4.1,
+   "exact": false,
+   "md": true,
+   "json": false,
+   "first": "json:37: '        },' | '        }'",
+   "class": "different"
+  },
+  {
+   "file": "libreoffice/chart2/qa/extras/chart2dump/data/percent_stacked_bar_chart.ods",
+   "kind": "odf",
+   "seconds": 0.006,
+   "mb": 4.7,
+   "exact": false,
+   "md": true,
+   "json": false,
+   "first": "json:104: '          \"title\": \"Annaul Revenue\",' | '          \"chart_data\": {'",
+   "class": "different"
+  },
+  {
+   "file": "libreoffice/xmlsecurity/qa/unit/signing/data/tdf42316.ott",
+   "kind": "odf",
+   "seconds": 0.006,
+   "mb": 4.0,
+   "class": "only ours",
+   "docling": "ValueError: ConversionStatus.FAILURE: An unexpected error occurred while opening the document tdf42316.ott.",
+   "ours": ""
+  },
+  {
+   "file": "libreoffice/chart2/qa/extras/chart2dump/data/percent_stacked_column_chart.ods",
+   "kind": "odf",
+   "seconds": 0.011,
+   "mb": 4.7,
+   "exact": false,
+   "md": true,
+   "json": false,
+   "first": "json:104: '          \"title\": \"Annaul Revenue\",' | '          \"chart_data\": {'",
+   "class": "different"
+  },
+  {
+   "file": "libreoffice/sw/qa/core/data/odt/pass/tdf112123.odt",
+   "kind": "odf",
+   "seconds": 0.007,
+   "mb": 3.7,
+   "class": "only ours",
+   "docling": "ValueError: ConversionStatus.FAILURE: xml:id : attribute value  is not an NCName, line 4, column 42 (<string>, line 4)",
+   "ours": ""
+  },
+  {
+   "file": "libreoffice/odk/examples/DevelopersGuide/BasicAndDialogs/FirstStepsBasic.odt",
+   "kind": "odf",
+   "seconds": 0.007,
+   "mb": 4.4,
+   "class": "only ours",
+   "docling": "ValueError: ConversionStatus.FAILURE: URI 'http://www.w3.org/2000/svg' not found",
+   "ours": ""
+  },
+  {
+   "file": "libreoffice/sc/qa/unit/data/ods/tdf75702_textLineBreak.ods",
+   "kind": "odf",
+   "seconds": 0.005,
+   "mb": 3.9,
+   "exact": false,
+   "md": true,
+   "json": false,
+   "first": "json:40: '      \"name\": \"sheet: None\",' | '      \"name\": \"sheet: \",'",
+   "class": "different"
+  },
+  {
+   "file": "libreoffice/sw/qa/filter/md/data/template.ott",
+   "kind": "odf",
+   "seconds": 0.01,
+   "mb": 4.1,
+   "class": "only ours",
+   "docling": "ValueError: ConversionStatus.FAILURE: An unexpected error occurred while opening the document template.ott.",
+   "ours": ""
+  },
+  {
+   "file": "libreoffice/sw/qa/extras/odfimport/data/tdf151375.ott",
+   "kind": "odf",
+   "seconds": 0.02,
+   "mb": 4.4,
+   "class": "only ours",
+   "docling": "ValueError: ConversionStatus.FAILURE: An unexpected error occurred while opening the document tdf151375.ott.",
+   "ours": ""
+  },
+  {
+   "file": "libreoffice/unoxml/qa/unit/data/TESTRDFA.odt",
+   "kind": "odf",
+   "seconds": 0.011,
+   "mb": 4.0,
+   "class": "only ours",
+   "docling": "ValueError: ConversionStatus.FAILURE: argument of type '_cython_3_3_2.cython_function_or_method' is not iterable",
+   "ours": ""
+  },
+  {
+   "file": "libreoffice/chart2/qa/extras/chart2dump/data/multiple_categories.odp",
+   "kind": "odf",
+   "seconds": 0.01,
+   "mb": 4.8,
+   "exact": false,
+   "md": true,
+   "json": false,
+   "first": "json:93: '          \"title\": \"Chart Title\",' | '          \"chart_data\": {'",
+   "class": "different"
+  },
+  {
+   "file": "libreoffice/chart2/qa/extras/data/odt/testEmptyCharts.odt",
+   "kind": "odf",
+   "seconds": 0.009,
+   "mb": 4.1,
+   "exact": false,
+   "md": false,
+   "first": "md:10: 'Other chart' | 'Other'",
+   "json": false,
+   "class": "different"
+  },
+  {
+   "file": "libreoffice/xmlsecurity/qa/unit/signing/data/encrypted_scriptsig_lo242.odt",
+   "kind": "odf",
+   "seconds": 0.006,
+   "mb": 3.1,
+   "class": "both refuse",
+   "docling": "ValueError: ConversionStatus.FAILURE: 'content.xml'",
+   "ours": "or: libreoffice/xmlsecurity/qa/unit/signing/data/encrypted_scriptsig_lo242.odt: this file is damaged: ODF archive missing content.xml"
+  },
+  {
+   "file": "libreoffice/xmlsecurity/qa/unit/signing/data/encrypted_scriptsig_odf13.odt",
+   "kind": "odf",
+   "seconds": 0.004,
+   "mb": 3.1,
+   "class": "both refuse",
+   "docling": "ValueError: ConversionStatus.FAILURE: Start tag expected, '<' not found, line 1, column 1 (<string>, line 1)",
+   "ours": "error: libreoffice/xmlsecurity/qa/unit/signing/data/encrypted_scriptsig_odf13.odt: this file is damaged: XML: not valid UTF-8"
+  },
+  {
+   "file": "libreoffice/chart2/qa/extras/chart2dump/data/normal_line_chart_lines_only.ods",
+   "kind": "odf",
+   "seconds": 0.014,
+   "mb": 4.7,
+   "exact": false,
+   "md": true,
+   "json": false,
+   "first": "json:104: '          \"title\": \"Annaul Revenue\",' | '          \"chart_data\": {'",
+   "class": "different"
+  },
+  {
+   "file": "libreoffice/sc/qa/unit/data/ods/too-many-cols-rows.ods",
+   "kind": "odf",
+   "seconds": 0.008,
+   "mb": 5.3,
+   "class": "only docling",
+   "ours": "error: libreoffice/sc/qa/unit/data/ods/too-many-cols-rows.ods: too large: table grid"
+  },
+  {
+   "file": "libreoffice/sw/qa/extras/layout/data/tdf40260.odt",
+   "kind": "odf",
+   "seconds": 0.007,
+   "mb": 4.2,
+   "exact": false,
+   "md": true,
+   "json": false,
+   "first": "json:63: '          \"title\": \"Graf z\\\\u00e1vislosti \\\\u03bbmin na 1/U\",' | '          \"chart_data\": {'",
+   "class": "different"
+  },
+  {
+   "file": "libreoffice/sw/qa/core/data/odt/fail/c2dfc5bd-8366-40e7-b862-55e13fdc52dc.odt",
+   "kind": "odf",
+   "seconds": 0.006,
+   "mb": 3.3,
+   "class": "both refuse",
+   "docling": "ValueError: ConversionStatus.FAILURE: Premature end of data in tag table line 4, line 10, column 1 (<string>, line 10)",
+   "ours": ": libreoffice/sw/qa/core/data/odt/fail/c2dfc5bd-8366-40e7-b862-55e13fdc52dc.odt: this file is damaged: XML: it ends inside an element"
+  },
+  {
+   "file": "libreoffice/odk/examples/basic/forms_and_controls/burger_factory.odt",
+   "kind": "odf",
+   "seconds": 0.005,
+   "mb": 4.1,
+   "class": "only ours",
+   "docling": "ValueError: ConversionStatus.FAILURE: URI 'http://www.w3.org/2000/svg' not found",
+   "ours": ""
+  },
+  {
+   "file": "libreoffice/sc/qa/uitest/data/tdf124896.ods",
+   "kind": "odf",
+   "seconds": 0.021,
+   "mb": 12.9,
+   "exact": false,
+   "md": true,
+   "json": false,
+   "first": "json:1742: '          \"title\": \"X-3*s\",' | '          \"chart_data\": {'",
+   "class": "different"
+  },
+  {
+   "file": "libreoffice/sw/qa/extras/odfexport/data/tdf131621.ott",
+   "kind": "odf",
+   "seconds": 0.005,
+   "mb": 4.4,
+   "class": "only ours",
+   "docling": "ValueError: ConversionStatus.FAILURE: An unexpected error occurred while opening the document tdf131621.ott.",
+   "ours": ""
+  },
+  {
+   "file": "libreoffice/chart2/qa/extras/chart2dump/data/stacked_bar_chart.ods",
+   "kind": "odf",
+   "seconds": 0.006,
+   "mb": 4.7,
+   "exact": false,
+   "md": true,
+   "json": false,
+   "first": "json:104: '          \"title\": \"Annaul Revenue\",' | '          \"chart_data\": {'",
+   "class": "different"
+  },
+  {
+   "file": "libreoffice/sc/qa/unit/data/ods/tdf134332.ods",
+   "kind": "odf",
+   "seconds": 0.019,
+   "mb": 10.7,
+   "class": "stopped",
+   "docling": "stopped after 120 seconds",
+   "ours": ""
+  },
+  {
+   "file": "libreoffice/chart2/qa/extras/chart2dump/data/column_chart_small_spacing.ods",
+   "kind": "odf",
+   "seconds": 0.008,
+   "mb": 4.7,
+   "exact": false,
+   "md": true,
+   "json": false,
+   "first": "json:104: '          \"title\": \"Annaul Revenue\",' | '          \"chart_data\": {'",
+   "class": "different"
+  },
+  {
+   "file": "libreoffice/chart2/qa/extras/chart2dump/data/axis_special_positioning.odp",
+   "kind": "odf",
+   "seconds": 0.008,
+   "mb": 4.3,
+   "exact": false,
+   "md": true,
+   "json": false,
+   "first": "json:93: '          \"title\": \"Annaul Revenue\",' | '          \"chart_data\": {'",
+   "class": "different"
+  },
+  {
+   "file": "libreoffice/sd/qa/unit/data/fdo71075.odp",
+   "kind": "odf",
+   "seconds": 0.006,
+   "mb": 4.2,
+   "exact": false,
+   "md": true,
+   "json": false,
+   "first": "json:93: '          \"title\": \"A lame chart\",' | '          \"chart_data\": {'",
+   "class": "different"
+  },
+  {
+   "file": "libreoffice/pyuno/qa/pytests/testdocuments/fdo74824.ods",
+   "kind": "odf",
+   "seconds": 0.006,
+   "mb": 3.9,
+   "exact": false,
+   "md": false,
+   "first": "md:1: '|    |' | '|   Variable Cost |   Variable Cost |'",
+   "json": false,
+   "class": "different"
+  },
+  {
+   "file": "libreoffice/package/qa/cppunit/data/unicode-path.odt",
+   "kind": "odf",
+   "seconds": 0.006,
+   "mb": 4.0,
+   "exact": false,
+   "md": false,
+   "first": "md:1: '2' | '1'",
+   "json": false,
+   "class": "different"
+  },
+  {
+   "file": "libreoffice/sc/qa/unit/data/ods/tdf136551.ods",
+   "kind": "odf",
+   "seconds": 0.081,
+   "mb": 54.2,
+   "class": "only ours",
+   "docling": "XMLSyntaxError: Resource limit exceeded: Buffer size limit exceeded, try XML_PARSE_HUGE\n, line 2, column 10923540 (<string>, line 2)",
+   "ours": ""
+  },
+  {
+   "file": "libreoffice/sw/qa/python/testdocuments/TESTMETA.odt",
+   "kind": "odf",
+   "seconds": 0.006,
+   "mb": 4.0,
+   "class": "only ours",
+   "docling": "ValueError: ConversionStatus.FAILURE: argument of type '_cython_3_3_2.cython_function_or_method' is not iterable",
+   "ours": ""
+  },
+  {
+   "file": "libreoffice/chart2/qa/extras/data/odt/axis-position.odt",
+   "kind": "odf",
+   "seconds": 0.006,
+   "mb": 4.5,
+   "exact": false,
+   "md": true,
+   "json": false,
+   "first": "json:63: '          \"title\": \"Time (seconds)\",' | '          \"chart_data\": {'",
+   "class": "different"
+  },
+  {
+   "file": "libreoffice/vcl/qa/cppunit/pdfexport/data/tdf105093.odp",
+   "kind": "odf",
+   "seconds": 0.006,
+   "mb": 4.3,
+   "exact": false,
+   "md": true,
+   "json": false,
+   "first": "json:34: '      \"children\": [' | '      \"children\": [],'",
+   "class": "different"
+  },
+  {
+   "file": "libreoffice/sw/qa/extras/ooxmlexport/data/tdf143269_missingEmbeddings.odt",
+   "kind": "odf",
+   "seconds": 0.009,
+   "mb": 4.3,
+   "exact": false,
+   "md": true,
+   "json": false,
+   "first": "json:78: '          \"title\": \"T\\\\u00edtulo del gr\\\\u00e1fico\",' | '          \"chart_data\": {'",
+   "class": "different"
+  },
+  {
+   "file": "libreoffice/sw/qa/core/data/odt/pass/tdf112101.odt",
+   "kind": "odf",
+   "seconds": 0.007,
+   "mb": 3.7,
+   "class": "only ours",
+   "docling": "ValueError: ConversionStatus.FAILURE: xml:id : attribute value  is not an NCName, line 4, column 88 (<string>, line 4)",
+   "ours": ""
+  },
+  {
+   "file": "libreoffice/odk/examples/basic/text/creating_an_index/index.odt",
+   "kind": "odf",
+   "seconds": 0.009,
+   "mb": 4.2,
+   "class": "only ours",
+   "docling": "ValueError: ConversionStatus.FAILURE: URI 'http://www.w3.org/2000/svg' not found",
+   "ours": ""
+  },
+  {
+   "file": "libreoffice/xmlsecurity/test_docs/documents/invalid_ooo2_x_macro5.odt",
+   "kind": "odf",
+   "seconds": 0.005,
+   "mb": 3.1,
+   "class": "both refuse",
+   "docling": "ConversionError: The source contains multiple documents. Use convert_all() to convert every document in the source.",
+   "ours": "error: libreoffice/xmlsecurity/test_docs/documents/invalid_ooo2_x_macro5.odt: this file is damaged: ODF archive missing content.xml"
+  },
+  {
+   "file": "libreoffice/sw/qa/extras/odfexport/data/rovas-numbering.odt",
+   "kind": "odf",
+   "seconds": 0.006,
+   "mb": 3.8,
+   "exact": false,
+   "md": false,
+   "first": "md:1: '1. A' | ''",
+   "json": false,
+   "class": "different"
+  },
+  {
+   "file": "libreoffice/chart2/qa/extras/chart2dump/data/formated_grid_line.ods",
+   "kind": "odf",
+   "seconds": 0.007,
+   "mb": 4.7,
+   "exact": false,
+   "md": true,
+   "json": false,
+   "first": "json:104: '          \"title\": \"Annaul Revenue\",' | '          \"chart_data\": {'",
+   "class": "different"
+  },
+  {
+   "file": "libreoffice/sw/qa/extras/ooxmlexport/data/tdf133771.odt",
+   "kind": "odf",
+   "seconds": 0.008,
+   "mb": 3.1,
+   "class": "both refuse",
+   "docling": "ValueError: ConversionStatus.FAILURE: Start tag expected, '<' not found, line 1, column 1 (<string>, line 1)",
+   "ours": "error: libreoffice/sw/qa/extras/ooxmlexport/data/tdf133771.odt: this file is damaged: XML: not valid UTF-8"
+  },
+  {
+   "file": "libreoffice/odk/examples/DevelopersGuide/BasicAndDialogs/CreatingDialogs/CreatingDialogs.odt",
+   "kind": "odf",
+   "seconds": 0.013,
+   "mb": 4.0,
+   "class": "only ours",
+   "docling": "ValueError: ConversionStatus.FAILURE: URI 'http://www.w3.org/2000/svg' not found",
+   "ours": ""
+  },
+  {
+   "file": "libreoffice/chart2/qa/extras/chart2dump/data/percent_stacked_column_chart.odp",
+   "kind": "odf",
+   "seconds": 0.006,
+   "mb": 4.3,
+   "exact": false,
+   "md": true,
+   "json": false,
+   "first": "json:93: '          \"title\": \"Annaul Revenue\",' | '          \"chart_data\": {'",
+   "class": "different"
+  },
+  {
+   "file": "libreoffice/xmlsecurity/test_docs/documents/invalid_ooo3_2_doc3.odt",
+   "kind": "odf",
+   "seconds": 0.007,
+   "mb": 4.0,
+   "class": "only ours",
+   "docling": "ConversionError: The source contains multiple documents. Use convert_all() to convert every document in the source.",
+   "ours": ""
+  },
+  {
+   "file": "libreoffice/xmlsecurity/qa/unit/signing/data/encryptedGPG_odf13.odt",
+   "kind": "odf",
+   "seconds": 0.007,
+   "mb": 3.1,
+   "class": "both refuse",
+   "docling": "ValueError: ConversionStatus.FAILURE: Start tag expected, '<' not found, line 1, column 1 (<string>, line 1)",
+   "ours": "error: libreoffice/xmlsecurity/qa/unit/signing/data/encryptedGPG_odf13.odt: this file is damaged: XML: not valid UTF-8"
+  },
+  {
+   "file": "libreoffice/sw/qa/core/data/odt/pass/CVE-2012-4233-1.odt",
+   "kind": "odf",
+   "seconds": 0.006,
+   "mb": 3.0,
+   "class": "both refuse",
+   "docling": "ValueError: ConversionStatus.FAILURE: An unexpected error occurred while opening the document CVE-2012-4233-1.odt.",
+   "ours": "error: libreoffice/sw/qa/core/data/odt/pass/CVE-2012-4233-1.odt: this file is damaged: not a readable ZIP archive"
+  },
+  {
+   "file": "libreoffice/sc/qa/uitest/data/tdf54768.ods",
+   "kind": "odf",
+   "seconds": 0.006,
+   "mb": 4.0,
+   "exact": false,
+   "md": false,
+   "first": "md:1: '|    |    |    |    |' | ''",
+   "json": false,
+   "class": "different"
+  },
+  {
+   "file": "libreoffice/chart2/qa/extras/chart2dump/data/normal_line_chart_lines_and_points.ods",
+   "kind": "odf",
+   "seconds": 0.005,
+   "mb": 4.7,
+   "exact": false,
+   "md": true,
+   "json": false,
+   "first": "json:104: '          \"title\": \"Annaul Revenue\",' | '          \"chart_data\": {'",
+   "class": "different"
+  },
+  {
+   "file": "libreoffice/chart2/qa/extras/chart2dump/data/stacked_area_chart.ods",
+   "kind": "odf",
+   "seconds": 0.006,
+   "mb": 4.7,
+   "exact": false,
+   "md": false,
+   "first": "md:27: '| Annaul Revenue  <!-- \ud83d\uddbc\ufe0f\u274c Image not available. Please use `PdfPipelineOptions(generate_picture_images=True)` -->  Other chart  &#124;                          ' | '| Annaul Revenue  <!-- \ud83d\uddbc\ufe0f\u274c Image not available. Please use `PdfPipelineOptions(generate_picture_images=True)` -->  Other  &#124;                                '",
+   "json": false,
+   "class": "different"
+  },
+  {
+   "file": "libreoffice/sw/qa/uibase/shells/data/docStructureChartExampleOriginal.odt",
+   "kind": "odf",
+   "seconds": 0.005,
+   "mb": 4.2,
+   "exact": false,
+   "md": false,
+   "first": "md:18: 'Other chart' | 'Other'",
+   "json": false,
+   "class": "different"
+  },
+  {
+   "file": "libreoffice/sw/qa/core/data/odt/pass/tdf112122.odt",
+   "kind": "odf",
+   "seconds": 0.006,
+   "mb": 3.7,
+   "class": "only ours",
+   "docling": "ValueError: ConversionStatus.FAILURE: xml:id : attribute value  is not an NCName, line 4, column 78 (<string>, line 4)",
+   "ours": ""
+  },
+  {
+   "file": "libreoffice/chart2/qa/extras/data/ods/tdf39052.ods",
+   "kind": "odf",
+   "seconds": 0.006,
+   "mb": 4.3,
+   "exact": false,
+   "md": true,
+   "json": false,
+   "first": "json:95: '          \"title\": \"This is3 a custom erte1\\\\n2dfgd chart title\",' | '          \"chart_data\": {'",
+   "class": "different"
+  },
+  {
+   "file": "libreoffice/sd/qa/unit/data/odp/pass/EDB-26517-1.odp",
+   "kind": "odf",
+   "seconds": 0.006,
+   "mb": 3.0,
+   "class": "both refuse",
+   "docling": "ValueError: ConversionStatus.FAILURE: An unexpected error occurred while opening the document EDB-26517-1.odp.",
+   "ours": "error: libreoffice/sd/qa/unit/data/odp/pass/EDB-26517-1.odp: this file is damaged: not a readable ZIP archive"
+  },
+  {
+   "file": "libreoffice/chart2/qa/extras/data/odp/tdf123206.odp",
+   "kind": "odf",
+   "seconds": 0.009,
+   "mb": 4.3,
+   "exact": false,
+   "md": true,
+   "json": false,
+   "first": "json:93: '          \"title\": \"Sales\",' | '          \"chart_data\": {'",
+   "class": "different"
+  },
+  {
+   "file": "libreoffice/libreofficekit/qa/data/join/calc-object-offset.ods",
+   "kind": "odf",
+   "seconds": 0.007,
+   "mb": 4.4,
+   "exact": false,
+   "md": false,
+   "first": "md:24: '| <!-- \ud83d\uddbc\ufe0f\u274c Image not available. Please use `PdfPipelineOptions(generate_picture_images=True)` -->  Other chart  &#124;                        &#124; Column E   ' | '| <!-- \ud83d\uddbc\ufe0f\u274c Image not available. Please use `PdfPipelineOptions(generate_picture_images=True)` -->  Other  &#124;                        &#124; Column E         '",
+   "json": false,
+   "class": "different"
+  },
+  {
+   "file": "libreoffice/sw/qa/extras/odfexport/data/sha1_wrong.odt",
+   "kind": "odf",
+   "seconds": 0.005,
+   "mb": 3.1,
+   "class": "both refuse",
+   "docling": "ValueError: ConversionStatus.FAILURE: Start tag expected, '<' not found, line 1, column 1 (<string>, line 1)",
+   "ours": "error: libreoffice/sw/qa/extras/odfexport/data/sha1_wrong.odt: this file is damaged: XML: not valid UTF-8"
+  },
+  {
+   "file": "libreoffice/chart2/qa/extras/chart2dump/data/normal_line_chart_points_only.ods",
+   "kind": "odf",
+   "seconds": 0.006,
+   "mb": 4.7,
+   "exact": false,
+   "md": true,
+   "json": false,
+   "first": "json:104: '          \"title\": \"Annaul Revenue\",' | '          \"chart_data\": {'",
+   "class": "different"
+  },
+  {
+   "file": "libreoffice/odk/examples/java/ToDo/ToDo.ods",
+   "kind": "odf",
+   "seconds": 0.006,
+   "mb": 4.5,
+   "class": "only ours",
+   "docling": "ValueError: ConversionStatus.FAILURE: URI 'http://www.w3.org/2000/svg' not found",
+   "ours": ""
+  },
+  {
+   "file": "libreoffice/odk/examples/java/Spreadsheet/CalcAddins.ods",
+   "kind": "odf",
+   "seconds": 0.004,
+   "mb": 4.1,
+   "class": "only ours",
+   "docling": "ValueError: ConversionStatus.FAILURE: URI 'http://www.w3.org/2000/svg' not found",
+   "ours": ""
+  },
+  {
+   "file": "libreoffice/odk/examples/java/PropertySet/PropertySet.odt",
+   "kind": "odf",
+   "seconds": 0.005,
+   "mb": 4.0,
+   "class": "only ours",
+   "docling": "ValueError: ConversionStatus.FAILURE: URI 'http://www.w3.org/2000/svg' not found",
+   "ours": ""
+  },
+  {
+   "file": "libreoffice/sw/qa/extras/odfexport/data/fdo38244.odt",
+   "kind": "odf",
+   "seconds": 0.006,
+   "mb": 4.1,
+   "exact": false,
+   "md": true,
+   "json": false,
+   "first": "json:75: '      \"orig\": \"[author: Miklos, time: 2012-07-09T07:35:00]: First comment.\",' | '      \"orig\": \"[author: Miklos (M), time: 2012-07-09T07:35:00]: First comment.\",'",
+   "class": "different"
+  },
+  {
+   "file": "libreoffice/chart2/qa/extras/chart2dump/data/minor_grid.ods",
+   "kind": "odf",
+   "seconds": 0.006,
+   "mb": 4.8,
+   "exact": false,
+   "md": true,
+   "json": false,
+   "first": "json:104: '          \"title\": \"Annaul Revenue\",' | '          \"chart_data\": {'",
+   "class": "different"
+  },
+  {
+   "file": "libreoffice/sd/qa/unit/data/odp/slide-video-thumbnail.odp",
+   "kind": "odf",
+   "seconds": 0.008,
+   "mb": 4.3,
+   "exact": false,
+   "md": true,
+   "json": false,
+   "first": "json:39: '          \"$ref\": \"#/tracks/0\"' | '          \"$ref\": \"#/pictures/0\"'",
+   "class": "different"
+  },
+  {
+   "file": "libreoffice/odk/examples/basic/text/modifying_text_automatically/replacing_text.odt",
+   "kind": "odf",
+   "seconds": 0.005,
+   "mb": 4.0,
+   "class": "only ours",
+   "docling": "ValueError: ConversionStatus.FAILURE: URI 'http://www.w3.org/2000/svg' not found",
+   "ours": ""
+  },
+  {
+   "file": "libreoffice/sw/qa/core/exportdata/rtf/pass/abi7407.odt",
+   "kind": "odf",
+   "seconds": 0.008,
+   "mb": 4.1,
+   "exact": false,
+   "md": false,
+   "first": "md:1: '| \"Inner table.\" \"Second inner row.\" Outer table.   |' | '| Inner table. Second inner row. Outer table.   |'",
+   "json": false,
+   "class": "different"
+  },
+  {
+   "file": "libreoffice/chart2/qa/extras/chart2dump/data/normal_column_chart.ods",
+   "kind": "odf",
+   "seconds": 0.005,
+   "mb": 4.7,
+   "exact": false,
+   "md": true,
+   "json": false,
+   "first": "json:104: '          \"title\": \"Annaul Revenue\",' | '          \"chart_data\": {'",
+   "class": "different"
+  },
+  {
+   "file": "libreoffice/chart2/qa/extras/chart2dump/data/simple_chart.ods",
+   "kind": "odf",
+   "seconds": 0.007,
+   "mb": 4.7,
+   "exact": false,
+   "md": true,
+   "json": false,
+   "first": "json:104: '          \"title\": \"Annual Revenue\",' | '          \"chart_data\": {'",
+   "class": "different"
+  },
+  {
+   "file": "libreoffice/odk/examples/DevelopersGuide/Drawing/SimplePresentation.odp",
+   "kind": "odf",
+   "seconds": 0.076,
+   "mb": 18.4,
+   "class": "only ours",
+   "docling": "ValueError: ConversionStatus.FAILURE: URI 'http://www.w3.org/2000/svg' not found",
+   "ours": ""
+  },
+  {
+   "file": "libreoffice/odk/examples/DevelopersGuide/Components/CppComponent/SimpleComponent.odt",
+   "kind": "odf",
+   "seconds": 0.007,
+   "mb": 3.9,
+   "class": "only ours",
+   "docling": "ValueError: ConversionStatus.FAILURE: URI 'http://www.w3.org/2000/svg' not found",
+   "ours": ""
+  },
+  {
+   "file": "libreoffice/filter/qa/unit/data/impress.otp",
+   "kind": "odf",
+   "seconds": 0.007,
+   "mb": 4.2,
+   "class": "only ours",
+   "docling": "ValueError: ConversionStatus.FAILURE: An unexpected error occurred while opening the document impress.otp.",
+   "ours": ""
+  },
+  {
+   "file": "libreoffice/sw/qa/python/testdocuments/fdo39694.ott",
+   "kind": "odf",
+   "seconds": 0.005,
+   "mb": 4.1,
+   "class": "only ours",
+   "docling": "ValueError: ConversionStatus.FAILURE: An unexpected error occurred while opening the document fdo39694.ott.",
+   "ours": ""
+  },
+  {
+   "file": "libreoffice/chart2/qa/extras/chart2dump/data/formated_axis_lines.odp",
+   "kind": "odf",
+   "seconds": 0.006,
+   "mb": 4.3,
+   "exact": false,
+   "md": true,
+   "json": false,
+   "first": "json:93: '          \"title\": \"Annaul Revenue\",' | '          \"chart_data\": {'",
+   "class": "different"
+  },
+  {
+   "file": "libreoffice/sc/qa/unit/data/ods/tdf112780.ods",
+   "kind": "odf",
+   "seconds": 0.008,
+   "mb": 7.3,
+   "class": "only ours",
+   "docling": "ValueError: ConversionStatus.FAILURE: An unexpected error occurred while opening the document tdf112780.ods.",
+   "ours": ""
+  },
+  {
+   "file": "libreoffice/sw/qa/extras/ooxmlexport/data/floattable-nested-cell-start.odt",
+   "kind": "odf",
+   "seconds": 0.005,
+   "mb": 4.2,
+   "exact": false,
+   "md": false,
+   "first": "md:1: '| A1  A1-2                   | B1   |' | '| A1  A1-2           | B1   |'",
+   "json": false,
+   "class": "different"
+  },
+  {
+   "file": "libreoffice/sw/qa/core/data/odt/fail/tdf102018.odt",
+   "kind": "odf",
+   "seconds": 0.007,
+   "mb": 3.3,
+   "class": "both refuse",
+   "docling": "ValueError: ConversionStatus.FAILURE: Premature end of data in tag document-styles line 1, line 1, column 1509 (<string>, line 1)",
+   "ours": "error: libreoffice/sw/qa/core/data/odt/fail/tdf102018.odt: this file is damaged: XML: it ends inside an element"
+  },
+  {
+   "file": "libreoffice/odk/examples/DevelopersGuide/Spreadsheet/ExampleAddIn.ods",
+   "kind": "odf",
+   "seconds": 0.005,
+   "mb": 4.2,
+   "class": "only ours",
+   "docling": "ValueError: ConversionStatus.FAILURE: URI 'http://www.w3.org/2000/svg' not found",
+   "ours": ""
+  },
+  {
+   "file": "libreoffice/sc/qa/unit/data/ods/tdf141914.ods",
+   "kind": "odf",
+   "seconds": 0.006,
+   "mb": 5.8,
+   "exact": false,
+   "md": true,
+   "json": false,
+   "first": "json:176: '          \"title\": \"AF\",' | '          \"chart_data\": {'",
+   "class": "different"
+  },
+  {
+   "file": "libreoffice/odk/examples/basic/text/modifying_text_automatically/inserting_bookmarks.odt",
+   "kind": "odf",
+   "seconds": 0.007,
+   "mb": 4.0,
+   "class": "only ours",
+   "docling": "ValueError: ConversionStatus.FAILURE: URI 'http://www.w3.org/2000/svg' not found",
+   "ours": ""
+  },
+  {
+   "file": "libreoffice/filter/qa/unit/data/writer.ott",
+   "kind": "odf",
+   "seconds": 0.008,
+   "mb": 4.0,
+   "class": "only ours",
+   "docling": "ValueError: ConversionStatus.FAILURE: An unexpected error occurred while opening the document writer.ott.",
+   "ours": ""
+  },
+  {
+   "file": "libreoffice/sw/qa/extras/mailmerge/data/pagecounttest.ott",
+   "kind": "odf",
+   "seconds": 0.009,
+   "mb": 4.0,
+   "class": "only ours",
+   "docling": "ValueError: ConversionStatus.FAILURE: An unexpected error occurred while opening the document pagecounttest.ott.",
+   "ours": ""
+  },
+  {
+   "file": "libreoffice/chart2/qa/extras/chart2dump/data/vertical_grid.ods",
+   "kind": "odf",
+   "seconds": 0.007,
+   "mb": 4.7,
+   "exact": false,
+   "md": true,
+   "json": false,
+   "first": "json:104: '          \"title\": \"Annaul Revenue\",' | '          \"chart_data\": {'",
+   "class": "different"
+  },
+  {
+   "file": "libreoffice/xmloff/qa/unit/data/video-snapshot.odp",
+   "kind": "odf",
+   "seconds": 0.008,
+   "mb": 4.3,
+   "exact": false,
+   "md": true,
+   "json": false,
+   "first": "json:39: '          \"$ref\": \"#/tracks/0\"' | '          \"$ref\": \"#/pictures/0\"'",
+   "class": "different"
+  },
+  {
+   "file": "libreoffice/sc/qa/unit/data/ods/passwordOld.ods",
+   "kind": "odf",
+   "seconds": 0.006,
+   "mb": 3.1,
+   "class": "both refuse",
+   "docling": "XMLSyntaxError: Start tag expected, '<' not found, line 1, column 1 (<string>, line 1)",
+   "ours": "error: libreoffice/sc/qa/unit/data/ods/passwordOld.ods: this file is damaged: XML: not valid UTF-8"
+  },
+  {
+   "file": "libreoffice/odk/examples/DevelopersGuide/Text/TextTemplateWithUserFields.odt",
+   "kind": "odf",
+   "seconds": 0.007,
+   "mb": 3.9,
+   "class": "only ours",
+   "docling": "ValueError: ConversionStatus.FAILURE: URI 'http://www.w3.org/2000/svg' not found",
+   "ours": ""
+  },
+  {
+   "file": "libreoffice/chart2/qa/extras/chart2dump/data/stacked_column_chart.ods",
+   "kind": "odf",
+   "seconds": 0.008,
+   "mb": 4.7,
+   "exact": false,
+   "md": true,
+   "json": false,
+   "first": "json:104: '          \"title\": \"Annaul Revenue\",' | '          \"chart_data\": {'",
+   "class": "different"
+  },
+  {
+   "file": "libreoffice/package/qa/cppunit/data/tdf163364.ods",
+   "kind": "odf",
+   "seconds": 0.006,
+   "mb": 4.1,
+   "class": "only ours",
+   "docling": "ConversionError: The source contains multiple documents. Use convert_all() to convert every document in the source.",
+   "ours": ""
+  },
+  {
+   "file": "libreoffice/filter/qa/unit/data/calc.ots",
+   "kind": "odf",
+   "seconds": 0.009,
+   "mb": 4.1,
+   "class": "only ours",
+   "docling": "ValueError: ConversionStatus.FAILURE: An unexpected error occurred while opening the document calc.ots.",
+   "ours": ""
+  },
+  {
+   "file": "libreoffice/sw/qa/extras/uiwriter/data/testInconsistentBookmark.ott",
+   "kind": "odf",
+   "seconds": 0.007,
+   "mb": 4.1,
+   "class": "only ours",
+   "docling": "ValueError: ConversionStatus.FAILURE: An unexpected error occurred while opening the document testInconsistentBookmark.ott.",
+   "ours": ""
+  },
+  {
+   "file": "libreoffice/sw/qa/extras/layout/data/tdf134298.ott",
+   "kind": "odf",
+   "seconds": 0.009,
+   "mb": 4.3,
+   "class": "only ours",
+   "docling": "ValueError: ConversionStatus.FAILURE: An unexpected error occurred while opening the document tdf134298.ott.",
+   "ours": ""
+  },
+  {
+   "file": "libreoffice/sw/qa/extras/odfexport/data/table-in-frame-in-table-in-header-base.odt",
+   "kind": "odf",
+   "seconds": 0.009,
+   "mb": 4.1,
+   "exact": false,
+   "md": true,
+   "json": false,
+   "first": "json:81: '            \"text\": \"As char frame.\\\\n\\\\\"TABLE\\\\\"\",' | '            \"text\": \"As char frame.\\\\nTABLE\",'",
+   "class": "different"
+  },
+  {
+   "file": "libreoffice/sw/qa/extras/odfexport/data/fdo60769.odt",
+   "kind": "odf",
+   "seconds": 0.014,
+   "mb": 4.1,
+   "exact": false,
+   "md": true,
+   "json": false,
+   "first": "json:78: '      \"orig\": \"[author: Miklos, time: 2013-03-19T16:29:00]: text\",' | '      \"orig\": \"[author: Miklos (M), time: 2013-03-19T16:29:00]: text\",'",
+   "class": "different"
+  },
+  {
+   "file": "libreoffice/sw/qa/python/testdocuments/XNamedGraph.ott",
+   "kind": "odf",
+   "seconds": 0.011,
+   "mb": 4.5,
+   "class": "only ours",
+   "docling": "ValueError: ConversionStatus.FAILURE: An unexpected error occurred while opening the document XNamedGraph.ott.",
+   "ours": ""
+  },
+  {
+   "file": "libreoffice/xmlsecurity/qa/unit/signing/data/tdf42316_odt12.ott",
+   "kind": "odf",
+   "seconds": 0.007,
+   "mb": 3.9,
+   "class": "only ours",
+   "docling": "ValueError: ConversionStatus.FAILURE: An unexpected error occurred while opening the document tdf42316_odt12.ott.",
+   "ours": ""
+  },
+  {
+   "file": "libreoffice/chart2/qa/extras/data/odt/tdf108022.odt",
+   "kind": "odf",
+   "seconds": 0.007,
+   "mb": 4.2,
+   "exact": false,
+   "md": true,
+   "json": false,
+   "first": "json:96: '          \"title\": \"Chart 1 with long column names\",' | '          \"chart_data\": {'",
+   "class": "different"
+  },
+  {
+   "file": "libreoffice/sc/qa/unit/data/ods/password.ods",
+   "kind": "odf",
+   "seconds": 0.006,
+   "mb": 3.1,
+   "class": "both refuse",
+   "docling": "XMLSyntaxError: Start tag expected, '<' not found, line 1, column 1 (<string>, line 1)",
+   "ours": "error: libreoffice/sc/qa/unit/data/ods/password.ods: this file is damaged: XML: not valid UTF-8"
+  },
+  {
+   "file": "libreoffice/chart2/qa/extras/chart2dump/data/default_formated_axis.odp",
+   "kind": "odf",
+   "seconds": 0.005,
+   "mb": 4.4,
+   "exact": false,
+   "md": true,
+   "json": false,
+   "first": "json:93: '          \"title\": \"Annaul Revenue\",' | '          \"chart_data\": {'",
+   "class": "different"
+  },
+  {
+   "file": "libreoffice/odk/examples/DevelopersGuide/BasicAndDialogs/ToolkitControls/ToolkitControls.odt",
+   "kind": "odf",
+   "seconds": 0.007,
+   "mb": 4.0,
+   "class": "only ours",
+   "docling": "ValueError: ConversionStatus.FAILURE: URI 'http://www.w3.org/2000/svg' not found",
+   "ours": ""
+  },
+  {
+   "file": "libreoffice/odk/examples/DevelopersGuide/Charts/java/AddInChart.ods",
+   "kind": "odf",
+   "seconds": 0.009,
+   "mb": 4.5,
+   "exact": false,
+   "md": false,
+   "first": "md:1: '| Row I   | Row II   | Row III   | Row IV   | Row V   |' | '| Row I                                                                                                                                                         '",
+   "json": false,
+   "class": "different"
+  },
+  {
+   "file": "libreoffice/chart2/qa/extras/chart2dump/data/horizontal_grid.ods",
+   "kind": "odf",
+   "seconds": 0.007,
+   "mb": 4.7,
+   "exact": false,
+   "md": true,
+   "json": false,
+   "first": "json:104: '          \"title\": \"Annaul Revenue\",' | '          \"chart_data\": {'",
+   "class": "different"
+  },
+  {
+   "file": "libreoffice/xmlsecurity/qa/unit/signing/data/encryptedGPG.odt",
+   "kind": "odf",
+   "seconds": 0.01,
+   "mb": 3.1,
+   "class": "both refuse",
+   "docling": "ValueError: ConversionStatus.FAILURE: Start tag expected, '<' not found, line 1, column 1 (<string>, line 1)",
+   "ours": "error: libreoffice/xmlsecurity/qa/unit/signing/data/encryptedGPG.odt: this file is damaged: XML: not valid UTF-8"
+  },
+  {
+   "file": "libreoffice/sw/qa/extras/odfexport/data/sha1_correct.odt",
+   "kind": "odf",
+   "seconds": 0.005,
+   "mb": 3.1,
+   "class": "both refuse",
+   "docling": "ValueError: ConversionStatus.FAILURE: Start tag expected, '<' not found, line 1, column 1 (<string>, line 1)",
+   "ours": "error: libreoffice/sw/qa/extras/odfexport/data/sha1_correct.odt: this file is damaged: XML: not valid UTF-8"
+  },
+  {
+   "file": "libreoffice/chart2/qa/extras/chart2dump/data/normal_bar_chart.ods",
+   "kind": "odf",
+   "seconds": 0.006,
+   "mb": 4.7,
+   "exact": false,
+   "md": true,
+   "json": false,
+   "first": "json:104: '          \"title\": \"Annaul Revenue\",' | '          \"chart_data\": {'",
+   "class": "different"
+  },
+  {
+   "file": "libreoffice/sw/qa/core/data/odt/fail/82fff64a-0a21-4b09-bbdc-2914a5a150f0.odt",
+   "kind": "odf",
+   "seconds": 0.009,
+   "mb": 3.2,
+   "class": "both refuse",
+   "docling": "ValueError: ConversionStatus.FAILURE: Namespace prefix office on document-content is not defined, line 1, column 860 (<string>, line 1)",
+   "ours": "libreoffice/sw/qa/core/data/odt/fail/82fff64a-0a21-4b09-bbdc-2914a5a150f0.odt: this file is damaged: XML: a prefix without a namespace"
+  },
+  {
+   "file": "libreoffice/sw/qa/extras/layout/data/tdf130242.odt",
+   "kind": "odf",
+   "seconds": 0.008,
+   "mb": 4.1,
+   "exact": false,
+   "md": false,
+   "first": "md:3: 'Other chart' | 'Other'",
+   "json": false,
+   "class": "different"
+  },
+  {
+   "file": "libreoffice/sw/qa/core/data/odt/fail/forcepoint-dtor-1.odt",
+   "kind": "odf",
+   "seconds": 0.007,
+   "mb": 4.1,
+   "class": "both refuse",
+   "docling": "ValueError: ConversionStatus.FAILURE: 'content.xml'",
+   "ours": "error: libreoffice/sw/qa/core/data/odt/fail/forcepoint-dtor-1.odt: this file is damaged: not a readable ZIP archive"
+  },
+  {
+   "file": "libreoffice/sw/qa/python/testdocuments/TESTXMLID.odt",
+   "kind": "odf",
+   "seconds": 0.007,
+   "mb": 4.1,
+   "class": "only ours",
+   "docling": "ValueError: ConversionStatus.FAILURE: Input object is not an XML element: lxml.etree._Comment",
+   "ours": ""
+  },
+  {
+   "file": "libreoffice/chart2/qa/extras/chart2dump/data/percent_stacked_area_chart.ods",
+   "kind": "odf",
+   "seconds": 0.006,
+   "mb": 4.8,
+   "exact": false,
+   "md": false,
+   "first": "md:27: '| Annaul Revenue  <!-- \ud83d\uddbc\ufe0f\u274c Image not available. Please use `PdfPipelineOptions(generate_picture_images=True)` -->  Other chart  &#124;                          ' | '| Annaul Revenue  <!-- \ud83d\uddbc\ufe0f\u274c Image not available. Please use `PdfPipelineOptions(generate_picture_images=True)` -->  Other  &#124;                                '",
+   "json": false,
+   "class": "different"
+  },
+  {
+   "file": "libreoffice/sw/qa/extras/mailmerge/data/missing-default-line-color.ott",
+   "kind": "odf",
+   "seconds": 0.006,
+   "mb": 4.6,
+   "class": "only ours",
+   "docling": "ValueError: ConversionStatus.FAILURE: An unexpected error occurred while opening the document missing-default-line-color.ott.",
+   "ours": ""
+  }
+ ]
+}

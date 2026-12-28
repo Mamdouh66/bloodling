@@ -1,0 +1,615 @@
+/// ODF package loading (ZIP + XML), interned XML names, O(1) style index, formatting & visibility
+/// resolution, list styles, and comment thread extraction.
+namespace docling.odf
+
+pub struct OdfNames {
+    // Office
+    pub office_body: u32
+    pub office_text: u32
+    pub office_spreadsheet: u32
+    pub office_presentation: u32
+    pub office_styles: u32
+    pub office_auto_styles: u32
+    pub office_font_decls: u32
+    pub office_master_styles: u32
+    pub office_annotation: u32
+    pub office_name: u32
+    pub office_value_type: u32
+    pub office_value: u32
+    pub office_boolean_value: u32
+    pub office_date_value: u32
+    pub office_time_value: u32
+    pub office_string_value: u32
+    // Text
+    pub text_p: u32
+    pub text_h: u32
+    pub text_span: u32
+    pub text_a: u32
+    pub text_s: u32
+    pub text_c: u32
+    pub text_tab: u32
+    pub text_line_break: u32
+    pub text_list: u32
+    pub text_list_item: u32
+    pub text_list_style: u32
+    pub text_list_lvl_num: u32
+    pub text_list_lvl_bul: u32
+    pub text_list_lvl_img: u32
+    pub text_level: u32
+    pub text_start_value: u32
+    pub text_section: u32
+    pub text_note: u32
+    pub text_note_citation: u32
+    pub text_note_body: u32
+    pub text_tracked_changes: u32
+    pub text_style_name: u32
+    pub text_outline_level: u32
+    pub text_display: u32
+    // Table
+    pub table_table: u32
+    pub table_name: u32
+    pub table_style_name: u32
+    pub table_display: u32
+    pub table_row: u32
+    pub table_rows: u32
+    pub table_header_rows: u32
+    pub table_row_group: u32
+    pub table_cell: u32
+    pub table_covered_cell: u32
+    pub table_shapes: u32
+    pub table_rows_repeated: u32
+    pub table_cols_repeated: u32
+    pub table_column: u32
+    pub table_rows_spanned: u32
+    pub table_cols_spanned: u32
+    // Style & FO
+    pub style_style: u32
+    pub style_name: u32
+    pub style_family: u32
+    pub style_parent_style_name: u32
+    pub style_display_name: u32
+    pub style_master_page_name: u32
+    pub style_next_style_name: u32
+    pub style_master_page: u32
+    pub style_text_props: u32
+    pub style_draw_page_props: u32
+    pub style_header: u32
+    pub style_header_left: u32
+    pub style_header_first: u32
+    pub style_footer: u32
+    pub style_footer_left: u32
+    pub style_footer_first: u32
+    pub style_display: u32
+    pub style_font_weight_asian: u32
+    pub style_font_weight_complex: u32
+    pub style_font_style_asian: u32
+    pub style_font_style_complex: u32
+    pub style_underline_style: u32
+    pub style_line_through_style: u32
+    pub style_line_through_type: u32
+    pub style_text_position: u32
+    pub style_num_prefix: u32
+    pub style_num_suffix: u32
+    pub style_num_format: u32
+    pub style_num_letter_sync: u32
+    pub fo_font_weight: u32
+    pub fo_font_style: u32
+    // Draw & Presentation
+    pub draw_page: u32
+    pub draw_name: u32
+    pub draw_style_name: u32
+    pub draw_frame: u32
+    pub draw_image: u32
+    pub draw_object: u32
+    pub draw_plugin: u32
+    pub draw_text_box: u32
+    pub draw_g: u32
+    pub draw_custom_shape: u32
+    pub draw_mime_type: u32
+    pub pres_notes: u32
+    pub pres_class: u32
+    pub pres_visibility: u32
+    // Links, DC, Meta, Manifest
+    pub xlink_href: u32
+    pub dc_creator: u32
+    pub dc_date: u32
+    pub meta_creator_initials: u32
+    pub loext_sender_initials: u32
+    pub manifest_entry: u32
+    pub manifest_full_path: u32
+    pub manifest_media_type: u32
+}
+
+pub fn intern_odf_names(mut n: docling.xml.Names) -> OdfNames {
+    OdfNames {
+        office_body: n.id("office:body")
+        office_text: n.id("office:text")
+        office_spreadsheet: n.id("office:spreadsheet")
+        office_presentation: n.id("office:presentation")
+        office_styles: n.id("office:styles")
+        office_auto_styles: n.id("office:automatic-styles")
+        office_font_decls: n.id("office:font-face-decls")
+        office_master_styles: n.id("office:master-styles")
+        office_annotation: n.id("office:annotation")
+        office_name: n.id("office:name")
+        office_value_type: n.id("office:value-type")
+        office_value: n.id("office:value")
+        office_boolean_value: n.id("office:boolean-value")
+        office_date_value: n.id("office:date-value")
+        office_time_value: n.id("office:time-value")
+        office_string_value: n.id("office:string-value")
+        text_p: n.id("text:p")
+        text_h: n.id("text:h")
+        text_span: n.id("text:span")
+        text_a: n.id("text:a")
+        text_s: n.id("text:s")
+        text_c: n.id("text:c")
+        text_tab: n.id("text:tab")
+        text_line_break: n.id("text:line-break")
+        text_list: n.id("text:list")
+        text_list_item: n.id("text:list-item")
+        text_list_style: n.id("text:list-style")
+        text_list_lvl_num: n.id("text:list-level-style-number")
+        text_list_lvl_bul: n.id("text:list-level-style-bullet")
+        text_list_lvl_img: n.id("text:list-level-style-image")
+        text_level: n.id("text:level")
+        text_start_value: n.id("text:start-value")
+        text_section: n.id("text:section")
+        text_note: n.id("text:note")
+        text_note_citation: n.id("text:note-citation")
+        text_note_body: n.id("text:note-body")
+        text_tracked_changes: n.id("text:tracked-changes")
+        text_style_name: n.id("text:style-name")
+        text_outline_level: n.id("text:outline-level")
+        text_display: n.id("text:display")
+        table_table: n.id("table:table")
+        table_name: n.id("table:name")
+        table_style_name: n.id("table:style-name")
+        table_display: n.id("table:display")
+        table_row: n.id("table:table-row")
+        table_rows: n.id("table:table-rows")
+        table_header_rows: n.id("table:table-header-rows")
+        table_row_group: n.id("table:table-row-group")
+        table_cell: n.id("table:table-cell")
+        table_covered_cell: n.id("table:covered-table-cell")
+        table_shapes: n.id("table:shapes")
+        table_rows_repeated: n.id("table:number-rows-repeated")
+        table_cols_repeated: n.id("table:number-columns-repeated")
+        table_column: n.id("table:table-column")
+        table_rows_spanned: n.id("table:number-rows-spanned")
+        table_cols_spanned: n.id("table:number-columns-spanned")
+        style_style: n.id("style:style")
+        style_name: n.id("style:name")
+        style_family: n.id("style:family")
+        style_parent_style_name: n.id("style:parent-style-name")
+        style_display_name: n.id("style:display-name")
+        style_master_page_name: n.id("style:master-page-name")
+        style_next_style_name: n.id("style:next-style-name")
+        style_master_page: n.id("style:master-page")
+        style_text_props: n.id("style:text-properties")
+        style_draw_page_props: n.id("style:drawing-page-properties")
+        style_header: n.id("style:header")
+        style_header_left: n.id("style:header-left")
+        style_header_first: n.id("style:header-first")
+        style_footer: n.id("style:footer")
+        style_footer_left: n.id("style:footer-left")
+        style_footer_first: n.id("style:footer-first")
+        style_display: n.id("style:display")
+        style_font_weight_asian: n.id("style:font-weight-asian")
+        style_font_weight_complex: n.id("style:font-weight-complex")
+        style_font_style_asian: n.id("style:font-style-asian")
+        style_font_style_complex: n.id("style:font-style-complex")
+        style_underline_style: n.id("style:text-underline-style")
+        style_line_through_style: n.id("style:text-line-through-style")
+        style_line_through_type: n.id("style:text-line-through-type")
+        style_text_position: n.id("style:text-position")
+        style_num_prefix: n.id("style:num-prefix")
+        style_num_suffix: n.id("style:num-suffix")
+        style_num_format: n.id("style:num-format")
+        style_num_letter_sync: n.id("style:num-letter-sync")
+        fo_font_weight: n.id("fo:font-weight")
+        fo_font_style: n.id("fo:font-style")
+        draw_page: n.id("draw:page")
+        draw_name: n.id("draw:name")
+        draw_style_name: n.id("draw:style-name")
+        draw_frame: n.id("draw:frame")
+        draw_image: n.id("draw:image")
+        draw_object: n.id("draw:object")
+        draw_plugin: n.id("draw:plugin")
+        draw_text_box: n.id("draw:text-box")
+        draw_g: n.id("draw:g")
+        draw_custom_shape: n.id("draw:custom-shape")
+        draw_mime_type: n.id("draw:mime-type")
+        pres_notes: n.id("presentation:notes")
+        pres_class: n.id("presentation:class")
+        pres_visibility: n.id("presentation:visibility")
+        xlink_href: n.id("xlink:href")
+        dc_creator: n.id("dc:creator")
+        dc_date: n.id("dc:date")
+        meta_creator_initials: n.id("meta:creator-initials")
+        loext_sender_initials: n.id("loext:sender-initials")
+        manifest_entry: n.id("manifest:file-entry")
+        manifest_full_path: n.id("manifest:full-path")
+        manifest_media_type: n.id("manifest:media-type")
+    }
+}
+
+/// Reference to a style element in either `content.xml` (`in_styles = false`) or `styles.xml` (`in_styles = true`).
+@derive(Copy)
+pub struct StyleRef {
+    pub in_styles: bool
+    pub node: u32
+}
+
+/// Derive a deterministic per-input SipHash key from SHA-256 of the input header so untrusted
+/// style/annotation keys cannot trigger hash-flooding collisions.
+pub fn derive_sip_key(data: [u8]) -> std.crypto.SipKey {
+    let sample = data[0..std.num.min(data.len(), 256)]
+    let digest = std.crypto.sha256(sample)
+    let k: [u8; 16] = [
+        digest[0], digest[1], digest[2], digest[3],
+        digest[4], digest[5], digest[6], digest[7],
+        digest[8], digest[9], digest[10], digest[11],
+        digest[12], digest[13], digest[14], digest[15],
+    ]
+    std.crypto.SipKey.from_bytes(k)
+}
+
+pub struct StyleIndex {
+    /// Keyed by `"<family>\x00<name>"` -> first matching style in document order (`content.xml` before `styles.xml`).
+    pub by_key: std.SecureMap<str, StyleRef>
+    pub manifest: std.SecureMap<str, str>
+    pub sip_key: std.crypto.SipKey
+}
+
+priv fn make_style_key(family: [u8], name: [u8]) -> str {
+    let b = std.bytes.Bytes.with_capacity(family.len() + 1 + name.len())
+    b.push_bytes(family)
+    b.push_byte(0)
+    b.push_bytes(name)
+    try { b.to_str()? } catch { std.Malformed { .. } => "" }
+}
+
+priv fn index_styles_in_container(
+    dom: docling.xml.Dom,
+    on: OdfNames,
+    container: u32,
+    in_styles: bool,
+    mut by_key: std.SecureMap<str, StyleRef>,
+) {
+    if container == docling.xml.NONE { return }
+    let c = dom.first(container)
+    while c != docling.xml.NONE {
+        let nm = dom.name(c)
+        if nm == on.style_style || nm == on.text_list_style {
+            if dom.attr(c, on.style_name) is .Some(sname) && sname.len() > 0 {
+                let fam: [u8] = if nm == on.text_list_style {
+                    "list"
+                } else {
+                    match dom.attr(c, on.style_family) {
+                        .Some(f) => f,
+                        .None => "",
+                    }
+                }
+                if fam.len() > 0 {
+                    let key = make_style_key(fam, sname)
+                    if !by_key.contains_str(key) {
+                        by_key.insert(move key, StyleRef { in_styles, node: c })
+                    }
+                }
+            }
+        }
+        c = dom.next(c)
+    }
+}
+
+pub fn build_style_index(
+    content: docling.xml.Dom,
+    has_styles: bool,
+    styles: docling.xml.Dom,
+    has_manifest: bool,
+    manifest_dom: docling.xml.Dom,
+    on: OdfNames,
+    sip_key: std.crypto.SipKey,
+) -> StyleIndex {
+    let by_key: std.SecureMap<str, StyleRef> = std.SecureMap.with_key(sip_key)
+    // 1. content.xml: font-face-decls, automatic-styles, styles
+    index_styles_in_container(content, on, content.find(docling.xml.ROOT, on.office_font_decls), false, mut by_key)
+    index_styles_in_container(content, on, content.find(docling.xml.ROOT, on.office_auto_styles), false, mut by_key)
+    index_styles_in_container(content, on, content.find(docling.xml.ROOT, on.office_styles), false, mut by_key)
+
+    // 2. styles.xml: styles, automatic-styles, font-face-decls
+    if has_styles {
+        index_styles_in_container(styles, on, styles.find(docling.xml.ROOT, on.office_styles), true, mut by_key)
+        index_styles_in_container(styles, on, styles.find(docling.xml.ROOT, on.office_auto_styles), true, mut by_key)
+        index_styles_in_container(styles, on, styles.find(docling.xml.ROOT, on.office_font_decls), true, mut by_key)
+    }
+
+    let manifest: std.SecureMap<str, str> = std.SecureMap.with_key(sip_key)
+    if has_manifest {
+        let n = manifest_dom.len()
+        let e = manifest_dom.find_from(0, n, on.manifest_entry)
+        while e != docling.xml.NONE {
+            if manifest_dom.attr(e, on.manifest_full_path) is .Some(fp) {
+                if manifest_dom.attr(e, on.manifest_media_type) is .Some(mt) {
+                    let ks = try { std.text.from_utf8_slice(fp)? } catch { std.Malformed { .. } => "" }
+                    let vs = try { std.text.from_utf8_slice(mt)? } catch { std.Malformed { .. } => "" }
+                    if ks.len() > 0 { manifest.insert(move ks, move vs) }
+                }
+            }
+            e = manifest_dom.find_from(e + 1, n, on.manifest_entry)
+        }
+    }
+
+    StyleIndex { by_key, manifest, sip_key }
+}
+
+pub fn pick_dom(in_styles: bool, content: docling.xml.Dom, styles: docling.xml.Dom) -> view docling.xml.Dom from { content, styles } {
+    if in_styles { styles } else { content }
+}
+
+pub fn lookup_style(idx: StyleIndex, family: [u8], name: [u8]) -> Option<StyleRef> {
+    if name.len() == 0 { return .None }
+    let key = make_style_key(family, name)
+    idx.by_key.get_cloned_str(key)
+}
+
+/// Resolve ODF text style formatting bits (`_formatting_from_odf_text_style`).
+/// `0` means no formatting object; non-zero has `PLAIN` bit set when any formatting bit is active.
+pub fn formatting_from_text_style(
+    content: docling.xml.Dom,
+    styles: docling.xml.Dom,
+    idx: StyleIndex,
+    on: OdfNames,
+    style_name: [u8],
+    base_fmt: u8,
+) -> u8 {
+    let bold = (base_fmt & docling.doc.BOLD) != 0
+    let italic = (base_fmt & docling.doc.ITALIC) != 0
+    let underline = (base_fmt & docling.doc.UNDERLINE) != 0
+    let strike = (base_fmt & docling.doc.STRIKE) != 0
+    let sub = (base_fmt & docling.doc.SUB) != 0
+    let sup = (base_fmt & docling.doc.SUPER) != 0
+
+    if style_name.len() > 0 {
+        if lookup_style(idx, "text", style_name) is .Some(sref) {
+            let sdom = pick_dom(sref.in_styles, content, styles)
+            let props = sdom.child(sref.node, on.style_text_props)
+            if props != docling.xml.NONE {
+                let fw_opt = match sdom.attr(props, on.fo_font_weight) {
+                    .Some(v) => Option.Some(v),
+                    .None => match sdom.attr(props, on.style_font_weight_asian) {
+                        .Some(v) => Option.Some(v),
+                        .None => sdom.attr(props, on.style_font_weight_complex),
+                    },
+                }
+                if fw_opt is .Some(fw) { bold = is_bold_weight(fw) }
+
+                let fs_opt = match sdom.attr(props, on.fo_font_style) {
+                    .Some(v) => Option.Some(v),
+                    .None => match sdom.attr(props, on.style_font_style_asian) {
+                        .Some(v) => Option.Some(v),
+                        .None => sdom.attr(props, on.style_font_style_complex),
+                    },
+                }
+                if fs_opt is .Some(fs) {
+                    italic = fs == b"italic" || fs == b"oblique"
+                }
+
+                if sdom.attr(props, on.style_underline_style) is .Some(us) {
+                    underline = us != b"none"
+                }
+
+                let lt_opt = match sdom.attr(props, on.style_line_through_style) {
+                    .Some(v) if v.len() > 0 => Option.Some(v),
+                    _ => sdom.attr(props, on.style_line_through_type),
+                }
+                if lt_opt is .Some(lt) {
+                    strike = lt != b"none"
+                }
+
+                if sdom.attr(props, on.style_text_position) is .Some(tp) {
+                    if tp.len() >= 5 && tp[0..5] == b"super" {
+                        sup = true
+                        sub = false
+                    } else if tp.len() >= 3 && tp[0..3] == b"sub" {
+                        sub = true
+                        sup = false
+                    } else {
+                        sub = false
+                        sup = false
+                    }
+                }
+            }
+        }
+    }
+
+    let bits: u8 = (if bold { docling.doc.BOLD } else { 0u8 })
+        | (if italic { docling.doc.ITALIC } else { 0u8 })
+        | (if underline { docling.doc.UNDERLINE } else { 0u8 })
+        | (if strike { docling.doc.STRIKE } else { 0u8 })
+        | (if sub { docling.doc.SUB } else { 0u8 })
+        | (if sup { docling.doc.SUPER } else { 0u8 })
+    if bits == 0 { 0u8 } else { bits | docling.doc.PLAIN }
+}
+
+/// True if the style (or an ancestor parent style) of `node` sets `text:display="none"`.
+pub fn hides_text(
+    dom: docling.xml.Dom,
+    content: docling.xml.Dom,
+    styles: docling.xml.Dom,
+    idx: StyleIndex,
+    on: OdfNames,
+    node: u32,
+) -> bool {
+    let nm = dom.name(node)
+    let family: [u8] = if nm == on.text_p || nm == on.text_h {
+        "paragraph"
+    } else if nm == on.text_span || nm == on.text_a {
+        "text"
+    } else {
+        return false
+    }
+    let sname_buf = std.bytes.Bytes.new()
+    match dom.attr(node, on.text_style_name) {
+        .Some(v) if v.len() > 0 => sname_buf.push_bytes(v),
+        _ => return false,
+    }
+    let seen: Vec<std.bytes.Bytes> = []
+    let steps: u32 = 0
+    while steps < 64 {
+        steps += 1
+        let dup = false
+        for si in 0..seen.len() {
+            if seen[si].view_of() == sname_buf.view_of() { dup = true; break }
+        }
+        if dup { break }
+        seen.push(make_bytes(sname_buf.view_of()))
+        let sref = lookup_style(idx, family, sname_buf.view_of()) ?? break
+        let sdom = pick_dom(sref.in_styles, content, styles)
+        let props = sdom.child(sref.node, on.style_text_props)
+        if props != docling.xml.NONE {
+            if sdom.attr(props, on.text_display) is .Some(disp) {
+                return disp == b"none"
+            }
+        }
+        match sdom.attr(sref.node, on.style_parent_style_name) {
+            .Some(parent_name) if parent_name.len() > 0 => {
+                sname_buf.clear()
+                sname_buf.push_bytes(parent_name)
+            },
+            _ => break,
+        }
+    }
+    false
+}
+
+/// Check if a paragraph's style, parent style, or display name equals `target` ("Title" or "Subtitle").
+pub fn para_has_style_name(
+    dom: docling.xml.Dom,
+    content: docling.xml.Dom,
+    styles: docling.xml.Dom,
+    idx: StyleIndex,
+    on: OdfNames,
+    para: u32,
+    target: [u8],
+) -> bool {
+    let sname = match dom.attr(para, on.text_style_name) {
+        .Some(v) => v,
+        .None => return false,
+    }
+    if sname == target { return true }
+    let sref = lookup_style(idx, "paragraph", sname) ?? return false
+    let sdom = pick_dom(sref.in_styles, content, styles)
+    if sdom.attr(sref.node, on.style_parent_style_name) is .Some(p) && p == target { return true }
+    if sdom.attr(sref.node, on.style_display_name) is .Some(d) && d == target { return true }
+    false
+}
+
+/// Look up the `<text:list-level-style-*>` child for 1-based `level` of an ODF list.
+pub fn find_list_level_style(
+    dom: docling.xml.Dom,
+    content: docling.xml.Dom,
+    styles: docling.xml.Dom,
+    idx: StyleIndex,
+    on: OdfNames,
+    list_node: u32,
+    level: u64,
+) -> Option<StyleRef> {
+    let sname = match dom.attr(list_node, on.text_style_name) {
+        .Some(v) if v.len() > 0 => v,
+        _ => return .None,
+    }
+    let sref = lookup_style(idx, "list", sname) ?? return .None
+    let sdom = pick_dom(sref.in_styles, content, styles)
+    let lvl_buf = std.bytes.Bytes.new()
+    lvl_buf.push_u64(level)
+    let lv = lvl_buf.view_of()
+
+    let c = sdom.first(sref.node)
+    while c != docling.xml.NONE {
+        let nm = sdom.name(c)
+        if nm == on.text_list_lvl_num || nm == on.text_list_lvl_bul || nm == on.text_list_lvl_img {
+            if sdom.attr(c, on.text_level) is .Some(v) && v == lv {
+                return .Some(StyleRef { in_styles: sref.in_styles, node: c })
+            }
+        }
+        c = sdom.next(c)
+    }
+    .None
+}
+
+pub fn list_level_is_enumerated(
+    dom: docling.xml.Dom,
+    content: docling.xml.Dom,
+    styles: docling.xml.Dom,
+    idx: StyleIndex,
+    on: OdfNames,
+    list_node: u32,
+    level: u64,
+    fallback: bool,
+) -> bool {
+    match find_list_level_style(dom, content, styles, idx, on, list_node, level) {
+        .Some(lref) => {
+            let sdom = pick_dom(lref.in_styles, content, styles)
+            sdom.name(lref.node) == on.text_list_lvl_num
+        },
+        .None => fallback,
+    }
+}
+
+pub fn list_start_value(
+    dom: docling.xml.Dom,
+    content: docling.xml.Dom,
+    styles: docling.xml.Dom,
+    idx: StyleIndex,
+    on: OdfNames,
+    list_node: u32,
+    level: u64,
+) -> ListCounter {
+    match find_list_level_style(dom, content, styles, idx, on, list_node, level) {
+        .Some(lref) => {
+            let sdom = pick_dom(lref.in_styles, content, styles)
+            match sdom.attr(lref.node, on.text_start_value) {
+                .Some(v) => ListCounter.parse_start(v),
+                .None => ListCounter.from_u64(1),
+            }
+        },
+        .None => ListCounter.from_u64(1),
+    }
+}
+
+pub fn list_marker(
+    counter: ListCounter,
+    dom: docling.xml.Dom,
+    content: docling.xml.Dom,
+    styles: docling.xml.Dom,
+    idx: StyleIndex,
+    on: OdfNames,
+    list_node: u32,
+    level: u64,
+) -> std.bytes.Bytes {
+    match find_list_level_style(dom, content, styles, idx, on, list_node, level) {
+        .Some(lref) => {
+            let sdom = pick_dom(lref.in_styles, content, styles)
+            let prefix: [u8] = match sdom.attr(lref.node, on.style_num_prefix) {
+                .Some(v) => v,
+                .None => "",
+            }
+            let (has_suf, suffix): (bool, [u8]) = match sdom.attr(lref.node, on.style_num_suffix) {
+                .Some(v) => (true, v),
+                .None => (false, b""),
+            }
+            let num_fmt: [u8] = match sdom.attr(lref.node, on.style_num_format) {
+                .Some(v) => v,
+                .None => "1",
+            }
+            let sync = match sdom.attr(lref.node, on.style_num_letter_sync) {
+                .Some(v) => v == b"true",
+                .None => false,
+            }
+            format_list_marker_counter(counter, prefix, suffix, has_suf, num_fmt, sync)
+        },
+        .None => format_list_marker_counter(counter, "", "", false, "1", false),
+    }
+}

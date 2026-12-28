@@ -1,0 +1,143 @@
+// SPDX-FileCopyrightText: The Docling Contributors
+// SPDX-License-Identifier: MIT
+namespace docling.pptx
+
+priv fn media_type(path: str, audio: bool) -> view str {
+    let s: [u8] = path
+    let end = s.find_byte(0, s.len(), '?')
+    end = s.find_byte(0, end, '#')
+    let dot = std.bytes.rfind_byte(s[..end], '.') ?? return ""
+    if end - dot > 6 || s.starts_with("data:") { return "" }
+    let suffix = path[dot+1..end].lower()
+    if audio {
+        return match suffix {
+            "mp3" => "audio/mpeg",
+            "mp4" | "m4a" => "audio/mp4",
+            "aac" => "audio/aac",
+            "ogg" | "opus" => "audio/ogg",
+            "wav" => "audio/wav",
+            "flac" => "audio/flac",
+            "wma" => "audio/x-ms-wma",
+            "aiff" | "aif" => "audio/x-aiff",
+            _ => "",
+        }
+    }
+    match suffix {
+        "mp4" => "video/mp4",
+        "webm" => "video/webm",
+        "mkv" => "video/x-matroska",
+        "mov" => "video/quicktime",
+        "m4v" => "video/x-m4v",
+        "wmv" => "video/x-ms-wmv",
+        "asf" => "video/x-ms-asf",
+        "avi" => "video/x-msvideo",
+        "mpg" | "mpeg" => "video/mpeg",
+        "flv" => "video/x-flv",
+        _ => "",
+    }
+}
+
+priv fn media(x: docling.office.Part, pic: u32, rels: docling.office.Rels) -> (u32, bool) {
+    let props = x.child(x.child(pic, "p:nvPicPr"), "p:nvPr")
+    let file = x.first(props)
+    while file != NONE {
+        let tag = x.name(file)
+        let audio = std.bytes.eq(tag, "a:audioFile") || std.bytes.eq(tag, "a:wavAudioFile")
+        if audio || std.bytes.eq(tag, "a:videoFile") || std.bytes.eq(tag, "a:quickTimeFile") {
+            let ext = x.find(props, "p14:media")
+            for node in [ext, file] {
+                let idx = rels.index(x.attr(node, "r:embed"))
+                if idx == NONE { idx = rels.index(x.attr(node, "r:link")) }
+                if idx != NONE { return (idx, audio) }
+            }
+            break
+        }
+        file = x.next(file)
+    }
+    (NONE, false)
+}
+
+priv fn picture(mut zip: docling.zip.Zip, mut images: Images, mut d: docling.doc.Doc, x: docling.office.Part, rels: docling.office.Rels,
+    shape: u32, parent: u32, box: docling.doc.Prov) fails { docling.Error } {
+    let pic = std.bytes.eq(x.name(shape), "p:pic")
+    let fill = if pic { x.child(shape, "p:blipFill") } else { x.child(x.child(shape, "p:spPr"), "a:blipFill") }
+    let id = x.attr(x.child(fill, "a:blip"), "r:embed")
+    let path = rels.target(id)
+    if path.is_empty() { return }
+    let entry = zip.find(path) ?? return
+    let index = images.ids[entry]
+    if index == INVALID { return }
+    let image_id = index
+    if index == NONE {
+        let bytes = zip.read_at(entry)?
+        if metafile(bytes) {
+            images.ids[entry] = METAFILE
+            image_id = METAFILE
+        } else {
+            images.ids[entry] = INVALID
+            let .Some(size) = docling.image.size(bytes) else { return }
+            let (w,h) = size
+            images.pixels += w.to_u64() * h.to_u64()
+            if images.pixels > 268435456 { fail .TooLarge { what: "PowerPoint images" } }
+            // A valid header alone does not mean that Pillow can read the pixels.
+            if !docling.image.readable(bytes) { return }
+            let resolution = dpi(bytes)
+            let node = media_node(mut d, x, shape, pic, parent, rels)
+            d.set_image(node, move bytes, "image/png", w.to_f64(), h.to_f64(), resolution)
+            images.ids[entry] = d.nodes[node.to_u64()].image
+            d.add_prov(node, box)
+            return
+        }
+    }
+    let node = media_node(mut d, x, shape, pic, parent, rels)
+    if image_id != METAFILE { d.nodes[node.to_u64()].image = image_id }
+    d.add_prov(node, box)
+}
+
+priv fn media_node(mut d: docling.doc.Doc, x: docling.office.Part, shape: u32, pic: bool, parent: u32, rels: docling.office.Rels) -> u32 {
+    let (idx, audio) = if pic { media(x, shape, rels) } else { (NONE, false) }
+    let node = NONE
+    if idx != NONE {
+        let uri = rels.items[idx.to_u64()].target
+        let mime = media_type(uri, audio)
+        if !mime.is_empty() && uri.len() <= 16384 {
+            let normal = std.bytes.Bytes.new()
+            docling.url.normalize(mut normal, uri)
+            node = d.track(parent, mime, normal)
+        }
+    }
+    if node == NONE { node = d.picture(parent) }
+    node
+}
+
+priv const INVALID: u32 = 0xfffffffe
+priv const METAFILE: u32 = 0xfffffffd
+
+priv struct Images {
+    priv ids: Vec<u32>
+    priv pixels: u64 = 0
+}
+
+priv fn metafile(s: [u8]) -> bool {
+    (s.len() >= 88 && s.starts_with(b"\x01\x00\x00\x00") && std.bytes.eq(s[40..44], " EMF")) ||
+        (s.len() >= 22 && s.starts_with(b"\xd7\xcd\xc6\x9a"))
+}
+
+/// python-pptx selects the part class by the declared content type. A binary
+/// part explicitly typed as text cannot be used as an image even with a PNG header.
+priv fn image_index(mut zip: docling.zip.Zip) -> Images fails { docling.Error } {
+    let images = Images { ids: std.Vec.filled(zip.count(), NONE) }
+    let .Some(data) = zip.read("[Content_Types].xml")? else { return images }
+    let types = docling.office.parse(data)?
+    let node = types.first(0)
+    while node != NONE {
+        if std.bytes.eq(types.local(node), "Override") && !types.attr(node, "ContentType").starts_with("image/") {
+            let path = types.attr(node, "PartName")
+            if path.len() > 1 && path[0] == '/' {
+                if zip.find(path[1..]) is .Some(i) { images.ids[i] = INVALID }
+            }
+        }
+        node = types.next(node)
+    }
+    images
+}

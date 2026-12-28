@@ -1,0 +1,205 @@
+namespace docling.office
+
+/// Stored ZIP parts for exercising the converters without files or a compression dependency.
+priv struct Package {
+    priv bytes: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv directory: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv count: u16 = 0
+}
+
+priv fn member_header(mut b: std.bytes.Bytes, name: str, xml: str) {
+    b.push_bytes(b"\x14\x00\x00\x00\x00\x00\x00\x00\x00\x00")
+    b.push_u32_le(std.hash.crc32(xml))
+    b.push_u32_le(xml.len().to_u32())
+    b.push_u32_le(xml.len().to_u32())
+    b.push_u16_le(name.len().to_u16())
+    b.push_u16_le(0)
+}
+
+priv fn Package.add(mut p: Package, name: str, xml: str) {
+    p.directory.push_bytes(b"PK\x01\x02\x14\x00")
+    member_header(mut p.directory, name, xml)
+    p.directory.push_bytes(b"\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00")
+    p.directory.push_u32_le(p.bytes.len().to_u32())
+    p.directory.push_str(name)
+    p.bytes.push_bytes(b"PK\x03\x04")
+    member_header(mut p.bytes, name, xml)
+    p.bytes.push_str(name)
+    p.bytes.push_str(xml)
+    p.count += 1
+}
+
+priv fn Package.finish(mut p: Package) {
+    let start = p.bytes.len().to_u32()
+    p.bytes.push_bytes(p.directory)
+    p.bytes.push_bytes(b"PK\x05\x06\x00\x00\x00\x00")
+    p.bytes.push_u16_le(p.count)
+    p.bytes.push_u16_le(p.count)
+    p.bytes.push_u32_le(p.directory.len().to_u32())
+    p.bytes.push_u32_le(start)
+    p.bytes.push_u16_le(0)
+}
+
+test "Excel applies page range after filtering sheet names and keeps hidden layers" {
+    let p = Package {}
+    p.add("xl/workbook.xml", """
+        <workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+          xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+          <sheets>
+            <sheet name="First" r:id="one"/>
+            <sheet name="Second" r:id="two"/>
+            <sheet name="Third" state="hidden" r:id="three"/>
+          </sheets>
+        </workbook>
+    """)
+    p.add("xl/_rels/workbook.xml.rels", """
+        <Relationships>
+          <Relationship Id="one" Type="worksheet" Target="first.xml"/>
+          <Relationship Id="two" Type="worksheet" Target="second.xml"/>
+          <Relationship Id="three" Type="worksheet" Target="third.xml"/>
+        </Relationships>
+    """)
+    p.add("xl/first.xml", "<worksheet/>")
+    p.add("xl/second.xml", "<worksheet/>")
+    p.add("xl/third.xml", """
+        <worksheet><sheetData><row><c t="str"><v>Heading</v></c></row></sheetData></worksheet>
+    """)
+    p.finish()
+    let info = docling.Info { filename: "test.xlsx", dir: "" }
+    let options = docling.xlsx.Options {
+        first_page: 2, last_page: 2, sheet_names: .Some(["First", "Third"]), treat_singleton_as_text: true
+    }
+    let d = docling.xlsx.convert_with(p.bytes, info, options)?
+    assert d.pages.len() == 1 && d.pages[0].no == 2
+    assert d.tables.len() == 0 && d.nodes.len() == 4
+    assert d.nodes[3].layer == .Invisible && std.bytes.eq(d.get(d.nodes[3].text), "Heading")
+    assert (try docling.xlsx.convert_with(p.bytes, info, docling.xlsx.Options { max_member_count: 4 })).is_err()
+    assert (try docling.xlsx.convert_with(p.bytes, info, docling.xlsx.Options { max_file_bytes: 32 })).is_err()
+    assert (try docling.xlsx.convert_with(p.bytes, info, docling.xlsx.Options { max_total_bytes: 100 })).is_err()
+}
+
+test "PowerPoint skips out-of-range slides and keeps the original slide number" {
+    let p = Package {}
+    p.add("ppt/presentation.xml", """
+        <p:presentation xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"
+          xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+          <p:sldIdLst><p:sldId r:id="one"/><p:sldId r:id="two"/></p:sldIdLst>
+          <p:sldSz cx="1000" cy="500"/>
+        </p:presentation>
+    """)
+    p.add("ppt/_rels/presentation.xml.rels", """
+        <Relationships>
+          <Relationship Id="one" Type="slide" Target="first.xml"/>
+          <Relationship Id="two" Type="slide" Target="second.xml"/>
+        </Relationships>
+    """)
+    p.add("ppt/first.xml", "not xml")
+    p.add("ppt/second.xml", """
+        <p:sld show="0" xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"
+          xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
+          <p:cSld><p:spTree><p:sp><p:txBody>
+            <a:p xmlns:m="http://schemas.openxmlformats.org/officeDocument/2006/math"
+                 xmlns:a14="http://schemas.microsoft.com/office/drawing/2010/main">
+              <a:r><a:t>Rate</a:t></a:r><a:br/>
+              <a14:m><m:oMathPara><m:oMath><m:f>
+                <m:num><m:r><m:t>a</m:t></m:r></m:num>
+                <m:den><m:r><m:t>b</m:t></m:r></m:den>
+              </m:f></m:oMath></m:oMathPara></a14:m>
+            </a:p>
+          </p:txBody></p:sp></p:spTree></p:cSld>
+        </p:sld>
+    """)
+    p.finish()
+    let info = docling.Info { filename: "test.pptx", dir: "" }
+    let options = docling.pptx.Options { first_page: 2, last_page: 2, max_member_count: 4 }
+    let d = docling.pptx.convert_with(p.bytes, info, options)?
+    assert d.pages.len() == 1 && d.pages[0].no == 2
+    assert d.pages[0].width == 1000.0 && d.pages[0].height == 500.0
+    assert d.nodes.len() == 7 && d.nodes[2].layer == .Invisible
+    for i in 3..7 { assert d.nodes[i].layer == .Invisible }
+    // An inline fraction and soft break have no formatting object.
+    assert d.nodes[4].fmt == docling.doc.PLAIN && std.bytes.eq(d.get(d.nodes[4].text), "Rate")
+    assert d.nodes[5].fmt == 0 && std.bytes.eq(d.get(d.nodes[5].text), " ")
+    assert d.nodes[6].fmt == 0 && d.nodes[6].label == .Formula
+    assert std.bytes.eq(d.get(d.nodes[6].text), "\\frac{a}{b}")
+    assert (try docling.pptx.convert_with(p.bytes, info, docling.pptx.Options { first_page: 2, max_member_count: 3 })).is_err()
+}
+
+// What real documents showed that the hand-made ones had not.
+priv const WORD: str = "xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\""
+
+/// The JSON of a Word document with this body and these relationships and parts.
+priv fn word(body: str, rels: str, parts: [(str, str)]) -> str fails { docling.Error } {
+    let p = Package {}
+    p.add("_rels/.rels", "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\"><Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument\" Target=\"word/document.xml\"/></Relationships>")
+    p.add("word/document.xml", "<w:document $WORD><w:body>$body</w:body></w:document>")
+    p.add("word/_rels/document.xml.rels", "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">$rels</Relationships>")
+    for (name, xml) in parts { p.add(name, xml) }
+    p.finish()
+    json(p.bytes, "a.docx", .Docx)?
+}
+
+priv fn json(bytes: [u8], name: str, format: docling.Format) -> str fails { docling.Error } {
+    let d = docling.convert(bytes, name, format)?
+    docling.json.write(d, docling.json.Options { ascii: true, max_bytes: 1_000_000 })?.into_str() ?? ""
+}
+
+test "Word: sections in content controls pass their headers on, and only the header types that Word knows count" {
+    let kind = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/header"
+    let rels = "<Relationship Id=\"a\" Type=\"$kind\" Target=\"h1.xml\"/><Relationship Id=\"b\" Type=\"$kind\" Target=\"h2.xml\"/>"
+    let body = """
+        <w:sdt><w:sdtContent><w:p><w:pPr><w:sectPr>
+          <w:headerReference w:type="default" r:id="a"/><w:headerReference w:type="odd" r:id="b"/>
+        </w:sectPr></w:pPr><w:r><w:t>Body</w:t></w:r></w:p></w:sdtContent></w:sdt>
+        """
+    let parts = [("word/h1.xml", "<w:hdr $WORD><w:p><w:r><w:t>First</w:t></w:r></w:p></w:hdr>"),
+        ("word/h2.xml", "<w:hdr $WORD><w:p><w:r><w:t>Second</w:t></w:r></w:p></w:hdr>")]
+    let out = word("$body<w:sectPr/>", rels, parts)?
+    assert out.contains("\"First\"") && !out.contains("\"Second\"")
+    let own = word("$body<w:sectPr><w:headerReference w:type=\"default\" r:id=\"b\"/></w:sectPr>", rels, parts)?
+    assert !own.contains("\"First\"") && own.contains("\"Second\"")
+}
+
+test "Word: the section from before a tracked change is not a section" {
+    let kind = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/header"
+    let rels = "<Relationship Id=\"a\" Type=\"$kind\" Target=\"h1.xml\"/><Relationship Id=\"b\" Type=\"$kind\" Target=\"h2.xml\"/>"
+    let body = """
+        <w:p/><w:sectPr><w:headerReference w:type="default" r:id="a"/>
+          <w:sectPrChange><w:sectPr><w:headerReference w:type="default" r:id="b"/></w:sectPr></w:sectPrChange></w:sectPr>
+        """
+    let out = word(body, rels, [("word/h1.xml", "<w:hdr $WORD><w:p><w:r><w:t>Now</w:t></w:r></w:p></w:hdr>"),
+        ("word/h2.xml", "<w:hdr $WORD><w:p><w:r><w:t>Before</w:t></w:r></w:p></w:hdr>")])?
+    assert out.contains("\"Now\"") && !out.contains("\"Before\"")
+}
+
+test "Word: links that only name a place in the document are text" {
+    let kind = "http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink"
+    let body = "<w:p><w:hyperlink r:id=\"a\"><w:r><w:t>here</w:t></w:r></w:hyperlink></w:p><w:p><w:hyperlink r:id=\"b\"><w:r><w:t>there</w:t></w:r></w:hyperlink></w:p>"
+    let out = word(body, "<Relationship Id=\"a\" Type=\"$kind\" Target=\"#_Toc1\" TargetMode=\"External\"/><Relationship Id=\"b\" Type=\"$kind\" Target=\"https://example.com/\" TargetMode=\"External\"/>", [])?
+    assert out.contains("\"here\"") && !out.contains("_Toc1")
+    assert out.contains("https://example.com/")
+}
+
+test "Word: line ends in XML comments" {
+    let out = word("<!-- one\r\ntwo\rthree --><w:p/>", "", [])?
+    assert out.contains("one\\ntwo\\nthree")
+}
+
+test "Excel: macro sheets, damaged package relationships and comments without an author" {
+    let p = Package {}
+    p.add("_rels/.rels", "no XML")
+    p.add("xl/workbook.xml", """
+        <workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+          xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+          <sheets><sheet name="Macro" r:id="one"/></sheets>
+        </workbook>
+    """)
+    p.add("xl/_rels/workbook.xml.rels", "<Relationships><Relationship Id=\"one\" Type=\"http://schemas.microsoft.com/office/2006/relationships/xlMacrosheet\" Target=\"macrosheets/sheet1.xml\"/></Relationships>")
+    p.add("xl/macrosheets/sheet1.xml", "<xm:macrosheet><sheetData><row r=\"1\"><c r=\"A1\" t=\"str\"><v>Run</v></c></row></sheetData></xm:macrosheet>")
+    p.add("xl/macrosheets/_rels/sheet1.xml.rels", "<Relationships><Relationship Id=\"c\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/comments\" Target=\"../comments1.xml\"/></Relationships>")
+    p.add("xl/comments1.xml", "<comments xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\"><authors><author></author></authors><commentList><comment ref=\"A1\" authorId=\"0\"><text><t>note</t></text></comment></commentList></comments>")
+    p.finish()
+    let out = json(p.bytes, "a.xlsm", .Xlsx)?
+    assert out.contains("\"Run\"")
+    assert out.contains("[author: None]: note")
+}

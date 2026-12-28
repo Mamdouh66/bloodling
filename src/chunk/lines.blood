@@ -1,0 +1,292 @@
+// SPDX-FileCopyrightText: The Docling Contributors
+// SPDX-License-Identifier: MIT
+/// LineBasedTokenChunker and the table path of HybridChunker, for the
+/// default TripletTableSerializer. It returns no header and removes line
+/// breaks, so consecutive lines do not always have additive token counts.
+namespace docling.chunk
+
+struct TableParts {
+    pool: std.bytes.Bytes
+    segments: Vec<Segment> = []
+}
+
+priv fn save(mut out: TableParts, s: [u8]) fails { docling.Error } {
+    if s.len() == 0 { return }
+    if out.pool.len()+s.len() > 268_435_456 || out.segments.len() >= 2_000_000 {
+        fail docling.Error.TooLarge { what: "table chunks" }
+    }
+    let start = out.pool.len()
+    out.pool.push_bytes(s)
+    out.segments.push(Segment { start, end: out.pool.len() })
+}
+
+/// The prefix always ends at a newline. ByteLevel can combine the
+/// newline with additional whitespace at the start of a continuation.
+priv fn fits(t: Tokenizer, prefix: [u8], cost: u64, s: [u8], limit: u64) -> bool {
+    if s.len() == 0 { return cost <= limit }
+    if prefix.len() == 0 || t.bpe is .None || !docling.text.is_space(docling.text.char_at(s, 0)) {
+        return cost+t.count_up_to(s, limit) <= limit
+    }
+    if prefix.len()+s.len() > limit*t.max_token_chars*4 { return false }
+    let tmp = std.bytes.Bytes.with_capacity(prefix.len()+s.len())
+    tmp.push_bytes(prefix)
+    tmp.push_bytes(s)
+    t.count_up_to(tmp, limit) <= limit
+}
+
+/// Find the longest prefix that fits, preferring a break before a literal
+/// space. Keep a scalar index for binary search over successive line tails.
+priv fn take(t: Tokenizer, s: [u8], offsets: [u32], first: u64, limit: u64, prefix: [u8], cost: u64) -> u64 {
+    if limit == 0 { return first }
+    let start = offsets[first].to_u64()
+    let lo = first
+    let hi = offsets.len()
+    while lo < hi {
+        let mid = (lo+hi-1)/2
+        if fits(t, prefix, cost, s[start..offsets[mid].to_u64()], limit) { lo = mid+1 }
+        else { hi = mid }
+    }
+    if lo <= first+1 { return first }
+    let best = lo-1
+    let end = offsets[best].to_u64()
+    if std.bytes.rfind_byte(s[start..end], ' ') is .Some(i) && i > 0 && fits(t, prefix, cost, s[start..start+i], limit) {
+        while best > first && offsets[best].to_u64() > start+i { best -= 1 }
+    }
+    best
+}
+
+priv fn split_line(mut out: TableParts, t: Tokenizer, s: [u8], limit: u64, prefix: [u8],
+    cost: u64, mut current: std.bytes.Bytes, used: u64) fails { docling.Error } {
+    if s.len() > 67_108_864 { fail docling.Error.TooLarge { what: "table line" } }
+    let offsets: Vec<u32> = [0]
+    let i: u64 = 0
+    while i < s.len() {
+        i += docling.text.char_len(s, i)
+        offsets.push(i.to_u32())
+    }
+    let first: u64 = 0
+    let already = used
+    while first+1 < offsets.len() {
+        let a = offsets[first].to_u64()
+        if fits(t, current, already, s[a..], limit) { current.push_bytes(s[a..]); return }
+        let next = first
+        if !fits(t, prefix, cost, s[a..], limit) {
+            next = take(t, s, offsets, first, limit-already, "", 0)
+            while next > first {
+                let head = s[a..offsets[next].to_u64()]
+                if fits(t, current, already, head, limit) { break }
+                let n = t.count_tokens(head)
+                if n == 0 { next = first; break }
+                next = take(t, s, offsets[..next+1], first, n-1, "", 0)
+            }
+            if next == first && t.bpe is .Some(_) { next = take(t, s, offsets, first, limit, current, already) }
+        }
+        if next == first && current.len() == prefix.len() {
+            // A single scalar can require several tokens. Do not retry
+            // forever with the same prefix when the first one cannot fit.
+            fail docling.Error.TooLarge { what: "table character exceeds available token budget" }
+        }
+        current.push_bytes(s[a..offsets[next].to_u64()])
+        save(mut out, current)?
+        current.clear()
+        current.push_bytes(prefix)
+        already = cost
+        first = next
+    }
+}
+
+/// When the prefix would fill a whole chunk, upstream chunks it independently
+/// before starting the body. The generated column headers end in newlines.
+priv fn lines(mut out: TableParts, t: Tokenizer, data: [u8], body: [Segment], header: [u8], limit: u64) fails { docling.Error } {
+    let cost = t.count_tokens(header)
+    let current = std.bytes.Bytes.new()
+    let start: u64 = 0
+    if cost >= limit {
+        split_line(mut out, t, header, limit, "", 0, mut current, 0)?
+        save(mut out, current)?
+        current.clear()
+        start = header.len()
+        cost = 0
+    }
+    let prefix = header[start..]
+    current.push_bytes(prefix)
+    let used = cost
+    for line in body {
+        let s = data[line.start..line.end]
+        let n = t.count_up_to(s, limit)
+        if current.len() > 0 && current.view_of()[current.len()-1] != '\n' {
+            // Original (unwrapped) triplet lines, each known to fit on its own.
+            let before = current.len()
+            current.push_bytes(s)
+            used = t.count_up_to(current, limit)
+            if used <= limit { continue }
+            current.truncate(before)
+            save(mut out, current)?
+            current.clear()
+            current.push_bytes(s)
+            used = n
+        } else if used+n <= limit {
+            current.push_bytes(s)
+            used += n
+        } else if cost+n <= limit {
+            save(mut out, current)?
+            current.clear()
+            current.push_bytes(prefix)
+            current.push_bytes(s)
+            used = cost+n
+        } else {
+            split_line(mut out, t, s, limit, prefix, cost, mut current, used)?
+            used = t.count_tokens(current)
+        }
+    }
+    if current.len() > prefix.len() { save(mut out, current)? }
+}
+
+priv struct Rows {
+    cells: Vec<Segment> = []
+    starts: Vec<u64> = []
+    cols: u64 = 0
+}
+
+/// Strip the outer pipes, split on unescaped pipes, retain the escapes.
+priv fn parse_rows(data: [u8], body: [Segment]) -> Rows fails { docling.Error } {
+    let rows = Rows {}
+    for line in body {
+        let a = line.start + docling.text.strip_start(data[line.start..line.end])
+        let b = a + docling.text.strip_end(data[a..line.end])
+        if a < b && data[a] == '|' { a += 1 }
+        if a < b && data[b-1] == '|' {
+            let k = b-1
+            while k > a && data[k-1] == '\\' { k -= 1 }
+            if (b-1-k)%2 == 0 { b -= 1 }
+        }
+        let first = rows.cells.len()
+        rows.starts.push(first)
+        let slashes: u64 = 0
+        for i in a..b+1 {
+            if i == b || (data[i] == '|' && slashes%2 == 0) {
+                if rows.cells.len() >= 4_000_000 { fail docling.Error.TooLarge { what: "table cells for chunking" } }
+                rows.cells.push(Segment { start: a, end: i })
+                a = i+1
+            }
+            if i < b && data[i] == '\\' { slashes += 1 } else { slashes = 0 }
+        }
+        let n = rows.cells.len()-first
+        if first == 0 || n < rows.cols { rows.cols = n }
+    }
+    rows
+}
+
+priv fn divider(mut buf: std.bytes.Bytes, width: u64) {
+    buf.push_str("| ")
+    for _ in 0..width { buf.push_str("- | ") }
+    buf.truncate(buf.len()-1)
+    buf.push_byte('\n')
+}
+
+priv fn row_text(mut buf: std.bytes.Bytes, data: [u8], rows: Rows, row: u64, a: u64, b: u64) {
+    buf.push_str("| ")
+    for j in a..b {
+        let c = rows.cells[row+j]
+        buf.push_bytes(docling.text.strip(data[c.start..c.end]))
+        buf.push_str(" | ")
+    }
+    buf.truncate(buf.len()-1)
+    buf.push_byte('\n')
+}
+
+/// In ByteLevel BPE the spaces next to pipes can merge with their neighbors.
+/// Render real candidate rows for the two searches over column boundaries.
+priv fn byte_width(t: Tokenizer, data: [u8], rows: Rows, start: u64, limit: u64, all: bool) -> u64 {
+    let buf = std.bytes.Bytes.new()
+    let lo = start+1
+    let hi = rows.cols+1
+    while lo < hi {
+        let end = (lo+hi-1)/2
+        buf.clear()
+        divider(mut buf, end-start)
+        let cost = t.count_up_to(buf, limit)
+        let ok = cost < limit
+        let total = cost
+        if ok {
+            for row in rows.starts {
+                buf.clear()
+                row_text(mut buf, data, rows, row, start, end)
+                let n = t.count_up_to(buf, limit)
+                total += n
+                if cost+n > limit || (all && total > limit) { ok = false; break }
+            }
+        }
+        if ok { lo = end+1 } else { hi = end }
+    }
+    lo-1
+}
+
+/// The widest slice fitting the whole table, or fitting each row with
+/// the separator. Costs are additive across pipes for WordPiece.
+priv fn width(t: Tokenizer, data: [u8], rows: Rows, start: u64, limit: u64, all: bool) -> u64 {
+    if t.bpe is .Some(_) { return byte_width(t, data, rows, start, limit, all) }
+    let row_cost: Vec<u64> = Vec.filled(rows.starts.len(), 1)
+    let sum = rows.starts.len()
+    let j = start
+    while j < rows.cols {
+        let header = 1 + 2*(j-start+1)
+        if header >= limit { break }
+        for i in 0..rows.starts.len() {
+            let cell = rows.cells[rows.starts[i]+j]
+            let n = 1+t.count_up_to(docling.text.strip(data[cell.start..cell.end]), limit)
+            row_cost[i] += n
+            sum += n
+            if header+row_cost[i] > limit || (all && header+sum > limit) { return j }
+        }
+        j += 1
+    }
+    j
+}
+
+fn table_segments(t: Tokenizer, text: [u8], limit: u64) -> TableParts fails { docling.Error } {
+    let out = TableParts { pool: std.bytes.Bytes.new() }
+    let body: Vec<Segment> = []
+    let overflow = false
+    let i: u64 = 0
+    while i < text.len() {
+        let end = i
+        while end < text.len() && text[end] != '\n' { end += 1 }
+        if docling.text.strip(text[i..end]).len() > 0 {
+            if body.len() >= 2_000_000 { fail docling.Error.TooLarge { what: "table lines" } }
+            body.push(Segment { start: i, end })
+            if !overflow && t.count_up_to(text[i..end], limit) > limit { overflow = true }
+        }
+        i = end+1
+    }
+    if !overflow {
+        lines(mut out, t, text, body, "", limit)?
+        return out
+    }
+    let rows = parse_rows(text, body)?
+    let start: u64 = 0
+    let header = std.bytes.Bytes.new()
+    let buf = std.bytes.Bytes.new()
+    while start < rows.cols {
+        let end = width(t, text, rows, start, limit, true)
+        let whole = end > start
+        if !whole {
+            end = width(t, text, rows, start, limit, false)
+            if end == start { end += 1 }
+        }
+        header.clear()
+        divider(mut header, end-start)
+        buf.clear()
+        body.clear()
+        if whole { buf.push_bytes(header) }
+        for row in rows.starts {
+            let at = buf.len()
+            row_text(mut buf, text, rows, row, start, end)
+            body.push(Segment { start: at, end: buf.len() })
+        }
+        if whole { save(mut out, buf)? }
+        else { lines(mut out, t, buf, body, header, limit)? }
+        start = end
+    }
+    out
+}

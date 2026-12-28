@@ -1,0 +1,10 @@
+namespace docling.json
+
+test "key-value and form items have floating fields and the required empty graph" {
+    let d = docling.doc.Doc.new("case")
+    let _ = d.add(docling.doc.Node { kind: .KeyValue, label: .KeyValueRegion, layer: .Body }, docling.doc.BODY)
+    let _ = d.add(docling.doc.Node { kind: .Form, label: .Form, layer: .Body }, docling.doc.BODY)
+    let s = write(d, Options { compact: true }).to_str()?
+    let fields = r#""captions": [],"references": [],"footnotes": [],"graph": {"cells": [],"links": []}"#
+    assert s.split(fields).len() == 3
+}

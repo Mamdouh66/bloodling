@@ -1,0 +1,85 @@
+namespace docling.xlsx
+
+test "XLSX shared rich strings, cached formulas, style and error cells" {
+    let doc = docling.doc.Doc.new("Book")
+    let sheet = Sheet {}
+    let shared: Vec<docling.doc.Span> = []
+    let styles: Vec<Style> = [Style {}, style("mmm-yy")]
+    let budget = Budget {}
+    scan("<x:sst><x:si><r><t>A&amp;</t></r><r><t>x005F_B</t></r><rPh><t>skip</t></rPh></x:si></x:sst>",
+        mut doc, mut sheet, styles, mut shared, false, true, mut budget)?
+    assert shared.len() == 1 && std.bytes.eq(doc.get(shared[0]), "A&B")
+    scan("""
+        <worksheet><sheetData>
+        <row r="3"><c r="B3" t="s"><v>0</v></c>
+        <c t="inlineStr"><is><t>on&#x65;</t></is></c><c t="b"><v>1</v></c>
+        <c><f>1+1</f><v>2</v></c><c><f>1+1</f><v/></c>
+        <c t="e" vm="2"><v>#VALUE!</v></c><c s="1"><v>45689</v></c>
+        <c t="d"><v>2025-02-01T13:30:00</v></c></row></sheetData>
+        <mergeCells><mergeCell ref="A1:C1"/></mergeCells></worksheet>
+        """, mut doc, mut sheet, styles, mut shared, false, false, mut budget)?
+    assert sheet.cells.len() == 7
+    assert sheet.cells[0].point == Point { row: 2, col: 1 }
+    assert std.bytes.eq(doc.get(sheet.cells[1].value.text), "one")
+    assert std.bytes.eq(doc.get(sheet.cells[2].value.text), "True")
+    assert std.bytes.eq(doc.get(sheet.cells[3].value.text), "2")
+    assert sheet.cells[4].vm == 2 && sheet.cells[4].point.col == 6
+    assert std.bytes.eq(doc.get(sheet.cells[5].value.text), "Feb-25")
+    assert std.bytes.eq(doc.get(sheet.cells[5].value.raw), "2025-02-01")
+    assert std.bytes.eq(doc.get(sheet.cells[6].value.text), "2025-02-01 13:30:00")
+    assert sheet.merges.len() == 1 && sheet.merges[0].right == 2
+}
+
+test "XLSX streaming parser rejects bad references, DTDs and malformed XML" {
+    let styles: Vec<Style> = [Style {}]
+    for source in ["<worksheet><c r='XFE1'/></worksheet>", "<worksheet><c t='s'><v>0</v></c></worksheet>",
+        "<worksheet><c><v>0</v></worksheet>", "<!DOCTYPE x><worksheet/>", "<worksheet><row r='0'/></worksheet>"] {
+        let doc = docling.doc.Doc.new("")
+        let sheet = Sheet {}
+        let shared: Vec<docling.doc.Span> = []
+        let budget = Budget {}
+        assert (try scan(source, mut doc, mut sheet, styles, mut shared, false, false, mut budget)).is_err()
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn values_budget(mut doc: docling.doc.Doc, styles: [Style], shared: [docling.doc.Span]) fails { docling.Error } {
+    for _ in 0..100 {
+        let _ = cell_value(mut doc, "502", 'n', 0, styles, shared, false)?
+        let _ = cell_value(mut doc, "0", 's', 0, styles, shared, false)?
+        let _ = cell_value(mut doc, "45689", 'n', 1, styles, shared, false)?
+        let _ = cell_value(mut doc, "10.125", 'n', 0, styles, shared, false)?
+    }
+}
+
+test "Typical spreadsheet cell values reuse one text pool" {
+    let doc = docling.doc.Doc.new("")
+    doc.pool.reserve(10000)
+    let shared: Vec<docling.doc.Span> = [doc.put("String")]
+    let styles: Vec<Style> = [Style {}, style("yyyy-mm-dd")]
+    values_budget(mut doc, styles, shared)?
+}
+
+@budget(max_heap_allocs: 0)
+priv fn scan_budget(mut doc: docling.doc.Doc, mut sheet: Sheet, styles: [Style],
+    mut shared: Vec<docling.doc.Span>) fails { docling.Error } {
+    let budget = Budget {}
+    scan("""
+        <worksheet><sheetData><row r="1">
+        <c r="A1" t="s"><v>0</v></c><c r="B1" s="1"><v>44198</v></c>
+        <c r="C1"><v>123.41</v></c><c r="D1"><v>42</v></c>
+        </row></sheetData></worksheet>
+        """, mut doc, mut sheet, styles, mut shared, false, false, mut budget)?
+}
+
+test "XLSX ordinary cells borrow XML and use the caller's cell array and pool" {
+    let doc = docling.doc.Doc.new("book")
+    let shared: Vec<docling.doc.Span> = [doc.put("Customer")]
+    let styles: Vec<Style> = [Style {}, style("yyyy-mm-dd")]
+    let sheet = Sheet {}
+    sheet.cells.reserve(4)
+    doc.pool.reserve(128)
+    scan_budget(mut doc, mut sheet, styles, mut shared)?
+    assert sheet.cells.len() == 4 && std.bytes.eq(doc.get(sheet.cells[1].value.text), "2021-01-02")
+    assert std.bytes.eq(doc.get(sheet.cells[2].value.text), "123.41")
+}

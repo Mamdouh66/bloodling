@@ -1,0 +1,321 @@
+// SPDX-FileCopyrightText: The Docling Contributors
+// SPDX-FileCopyrightText: 2015-2019 Philippe Faist (pylatexenc)
+// SPDX-License-Identifier: MIT
+namespace docling.latex
+
+priv struct Definition {
+    name: str
+    value: str
+    count: u64 = 0
+    optional: bool = false
+    default_value: str = ""
+    shortcut: bool = false
+    math: bool = false
+    active: bool = false
+}
+
+priv struct Definitions {
+    items: Vec<Definition> = []
+    order: Vec<u64> = []
+    /// `command_bit` of each item without arguments, 0 for the others.
+    bits: Vec<u64> = []
+    aliases: bool = false
+    scan: u64 = 67108864
+}
+
+/// Two of 64 bits for the command after a backslash at `at - 1`: its letters, or else its first byte.
+priv fn command_bit(s: [u8], at: u64) -> u64 {
+    if at >= s.len() { return 0 }
+    let h: u64 = s[at].to_u64()
+    let i = at + 1
+    if alpha(s[at]) { while i < s.len() && alpha(s[i]) { h = (h * 31 + s[i].to_u64()) & 0xFFFF_FFFF; i += 1 } }
+    h = h * 0x9E37_79B1
+    (1u64 << ((h >> 20) & 63)) | (1u64 << ((h >> 26) & 63))
+}
+
+/// The bits of all commands in a text.
+priv fn command_bits(s: [u8]) -> u64 {
+    let bits: u64 = 0
+    let at = s.find_byte(0, s.len(), 92)
+    while at < s.len() {
+        bits = bits | command_bit(s, at + 1)
+        at = s.find_byte(at + 1, s.len(), 92)
+    }
+    bits
+}
+
+fn Definitions.position(d: Definitions, key: str) -> u64 {
+    let lo: u64 = 0
+    let hi = d.order.len()
+    while lo < hi {
+        let m = (lo+hi)/2
+        if std.text.cmp(d.items[d.order[m]].name,key) == .Less { lo = m+1 } else { hi = m }
+    }
+    lo
+}
+
+fn Definitions.lookup(d: Definitions, key: str) -> Option<u64> {
+    let p = d.position(key)
+    if p < d.order.len() && d.items[d.order[p]].name == key { return .Some(d.order[p]) }
+    .None
+}
+
+fn Definitions.register(mut d: Definitions, move def: Definition) fails { docling.Error } {
+    if def.name.is_empty() { return }
+    def.math = def.value.contains("\\ensuremath") || def.value.contains("$$")
+    let trimmed = def.value.trim_view()
+    if def.count == 0 && (trimmed == "$$$$" || ((trimmed.starts_with("\\begin{") || trimmed.starts_with("\\end{")) &&
+        trimmed.ends_with("}") && trimmed.len() <= 512)) {
+        d.aliases = true
+        def.shortcut = true
+    }
+    let bit = if def.count == 0 { command_bit(def.name, 0) } else { 0u64 }
+    let pos = d.position(def.name)
+    if pos < d.order.len() && d.items[d.order[pos]].name == def.name {
+        d.bits[d.order[pos]] = bit
+        d.items[d.order[pos]] = def
+        return
+    }
+    if d.items.len() >= 4096 { fail .TooLarge { what: "LaTeX definitions" } }
+    let index = d.items.len()
+    d.items.push(def)
+    d.bits.push(bit)
+    d.order.push(index)
+    let i = index
+    while i > pos { d.order[i] = d.order[i-1]; i -= 1 }
+    d.order[pos] = index
+}
+
+/// Read balanced source without parsing the macro body as a call.
+priv fn balanced(s: [u8], start: u64, open: u8, close: u8) -> u64 {
+    let depth: u64 = 0
+    let i = start
+    while i < s.len() {
+        let c = s[i]
+        if c == 92 && i+1 < s.len() {
+            i += 1+docling.text.char_len(s,i+1)
+            continue
+        }
+        if c == '%' { i = s.find_byte(i,s.len(),10); continue }
+        if c == open { depth += 1 }
+        i += 1
+        if c == close {
+            if depth <= 1 { return i }
+            depth -= 1
+        }
+    }
+    i
+}
+
+priv fn strip_comments(text: str) -> str {
+    let s: [u8] = text
+    let out = ""
+    let i: u64 = 0
+    let start: u64 = 0
+    while i < s.len() {
+        if s[i] == 92 && i+1 < s.len() && (s[i+1] == 92 || s[i+1] == '%') { i += 2; continue }
+        if s[i] != '%' { i += 1; continue }
+        out.push(text[start..i])
+        let word = i
+        while word > 0 && (alpha(s[word-1]) || s[word-1] == '@') { word -= 1 }
+        let slash = word
+        while slash > 0 && s[slash-1] == 92 { slash -= 1 }
+        while i < s.len() && s[i] == '%' {
+            i = s.find_byte(i,s.len(),10)
+            if i < s.len() { i += 1 }
+        }
+        if (word-slash)%2 == 1 && i < s.len() && (alpha(s[i]) || s[i] == '@') { out.push(" ") }
+        start = i
+    }
+    out.push(text[start..])
+    out
+}
+
+priv fn ungroup(s: str, start: u64, end: u64, close: u8) -> view str {
+    if end <= start+1 { return s[start..start] }
+    if s.byte(end-1) == close { return s[start+1..end-1] }
+    s[start+1..end]
+}
+
+/// A failed declaration can contain the next declaration. Cap the sum of
+/// their scans so that a sequence of unmatched open braces stays bounded.
+priv fn declaration_group(mut defs: Definitions, s: [u8], at: u64, open: u8, close: u8) -> u64 fails { docling.Error } {
+    let end = balanced(s,at,open,close)
+    if end-at > defs.scan { fail limit() }
+    defs.scan -= end-at
+    end
+}
+
+priv fn declared(mut defs: Definitions, text: str, name: str, start: u64) -> u64 fails { docling.Error } {
+    let s: [u8] = text
+    let i = skip(s,start)
+    if name == "newif" {
+        if i < s.len() && s[i] == 92 { return word_end(s,i+1) }
+        return 0
+    }
+    if name == "newcounter" || name == "newlength" || name == "newtheoremstyle" {
+        let n: u64 = if name == "newtheoremstyle" { 9 } else { 1 }
+        for _ in 0..n {
+            i = skip(s,i)
+            if i == s.len() || s[i] != '{' { return 0 }
+            i = declaration_group(mut defs,s,i,'{','}')?
+        }
+        let j = skip(s,i)
+        if name == "newcounter" && j < s.len() && s[j] == '[' { return declaration_group(mut defs,s,j,'[',']')? }
+        return i
+    }
+    let legacy = name == "def" || name == "gdef" || name == "edef" || name == "xdef"
+    let def = Definition { name: "", value: "" }
+    if legacy {
+        let j = s.find_byte(i,s.len(),'{')
+        if j-i > defs.scan { fail limit() }
+        defs.scan -= j-i
+        if j == s.len() { return 0 }
+        if i < j && s[i] == 92 {
+            let k = i+1
+            while k < j && (alpha(s[k]) || s[k] == '@') { k += 1 }
+            if skip(s,k) == j { def.name = text[i+1..k].clone() }
+        }
+        i = j
+    } else {
+        if i < s.len() && s[i] == '*' { i = skip(s,i+1) }
+        if i < s.len() && s[i] == '{' {
+            let j = declaration_group(mut defs,s,i,'{','}')?
+            def.name = ungroup(text,i,j,'}').trim()
+            if def.name.starts_with("\\") { def.name = def.name[1..].clone() }
+            i = j
+        } else if i < s.len() && s[i] == 92 {
+            let j = word_end(s,i+1)
+            def.name = text[i+1..j].clone()
+            i = j
+        }
+        for slot in 0..2 {
+            i = skip(s,i)
+            if i == s.len() || s[i] != '[' { break }
+            let end = declaration_group(mut defs,s,i,'[',']')?
+            let value = ungroup(text,i,end,']')
+            if slot == 0 { def.count = std.num.min(9u64, std.num.parse_u64(value.trim_view()) ?? 0) }
+            else { def.optional = def.count > 0; def.default_value = value.to_owned() }
+            i = end
+            if name == "newtheorem" { break }
+        }
+    }
+    i = skip(s,i)
+    if i == s.len() || s[i] != '{' { return 0 }
+    let end = declaration_group(mut defs,s,i,'{','}')?
+    let j = skip(s,end)
+    if name == "newtheorem" || name == "newenvironment" {
+        if name == "newenvironment" && j < s.len() && s[j] == '{' { return declaration_group(mut defs,s,j,'{','}')? }
+        if name == "newtheorem" && j < s.len() && s[j] == '[' { return declaration_group(mut defs,s,j,'[',']')? }
+    } else {
+        def.value = strip_comments(ungroup(text,i,end,'}'))
+        defs.register(def)?
+    }
+    end
+}
+
+priv struct SourceCommand { pos: u64, text: str }
+
+priv fn fuzz_length(s: [u8], at: u64) -> u64 {
+    let i = skip(s,at)
+    if i == s.len() || s[i] != '=' { return 0 }
+    i = skip(s,i+1)
+    if i < s.len() && (s[i] == '-' || s[i] == '+') { i += 1 }
+    let digit = false
+    let dot = false
+    while i < s.len() {
+        if s[i] >= '0' && s[i] <= '9' { digit = true }
+        else if s[i] == '.' && !dot { dot = true } else { break }
+        i += 1
+    }
+    i = skip(s,i)
+    if !digit || i+2 > s.len() || s[i] >= 128 || s[i+1] >= 128 || letter(s,i+2) { return 0 }
+    let unit = std.text.from_utf8_slice(s[i..i+2]) ?? ""
+    match unit {
+        "pt" | "pc" | "in" | "bp" | "cm" | "mm" | "dd" | "cc" | "sp" | "em" | "ex" => i+2,
+        _ => 0,
+    }
+}
+
+/// Keep source declarations for the furniture layer. Whitespace masking
+/// preserves both paragraph boundaries and the order of preamble commands.
+priv fn preprocess(mut defs: Definitions, mut commands: Vec<SourceCommand>, text: str) -> str fails { docling.Error } {
+    let s: [u8] = text
+    let out = ""
+    let start: u64 = 0
+    let i: u64 = 0
+    let missed: u64 = 0
+    while i < s.len() {
+        if s[i] == '%' { i = s.find_byte(i,s.len(),10); continue }
+        if s[i] != 92 || i+1 >= s.len() { i += 1; continue }
+        if s[i+1] == 92 || s[i+1] == '%' { i += 2; continue }
+        let j = word_end(s,i+1)
+        let name = text[i+1..j]
+        if name == "begin" && j < s.len() && s[j] == '{' {
+            let r = env_end(s,j+1)
+            let env = text[j+1..r]
+            if env == "verbatim" || env == "verbatim*" || env == "lstlisting" || env == "minted" {
+                let end = "\\end{$env}"
+                let pos = docling.text.find(s,r,end)
+                i = if pos < s.len() { pos + end.len() } else { s.len() }
+                // docling skips as many characters as `\begin{...}` has, two more than `\end{...}`. A definition that
+                // starts there, such as one on the next line, isn't masked: the walker reads it as a macro.
+                missed = i
+                for _ in 0..2 { if missed < s.len() { missed += docling.text.char_len(s,missed) } }
+                continue
+            }
+        }
+        let declaration = match name {
+            "def" | "edef" | "gdef" | "xdef" | "newcommand" | "providecommand" | "renewcommand" |
+            "newcounter" | "newif" | "newtheorem" | "newlength" | "newtheoremstyle" | "newenvironment" => true,
+            _ => false,
+        }
+        if declaration && i >= missed {
+            let end = declared(mut defs,text,name,j)?
+            if end > i {
+                out.push(text[start..i])
+                if commands.len() > 100000 { fail .TooLarge { what: "LaTeX source commands" } }
+                commands.push(SourceCommand { pos: out.len(), text: text[i..end].clone() })
+                while i < end {
+                    out.push_byte(if s[i] == 10 { 10 } else { 32 })
+                    i += docling.text.char_len(s,i)
+                }
+                start = i
+                continue
+            }
+        } else if name == "hfuzz" || name == "vfuzz" {
+            let end = fuzz_length(s,j)
+            if end > i { out.push(text[start..i]); i = end; start = i; continue }
+        } else if defs.aliases && (j == s.len() || s[j] != '@') {
+            if defs.lookup(name) is .Some(id) && defs.items[id].shortcut {
+                out.push(text[start..i])
+                out.push(defs.items[id].value.trim_view())
+                if out.len() > 33554432 { fail .TooLarge { what: "LaTeX environment aliases" } }
+                start = j
+            }
+        }
+        i = j
+    }
+    out.push(text[start..])
+    out
+}
+
+/// The source masker handles balanced declarations. The tolerant walker
+/// can also parse a declaration whose last argument is a bare token.
+priv fn register_call(mut c: Conv, t: Walker, i: u64) fails { docling.Error } {
+    let key = name(t,i)
+    if key != "newcommand" && key != "renewcommand" && key != "providecommand" { return }
+    let named = arg(t,i,1)
+    let body = t.nodes[i].last
+    if named == 0 || body == 0 || body == named { return }
+    let id = inner(t,named).trim()
+    if id.starts_with("\\") { id = id[1..].clone() }
+    if id.is_empty() { return }
+    let n = std.num.parse_u64(inner(t,arg(t,i,2)).trim_view()) ?? 0
+    let opt = arg(t,i,3)
+    let value = raw(t,body)
+    if value.starts_with("{") && value.ends_with("}") { value = value[1..value.len()-1] }
+    charge(mut c,value.len())?
+    c.defs.register(Definition { name: id, count: std.num.min(9u64,n), optional: n > 0 && t.nodes[opt].k == .Group,
+        default_value: inner(t,opt).to_owned(), value: strip_comments(value) })?
+}

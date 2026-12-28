@@ -1,0 +1,63 @@
+/// The command line of `bloodling`, close to the one of `docling`.
+namespace docling.cli
+
+@derive(cli.Value, Copy, Eq)
+pub enum Target {
+    @cli.Value(name: "md")
+    Markdown
+    Json
+    Html
+    Text
+    /// JSON Lines, one chunk of text per line.
+    Chunks
+}
+
+@derive(cli.Value, Copy, Eq)
+pub enum Images {
+    /// `<!-- image -->` in Markdown, nothing in HTML.
+    Placeholder
+    /// `data:` URIs.
+    Embedded
+    /// PNG files in a folder next to the output.
+    Referenced
+}
+
+@derive(cli.Value, Copy, Eq)
+pub enum ChunkType {
+    Hierarchical
+    Hybrid
+}
+
+/// Convert documents to Markdown, JSON, HTML, text or chunks.
+@derive(cli.Command)
+@cli.Command(
+    name: "bloodling"
+    version: "bloodling 0.1.0-beta.1"
+    after_help: "Reads DOCX, PPTX, XLSX, ODT, ODS, ODP, HTML, MHTML, EPUB, Markdown, AsciiDoc, LaTeX, CSV, WebVTT, JATS and USPTO XML,\nemail (EML, MSG), calendars (ICS), Box notes and DoclingDocument JSON. PDF files and images are not supported."
+)
+pub struct Args {
+    @cli.Command(positional: true, value_name: "SOURCE", help: "Files to convert, and folders to search for files")
+    sources: Vec<str>,
+    @cli.Command(value_name: "FORMAT", help: "Input formats to accept, such as docx or html; can be repeated [default: all]")
+    from: Vec<str>,
+    @cli.Command(value_name: "FORMAT", help: "Output format; can be repeated [default: md]")
+    to: Vec<Target>,
+    @cli.Command(long: "chunks-type", value_name: "TYPE", help: "Chunker for --to chunks [default: hierarchical without a tokenizer, hybrid with one]")
+    chunks_type: Option<ChunkType>,
+    @cli.Command(long: "chunks-tokenizer", value_name: "PATH", help: "Local tokenizer.json, BERT vocab.txt or model directory for hybrid chunks. No downloads")
+    chunks_tokenizer: Option<str>,
+    @cli.Command(long: "chunks-max-tokens", value_name: "N", help: "Maximum tokens per hybrid chunk including headings [default: tokenizer limit]")
+    chunks_max_tokens: Option<u64>,
+    @cli.Command(value_name: "DIR", help: "Folder for the output files, or - for standard output", default: ".")
+    output: str,
+    @cli.Command(long: "image-export-mode", value_name: "MODE", help: "What to do with images", default: "embedded")
+    images: Images,
+    @cli.Command(long: "num-threads", alias: "threads", value_name: "N", help: "Files to convert at the same time [default: one for each core]", default: "0")
+    threads: u64,
+    @cli.Command(long: "max-output", value_name: "MB", help: "Largest output file; a document that needs more is an error", default: "1024")
+    max_output: u64,
+    @cli.Command(long: "abort-on-error", help: "Stop at the first file that fails")
+    abort: bool,
+    @cli.Command(short: "q", help: "Only print errors")
+    quiet: bool,
+}

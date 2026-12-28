@@ -1,0 +1,113 @@
+// SPDX-FileCopyrightText: The Docling Contributors
+// SPDX-FileCopyrightText: 2015-2019 Philippe Faist (pylatexenc)
+// SPDX-License-Identifier: MIT
+namespace docling.latex
+
+priv const NONE: u32 = docling.doc.NONE
+
+pub struct Options {
+    pub resources: Vec<Resource> = []
+    pub max_macro_expansions: u64 = 50000
+    pub max_macro_expansion_chars: u64 = 2000000
+}
+
+priv struct Gloss {
+    key: str
+    fields: Vec<str>
+}
+
+priv struct Conv {
+    files: Vec<Resource> = []
+    stack: Vec<u64> = []
+    d: docling.doc.Doc
+    defs: Definitions = Definitions {}
+    glossary: Vec<Gloss> = []
+    remaining: u64
+    chars: u64
+    exhausted: bool = false
+    work: u64 = 134217728
+    depth: u32 = 0
+    text_math_depth: u32 = 0
+    metadata: u32 = NONE
+    authors: u32 = NONE
+    affiliations: u32 = NONE
+    in_figure: bool = false
+    enumerate_depth: u32 = 0
+    resume: i64 = 0
+    line: u32 = NONE
+    item: u32 = NONE
+}
+
+priv fn limit() -> docling.Error { .TooLarge { what: "LaTeX expansion" } }
+
+priv fn charge(mut c: Conv, amount: u64) fails { docling.Error } {
+    if amount > c.work || c.d.pool.len() > 67108864 || c.d.nodes.len() > 500000 { fail limit() }
+    c.work -= amount
+}
+
+priv fn spend(mut c: Conv, n: u64) -> bool {
+    if c.exhausted || c.remaining == 0 || n > c.chars { c.exhausted = true; return false }
+    c.remaining -= 1
+    c.chars -= n
+    true
+}
+
+priv fn custom(c: Conv, key: str) -> Option<u64> { Definitions.lookup(c.defs,key) }
+
+/// Source layout whitespace is collapsed only when a run contains a line break or tab.
+/// Macro arguments instead coalesce consecutive spaces and preserve up to two newlines.
+/// Python's `strip`: every Unicode space goes, such as U+00A0. Blood's `trim` only takes ASCII spaces.
+priv fn strip(text: str) -> view str {
+    let a = docling.text.strip_start(text)
+    if a == text.len() { return text[a..] }
+    text[a..docling.text.strip_end(text)]
+}
+
+priv fn normalize(text: str, argument: bool) -> str {
+    let s: [u8] = text
+    let out = ""
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        let ch = s[i]
+        if ch != 32 && ch != 10 && (argument || (ch != 13 && ch != 9)) { i += 1; continue }
+        let j = i
+        let plain = true
+        while i < s.len() {
+            let b = s[i]
+            if argument {
+                if b != ch { break }
+            } else if b != 32 && b != 9 && b != 10 && b != 13 { break }
+            if b != 32 { plain = false }
+            i += 1
+        }
+        if !argument && plain { continue }
+        out.push(text[start..j])
+        if argument && ch == 10 { out.push(if i-j > 1 { "\n\n" } else { "\n" }) }
+        else { out.push(" ") }
+        start = i
+    }
+    out.push(text[start..])
+    out
+}
+
+priv fn decode(data: [u8]) -> str fails { docling.Error } {
+    if data.len() > 16777216 { fail .TooLarge { what: "LaTeX source" } }
+    let w: u64 = if data.starts_with(b"\xff\xfe\x00\x00") || data.starts_with(b"\x00\x00\xfe\xff") { 4 }
+        else if data.starts_with(b"\xff\xfe") || data.starts_with(b"\xfe\xff") { 2 } else { 0 }
+    if w > 0 {
+        if (try docling.csv.wide(data[w..],w,data[0] == 255)) is .Ok(b) { return b.into_str() ?? "" }
+    }
+    if (try std.text.from_utf8_slice(data)) is .Ok(s) {
+        if data.starts_with(b"\xef\xbb\xbf") { return s[3..].clone() }
+        return s
+    }
+    for ch in data {
+        if ch == 129 || ch == 141 || ch == 143 || ch == 144 || ch == 157 {
+            let b = std.bytes.Bytes.with_capacity(data.len())
+            for v in data { let _ = b.push_scalar(v.to_u32()) }
+            return b.into_str() ?? ""
+        }
+    }
+    std.text.from_windows_1252(data)
+}

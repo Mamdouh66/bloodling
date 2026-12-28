@@ -1,0 +1,50 @@
+namespace docling.cjk
+
+priv fn text(s: [u8], name: str) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    let .Some(set) = named(name) else { return out }
+    if !decode(mut out, s, set, false) { out.push_byte('!') }
+    out
+}
+
+test "characters of one to four bytes" {
+    assert text(b"a\xB0\xA1\xC7\xD1", "euckr").view_of() == b"a\xEA\xB0\x80\xED\x95\x9C"
+    assert text(b"\x81\x41", "cp949").view_of() == b"\xEA\xB0\x82"
+    assert text(b"\x81\x41", "euckr").view_of() == b"!"
+    assert text(b"\x82\xA0\xB1", "shiftjis").view_of() == b"\xE3\x81\x82\xEF\xBD\xB1"
+    assert text(b"\xA4\xA2\x8E\xB1\x8F\xB0\xA1", "eucjp").view_of() == b"\xE3\x81\x82\xEF\xBD\xB1\xE4\xB8\x82"
+    assert text(b"\x1B$B$\"\x1B(Ba", "iso2022jp").view_of() == b"\xE3\x81\x82a"
+    assert text(b"\xD6\xD0", "gb2312").view_of() == b"\xE4\xB8\xAD"
+    assert text(b"\x81\x30\x81\x30\x90\x30\x81\x30", "gb18030").view_of() == b"\xC2\x80\xF0\x90\x80\x80"
+    assert text(b"\xA4\xA4", "big5").view_of() == b"\xE4\xB8\xAD"
+}
+
+test "damaged text" {
+    let out = std.bytes.Bytes.new()
+    assert decode(mut out, b"\xB0\xA1\xFFa\xB0", .EucKr, true)
+    assert out.view_of() == b"\xEA\xB0\x80\xEF\xBF\xBDa\xEF\xBF\xBD"
+    assert text(b"\xB0", "euckr").view_of() == b"!"
+    assert text(b"\x81\x30\x81", "gb18030").view_of() == b"!"
+}
+
+test "Hangul spelled with eight bytes" {
+    assert text(b"\xC7\xD1 \xA4\xD4\xA4\xB2\xA4\xCE\xA4\xAA.", "euckr").view_of() == b"\xED\x95\x9C \xEB\xB7\x81."
+    assert text(b"\xA4\xD4\xA4\xA1\xA4\xBF\xA4\xD4", "euckr").view_of() == b"\xEA\xB0\x80"
+    // No such first consonant, a cut sequence, and a character set that does not have them.
+    assert text(b"\xA4\xD4\xA4\xA3\xA4\xBF\xA4\xD4", "euckr").view_of() == b"!"
+    assert text(b"\xA4\xD4\xA4\xA1\xA4\xBF\xA4", "euckr").view_of() == b"!"
+    let page = docling.html.convert(b"<meta charset=\"euc-kr\"><p>\xC7\xD1 \xA4\xD4\xA4\xB2\xA4\xCE\xA4\xAA</p>".to_vec(), docling.Info { filename: "a.html", dir: "" })?
+    assert docling.markdown.write(page, docling.markdown.Options {})?.view_of() == b"\xED\x95\x9C \xEB\xB7\x81"
+}
+
+test "line ends and escape sequences in ISO-2022-JP" {
+    assert text(b"\x1B$B$\"\r\n$$\x1B(B", "iso2022jp").view_of() == b"\xE3\x81\x82\r\n\xE3\x81\x84"
+    assert text(b"\x1B$(B$\"\x1B(J\\~\x1B(B\\", "iso2022jp").view_of() == b"\xE3\x81\x82\xC2\xA5\xE2\x80\xBE\\"
+    assert text(b"\x1B[1mA", "iso2022jp").view_of() == b"\x1B[1mA"
+    assert text(b"\x1B$A", "iso2022jp").view_of() == b"!"
+    let out = std.bytes.Bytes.new()
+    assert decode(mut out, b"\x1B$B$\"!\x1B$A$$$", .Iso2022Jp, true)
+    assert out.view_of() == b"\xE3\x81\x82\xEF\xBF\xBD\xE3\x81\xA1\xE3\x81\x84\xEF\xBF\xBD"
+    let page = docling.html.convert(b"<meta charset=\"iso-2022-jp\"><p>\x1B$B$\"\r\n$$\x1B(B</p>".to_vec(), docling.Info { filename: "a.html", dir: "" })?
+    assert docling.markdown.write(page, docling.markdown.Options {})?.view_of() == b"\xE3\x81\x82 \xE3\x81\x84"
+}

@@ -1,0 +1,423 @@
+/// Strict RFC 8259 JSON parser into a flat arena, shared by DoclingDocument JSON, BoxNote, and EBCDIC layouts.
+namespace docling.json
+
+pub const J_NONE: u32 = 0xFFFF_FFFF
+priv const MAX_JSON_DEPTH: u64 = 128
+
+@derive(Copy, Eq)
+pub enum JKind {
+    Null
+    Bool
+    Number
+    String
+    Array
+    Object
+}
+
+@derive(Copy)
+pub struct JNode {
+    pub kind: JKind
+    pub bval: bool = false
+    /// Start offset in `strings` (for String or Number raw text), or in `items` (Array), or in `pairs` (Object).
+    pub off: u32 = 0
+    /// Byte length in `strings`, or element/pair count for Array/Object.
+    pub len: u32 = 0
+}
+
+@derive(Copy)
+pub struct JPair {
+    pub key_off: u32
+    pub key_len: u32
+    pub val: u32
+}
+
+pub struct JsonDoc {
+    pub nodes: Vec<JNode>
+    pub strings: std.bytes.Bytes
+    pub items: Vec<u32>
+    pub pairs: Vec<JPair>
+    pub root: u32
+}
+
+pub fn JsonDoc.str_of(j: JsonDoc, id: u32) -> [u8] {
+    let n = j.nodes[id.to_u64()]
+    if n.len == 0 { return j.strings.view_range(0, 0) }
+    j.strings.view_range(n.off.to_u64(), n.off.to_u64() + n.len.to_u64())
+}
+
+pub fn JsonDoc.key_of(j: JsonDoc, pair_idx: u64) -> [u8] {
+    let p = j.pairs[pair_idx]
+    if p.key_len == 0 { return j.strings.view_range(0, 0) }
+    j.strings.view_range(p.key_off.to_u64(), p.key_off.to_u64() + p.key_len.to_u64())
+}
+
+pub fn JsonDoc.get(j: JsonDoc, obj_id: u32, key: [u8]) -> Option<u32> {
+    let n = j.nodes[obj_id.to_u64()]
+    if !(n.kind is .Object) { return .None }
+    let start = n.off.to_u64()
+    let end = start + n.len.to_u64()
+    // Last occurrence wins for duplicate keys, matching Python json.loads
+    let i = end
+    while i > start {
+        i -= 1
+        if j.key_of(i) == key { return .Some(j.pairs[i].val) }
+    }
+    .None
+}
+
+pub fn JsonDoc.as_str(j: JsonDoc, id: u32) -> Option<[u8]> {
+    if j.nodes[id.to_u64()].kind is .String { .Some(j.str_of(id)) } else { .None }
+}
+
+pub fn JsonDoc.as_bool(j: JsonDoc, id: u32) -> Option<bool> {
+    if j.nodes[id.to_u64()].kind is .Bool { .Some(j.nodes[id.to_u64()].bval) } else { .None }
+}
+
+pub fn JsonDoc.as_i64(j: JsonDoc, id: u32) -> Option<i64> {
+    if !(j.nodes[id.to_u64()].kind is .Number) { return .None }
+    parse_i64_exact(j.str_of(id))
+}
+
+pub fn JsonDoc.as_u64(j: JsonDoc, id: u32) -> Option<u64> {
+    if !(j.nodes[id.to_u64()].kind is .Number) { return .None }
+    parse_u64_exact(j.str_of(id))
+}
+
+pub fn JsonDoc.as_f64(j: JsonDoc, id: u32) -> Option<f64> {
+    if !(j.nodes[id.to_u64()].kind is .Number) { return .None }
+    let s = std.text.from_utf8_slice(j.str_of(id)) ?? ""
+    (try std.num.parse_f64(s)).ok()
+}
+
+pub fn parse_i64_exact(s: [u8]) -> Option<i64> {
+    if s.len() == 0 { return .None }
+    let neg = s[0] == '-'
+    let i: u64 = if neg { 1 } else { 0 }
+    if i >= s.len() { return .None }
+    let acc: u64 = 0
+    while i < s.len() {
+        let b = s[i]
+        if b < '0' || b > '9' { return .None }
+        let d = (b - '0').to_u64()
+        if acc > (0x8000_0000_0000_0000u64 - d) / 10 { return .None }
+        acc = acc * 10 + d
+        i += 1
+    }
+    if neg {
+        if acc > 0x8000_0000_0000_0000u64 { return .None }
+        if acc == 0x8000_0000_0000_0000u64 { return .Some(-9223372036854775807i64 - 1i64) }
+        .Some(-(acc.to_i64()))
+    } else {
+        if acc > 0x7FFF_FFFF_FFFF_FFFFu64 { return .None }
+        .Some(acc.to_i64())
+    }
+}
+
+pub fn parse_u64_exact(s: [u8]) -> Option<u64> {
+    if s.len() == 0 || s[0] == '-' { return .None }
+    let acc: u64 = 0
+    for i in 0..s.len() {
+        let b = s[i]
+        if b < '0' || b > '9' { return .None }
+        let d = (b - '0').to_u64()
+        if acc > (0xFFFF_FFFF_FFFF_FFFFu64 - d) / 10 { return .None }
+        acc = acc * 10 + d
+    }
+    .Some(acc)
+}
+
+priv struct Parser {
+    pos: u64
+    nodes: Vec<JNode>
+    strings: std.bytes.Bytes
+    items: Vec<u32>
+    pairs: Vec<JPair>
+}
+
+/// Parse UTF-8 JSON bytes (stripping optional leading UTF-8 BOM).
+pub fn parse(raw: [u8]) -> JsonDoc fails { docling.Error } {
+    let src = if raw.len() >= 3 && raw[0] == 0xEF && raw[1] == 0xBB && raw[2] == 0xBF {
+        raw[3..raw.len()]
+    } else {
+        raw
+    }
+    if (try std.bytes.validate_utf8(src)) is .Err(_) {
+        fail docling.Error.Malformed { what: "JSON input is not valid UTF-8" }
+    }
+    if src.len() > 0x4000_0000 {
+        fail docling.Error.TooLarge { what: "JSON over 1 GB" }
+    }
+    let p = Parser {
+        pos: 0
+        nodes: Vec.with_capacity(src.len() / 32 + 16)
+        strings: std.bytes.Bytes.with_capacity(src.len() / 2 + 64)
+        items: []
+        pairs: []
+    }
+    skip_ws(mut p, src)
+    if p.pos >= src.len() {
+        fail docling.Error.Malformed { what: "empty JSON input" }
+    }
+    let root = parse_value(mut p, src, 0)?
+    skip_ws(mut p, src)
+    if p.pos != src.len() {
+        fail docling.Error.Malformed { what: "trailing bytes after JSON value" }
+    }
+    JsonDoc {
+        nodes: p.nodes,
+        strings: p.strings,
+        items: p.items,
+        pairs: p.pairs,
+        root,
+    }
+}
+
+priv fn skip_ws(mut p: Parser, src: [u8]) {
+    let n = src.len()
+    while p.pos < n {
+        let b = src[p.pos]
+        if b == ' ' || b == '\t' || b == '\r' || b == '\n' { p.pos += 1 } else { break }
+    }
+}
+
+priv fn parse_value(mut p: Parser, src: [u8], depth: u64) -> u32 fails { docling.Error } {
+    if depth > MAX_JSON_DEPTH {
+        fail docling.Error.Malformed { what: "JSON nesting depth exceeds limit" }
+    }
+    skip_ws(mut p, src)
+    if p.pos >= src.len() {
+        fail docling.Error.Malformed { what: "unexpected end of JSON" }
+    }
+    let b = src[p.pos]
+    if b == '{' { return parse_object(mut p, src, depth + 1)? }
+    if b == '[' { return parse_array(mut p, src, depth + 1)? }
+    if b == '"' {
+        let (off, len) = parse_string(mut p, src)?
+        let id = p.nodes.len().to_u32()
+        p.nodes.push(JNode { kind: .String, off, len })
+        return id
+    }
+    if b == 't' {
+        if p.pos + 4 <= src.len() && src[p.pos..p.pos + 4] == b"true" {
+            p.pos += 4
+            let id = p.nodes.len().to_u32()
+            p.nodes.push(JNode { kind: .Bool, bval: true })
+            return id
+        }
+        fail docling.Error.Malformed { what: "invalid JSON literal" }
+    }
+    if b == 'f' {
+        if p.pos + 5 <= src.len() && src[p.pos..p.pos + 5] == b"false" {
+            p.pos += 5
+            let id = p.nodes.len().to_u32()
+            p.nodes.push(JNode { kind: .Bool, bval: false })
+            return id
+        }
+        fail docling.Error.Malformed { what: "invalid JSON literal" }
+    }
+    if b == 'n' {
+        if p.pos + 4 <= src.len() && src[p.pos..p.pos + 4] == b"null" {
+            p.pos += 4
+            let id = p.nodes.len().to_u32()
+            p.nodes.push(JNode { kind: .Null })
+            return id
+        }
+        fail docling.Error.Malformed { what: "invalid JSON literal" }
+    }
+    if b == '-' || (b >= '0' && b <= '9') {
+        return parse_number(mut p, src)?
+    }
+    fail docling.Error.Malformed { what: "unexpected character in JSON" }
+}
+
+priv fn parse_object(mut p: Parser, src: [u8], depth: u64) -> u32 fails { docling.Error } {
+    p.pos += 1 // '{'
+    skip_ws(mut p, src)
+    let id = p.nodes.len().to_u32()
+    p.nodes.push(JNode { kind: .Object })
+    if p.pos < src.len() && src[p.pos] == '}' {
+        p.pos += 1
+        return id
+    }
+    let local: Vec<JPair> = []
+    while true {
+        skip_ws(mut p, src)
+        if p.pos >= src.len() || src[p.pos] != '"' {
+            fail docling.Error.Malformed { what: "expected string key in JSON object" }
+        }
+        let (koff, klen) = parse_string(mut p, src)?
+        skip_ws(mut p, src)
+        if p.pos >= src.len() || src[p.pos] != ':' {
+            fail docling.Error.Malformed { what: "expected ':' after JSON object key" }
+        }
+        p.pos += 1
+        let val = parse_value(mut p, src, depth)?
+        local.push(JPair { key_off: koff, key_len: klen, val })
+        skip_ws(mut p, src)
+        if p.pos >= src.len() {
+            fail docling.Error.Malformed { what: "unterminated JSON object" }
+        }
+        if src[p.pos] == '}' {
+            p.pos += 1
+            break
+        }
+        if src[p.pos] != ',' {
+            fail docling.Error.Malformed { what: "expected ',' or '}' in JSON object" }
+        }
+        p.pos += 1
+    }
+    let off = p.pairs.len().to_u32()
+    for i in 0..local.len() { p.pairs.push(local[i]) }
+    p.nodes[id.to_u64()].off = off
+    p.nodes[id.to_u64()].len = local.len().to_u32()
+    id
+}
+
+priv fn parse_array(mut p: Parser, src: [u8], depth: u64) -> u32 fails { docling.Error } {
+    p.pos += 1 // '['
+    skip_ws(mut p, src)
+    let id = p.nodes.len().to_u32()
+    p.nodes.push(JNode { kind: .Array })
+    if p.pos < src.len() && src[p.pos] == ']' {
+        p.pos += 1
+        return id
+    }
+    let local: Vec<u32> = []
+    while true {
+        let val = parse_value(mut p, src, depth)?
+        local.push(val)
+        skip_ws(mut p, src)
+        if p.pos >= src.len() {
+            fail docling.Error.Malformed { what: "unterminated JSON array" }
+        }
+        if src[p.pos] == ']' {
+            p.pos += 1
+            break
+        }
+        if src[p.pos] != ',' {
+            fail docling.Error.Malformed { what: "expected ',' or ']' in JSON array" }
+        }
+        p.pos += 1
+    }
+    let off = p.items.len().to_u32()
+    for i in 0..local.len() { p.items.push(local[i]) }
+    p.nodes[id.to_u64()].off = off
+    p.nodes[id.to_u64()].len = local.len().to_u32()
+    id
+}
+
+priv fn parse_number(mut p: Parser, src: [u8]) -> u32 fails { docling.Error } {
+    let start = p.pos
+    let n = src.len()
+    if p.pos < n && src[p.pos] == '-' { p.pos += 1 }
+    if p.pos >= n { fail docling.Error.Malformed { what: "invalid JSON number" } }
+    if src[p.pos] == '0' {
+        p.pos += 1
+    } else if src[p.pos] >= '1' && src[p.pos] <= '9' {
+        p.pos += 1
+        while p.pos < n && src[p.pos] >= '0' && src[p.pos] <= '9' { p.pos += 1 }
+    } else {
+        fail docling.Error.Malformed { what: "invalid JSON number" }
+    }
+    if p.pos < n && src[p.pos] == '.' {
+        p.pos += 1
+        if p.pos >= n || src[p.pos] < '0' || src[p.pos] > '9' {
+            fail docling.Error.Malformed { what: "invalid fraction in JSON number" }
+        }
+        while p.pos < n && src[p.pos] >= '0' && src[p.pos] <= '9' { p.pos += 1 }
+    }
+    if p.pos < n && (src[p.pos] == 'e' || src[p.pos] == 'E') {
+        p.pos += 1
+        if p.pos < n && (src[p.pos] == '+' || src[p.pos] == '-') { p.pos += 1 }
+        if p.pos >= n || src[p.pos] < '0' || src[p.pos] > '9' {
+            fail docling.Error.Malformed { what: "invalid exponent in JSON number" }
+        }
+        while p.pos < n && src[p.pos] >= '0' && src[p.pos] <= '9' { p.pos += 1 }
+    }
+    let off = p.strings.len().to_u32()
+    p.strings.push_bytes(src[start..p.pos])
+    let len = (p.strings.len() - off.to_u64()).to_u32()
+    let id = p.nodes.len().to_u32()
+    p.nodes.push(JNode { kind: .Number, off, len })
+    id
+}
+
+priv fn hex4(src: [u8], pos: u64) -> Option<u32> {
+    if pos + 4 > src.len() { return .None }
+    let v: u32 = 0
+    for i in 0u64..4u64 {
+        let b = src[pos + i]
+        let d: u32 = if b >= '0' && b <= '9' { (b - '0').to_u32() }
+            else if b >= 'a' && b <= 'f' { (b - 'a').to_u32() + 10 }
+            else if b >= 'A' && b <= 'F' { (b - 'A').to_u32() + 10 }
+            else { return .None }
+        v = (v << 4) | d
+    }
+    .Some(v)
+}
+
+priv fn parse_string(mut p: Parser, src: [u8]) -> (u32, u32) fails { docling.Error } {
+    p.pos += 1 // '"'
+    let off = p.strings.len().to_u32()
+    let n = src.len()
+    while p.pos < n {
+        let start = p.pos
+        while p.pos < n && src[p.pos] != '"' && src[p.pos] != '\\' && src[p.pos] >= 0x20 {
+            p.pos += 1
+        }
+        if p.pos > start {
+            p.strings.push_bytes(src[start..p.pos])
+        }
+        if p.pos >= n {
+            fail docling.Error.Malformed { what: "unterminated JSON string" }
+        }
+        let b = src[p.pos]
+        if b == '"' {
+            p.pos += 1
+            let len = (p.strings.len() - off.to_u64()).to_u32()
+            return (off, len)
+        }
+        if b < 0x20 {
+            fail docling.Error.Malformed { what: "unescaped control character in JSON string" }
+        }
+        // Escape sequence
+        p.pos += 1
+        if p.pos >= n {
+            fail docling.Error.Malformed { what: "unterminated escape in JSON string" }
+        }
+        let esc = src[p.pos]
+        p.pos += 1
+        match esc {
+            '"' => p.strings.push_byte('"'),
+            '\\' => p.strings.push_byte('\\'),
+            '/' => p.strings.push_byte('/'),
+            'b' => p.strings.push_byte(0x08),
+            'f' => p.strings.push_byte(0x0C),
+            'n' => p.strings.push_byte('\n'),
+            'r' => p.strings.push_byte('\r'),
+            't' => p.strings.push_byte('\t'),
+            'u' => {
+                let u = hex4(src, p.pos) ?? fail docling.Error.Malformed { what: "invalid \\u escape in JSON string" }
+                p.pos += 4
+                if u >= 0xD800 && u <= 0xDBFF {
+                    if p.pos + 6 <= n && src[p.pos] == '\\' && src[p.pos + 1] == 'u' {
+                        let lo = hex4(src, p.pos + 2) ?? fail docling.Error.Malformed { what: "invalid surrogate escape in JSON string" }
+                        if lo >= 0xDC00 && lo <= 0xDFFF {
+                            p.pos += 6
+                            let cp = 0x1_0000u32 + ((u - 0xD800u32) << 10) + (lo - 0xDC00u32)
+                            let _ = p.strings.push_scalar(cp)
+                            continue
+                        }
+                    }
+                    fail docling.Error.Malformed { what: "unpaired high surrogate in JSON string" }
+                }
+                if u >= 0xDC00 && u <= 0xDFFF {
+                    fail docling.Error.Malformed { what: "unpaired low surrogate in JSON string" }
+                }
+                let _ = p.strings.push_scalar(u)
+            },
+            _ => fail docling.Error.Malformed { what: "invalid escape sequence in JSON string" },
+        }
+    }
+    fail docling.Error.Malformed { what: "unterminated JSON string" }
+}

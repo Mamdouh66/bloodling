@@ -1,0 +1,359 @@
+/// Links and emphasis: the delimiter stack of CommonMark, as marko runs it.
+///
+/// Marko keeps the delimiters in a list and remembers positions in it that go stale when entries before
+/// them are removed. That decides some odd cases, so the positions are counted here too, but the entries are
+/// linked, so that removing them costs nothing.
+namespace docling.md
+
+@derive(Copy)
+priv struct Delim {
+    priv start: u32
+    priv end: u32
+    /// How many marks are left.
+    priv len: u32
+    priv mark: u8
+    priv opens: bool = false
+    priv closes: bool = false
+    /// `[` and `![`: it can still open a link.
+    priv active: bool = true
+    /// `[` and `![`: it makes no link, and must go before emphasis is looked for.
+    priv dropped: bool = false
+    priv prev: u32 = NONE
+    priv next: u32 = NONE
+}
+
+priv struct Delims {
+    priv all: Vec<Delim>
+    priv first: u32 = NONE
+    priv last: u32 = NONE
+    priv count: i64 = 0
+    /// Open brackets. The first `inactive` of them can only open images.
+    priv brackets: Vec<u32>
+    priv inactive: u64 = 0
+    /// Bytes read again to check the text of links, and the most that may be.
+    priv work: u64 = 0
+    priv max_work: u64 = 0
+}
+
+priv fn add_delim(mut d: Delims, new: Delim) -> u32 {
+    let id = d.all.len().to_u32()
+    let x = new
+    x.prev = d.last
+    if d.last == NONE { d.first = id } else { d.all[d.last.to_u64()].next = id }
+    d.last = id
+    d.count += 1
+    d.all.push(x)
+    id
+}
+
+priv fn unlink(mut d: Delims, id: u32) {
+    let x = d.all[id.to_u64()]
+    if x.prev == NONE { d.first = x.next } else { d.all[x.prev.to_u64()].next = x.next }
+    if x.next == NONE { d.last = x.prev } else { d.all[x.next.to_u64()].prev = x.prev }
+    d.count -= 1
+}
+
+/// The marks that `find_links` stops at, by low and high nibble.
+priv const MARK_LOW: [u8; 16] = [4, 1, 0, 0, 0, 0, 0, 0, 0, 0, 1, 2, 2, 2, 0, 2]
+priv const MARK_HIGH: [u8; 16] = [0, 0, 1, 0, 0, 2, 4, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+
+/// Find the links, images and emphasis of a text and add them to `w.toks`.
+priv fn find_links(mut w: Inline, mut defs: Definitions, s: [u8], buf: [u8]) fails { docling.Error } {
+    w.d.all.clear()
+    w.d.first = NONE
+    w.d.last = NONE
+    w.d.count = 0
+    w.d.brackets.clear()
+    w.d.inactive = 0
+    w.d.work = 0
+    w.d.max_work = 300 * s.len() + 1_000_000
+    let i: u64 = 0
+    let code: u64 = 0
+    while i < s.len() {
+        let c = s[i]
+        match c {
+            '\\' => i += 2,
+            '`' => {
+                while code < w.codes.len() && w.codes[code].a.to_u64() < i { code += 1 }
+                if code < w.codes.len() && w.codes[code].a.to_u64() == i { i = w.codes[code].b.to_u64() } else { i += 1 }
+            },
+            ']' => i = close_bracket(mut w, mut defs, s, buf, i)?,
+            '[' => {
+                add_bracket(mut w.d, i, 1)
+                i += 1
+            },
+            '!' => {
+                if i + 1 < s.len() && s[i + 1] == '[' {
+                    add_bracket(mut w.d, i, 2)
+                    i += 1
+                }
+                i += 1
+            },
+            '*' | '_' => {
+                let end = i + 1
+                while end < s.len() && s[end] == c { end += 1 }
+                add_marks(mut w.d, s, i, end)
+                i = end
+            },
+            _ => i = std.bytes.find_stop_nibble(s, i + 1, s.len(), MARK_LOW, MARK_HIGH),
+        }
+    }
+    let k = w.d.first
+    while k != NONE {
+        let x = w.d.all[k.to_u64()]
+        if x.dropped { unlink(mut w.d, k) }
+        k = x.next
+    }
+    let first = w.d.first
+    match_emphasis(mut w, -1, first)
+}
+
+priv fn add_bracket(mut d: Delims, at: u64, len: u64) {
+    let id = add_delim(mut d, Delim { start: at.to_u32(), end: (at + len).to_u32(), len: len.to_u32(), mark: '[' })
+    d.brackets.push(id)
+}
+
+/// Add a run of `*` or `_`, and tell from the characters around it what it can do.
+priv fn add_marks(mut d: Delims, s: [u8], start: u64, end: u64) {
+    let space_after = end >= s.len() || docling.text.space_len(s, end) > 0
+    let punct_after = end < s.len() && docling.unicode.is_punct(docling.text.char_at(s, end))
+    let space_before = start == 0 || docling.text.space_len_end(s[0..start]) > 0
+    let punct_before = false
+    if start > 0 {
+        let k = start - 1
+        while k > 0 && (s[k] & 0xC0) == 0x80 { k -= 1 }
+        punct_before = docling.unicode.is_punct(docling.text.char_at(s, k))
+    }
+    let left = !space_after && (!punct_after || space_before || punct_before)
+    let right = !space_before && (!punct_before || space_after || punct_after)
+    let star = s[start] == '*'
+    let _ = add_delim(mut d, Delim {
+        start: start.to_u32()
+        end: end.to_u32()
+        len: (end - start).to_u32()
+        mark: s[start]
+        opens: left && (star || !right || punct_before)
+        closes: right && (star || !left || punct_after)
+    })
+}
+
+/// Forget the innermost open bracket.
+priv fn pop_bracket(mut d: Delims) {
+    let n = d.brackets.len() - 1
+    d.brackets.truncate(n)
+    if d.inactive > n { d.inactive = n }
+}
+
+/// Handle the `]` at `at`: make a link of it if one fits. Return where to go on.
+priv fn close_bracket(mut w: Inline, mut defs: Definitions, s: [u8], buf: [u8], at: u64) -> u64 fails { docling.Error } {
+    let n = w.d.brackets.len()
+    if n == 0 { return at + 1 }
+    let id = w.d.brackets[n - 1]
+    let d = w.d.all[id.to_u64()]
+    let info = LinkInfo { target: Target {} }
+    let end: u64 = 0
+    if d.active {
+        let r = target_after(defs, s, at + 1, s[d.end.to_u64()..at])
+        info = r.info
+        end = r.end
+        if end > 0 && !is_legal_text(mut w.d, s[d.end.to_u64()..at]) { end = 0 }
+        if w.d.work > w.d.max_work { fail docling.Error.TooLarge { what: "Markdown with too many nested brackets" } }
+        if end > 0 && info.defined {
+            let t = info.target
+            let size = docling.text.count_chars(buf[t.dest.a.to_u64()..t.dest.b.to_u64()])
+                + docling.text.count_chars(buf[t.title.a.to_u64()..t.title.b.to_u64()])
+            if size > defs.left { end = 0 } else { defs.left -= size }
+        }
+    }
+    if end == 0 {
+        w.d.all[id.to_u64()].dropped = true
+        pop_bracket(mut w.d)
+        return at + 1
+    }
+    // Emphasis inside the text of the link comes first.
+    let index = w.d.count - 1
+    let k = w.d.last
+    while k != id {
+        let x = w.d.all[k.to_u64()]
+        if x.dropped { unlink(mut w.d, k) }
+        index -= 1
+        k = x.prev
+    }
+    let first = w.d.all[id.to_u64()].next
+    match_emphasis(mut w, index, first)
+    // Drop what is left above the bracket, and the bracket.
+    let steps: i64 = 0
+    k = w.d.last
+    while k != id {
+        steps += 1
+        k = w.d.all[k.to_u64()].prev
+    }
+    w.d.count -= steps + 1
+    let below = w.d.all[id.to_u64()].prev
+    w.d.last = below
+    if below == NONE { w.d.first = NONE } else { w.d.all[below.to_u64()].next = NONE }
+    pop_bracket(mut w.d)
+    let image = d.len == 2
+    if !image {
+        for i in w.d.inactive..w.d.brackets.len() {
+            let b = w.d.brackets[i].to_u64()
+            if w.d.all[b].len == 1 { w.d.all[b].active = false }
+        }
+        w.d.inactive = w.d.brackets.len()
+    }
+    w.links.push(info)
+    w.toks.push(Tok {
+        kind: if image { .Image } else { .Link }
+        a: d.start
+        b: end.to_u32()
+        ia: d.end
+        ib: at.to_u32()
+        info: (w.links.len() - 1).to_u32()
+    })
+    end
+}
+
+priv struct Found {
+    priv info: LinkInfo
+    /// The end of the link, or 0.
+    priv end: u64
+}
+
+/// What follows the text of a link: `(destination "title")`, `[label]`, `[]`, or nothing.
+priv fn target_after(defs: Definitions, s: [u8], from: u64, text: [u8]) -> Found {
+    if from + 1 < s.len() && s[from] == '(' {
+        let t = read_target(s, skip_separator(s, from + 1), true)
+        if t.ok {
+            let end = skip_separator(s, std.num.max(t.dest.b, t.title.b).to_u64())
+            if end < s.len() && s[end] == ')' { return Found { info: LinkInfo { target: t }, end: end + 1 } }
+        }
+    }
+    let none = Found { info: LinkInfo { target: Target {} }, end: 0 }
+    if defs.targets.len() == 0 { return none }
+    let label = text
+    let end = label_end(s, from)
+    if end > 0 {
+        label = s[from + 1..end - 1]
+    } else if from + 1 < s.len() && s[from] == '[' && s[from + 1] == ']' {
+        end = from + 2
+    } else {
+        end = from
+    }
+    if has_plain_bracket(label) { return none }
+    match defined(defs, label) {
+        .Some(target) => Found { info: LinkInfo { target, defined: true }, end },
+        .None => none,
+    }
+}
+
+/// Whether a label has a bracket without a backslash before it.
+priv fn has_plain_bracket(s: [u8]) -> bool {
+    let i: u64 = 0
+    while i < s.len() {
+        if s[i] == '[' || s[i] == ']' { return true }
+        i += if s[i] == '\\' { 2 } else { 1 }
+    }
+    false
+}
+
+/// Whether the brackets in the text of a link come in pairs. Brackets in code don't count.
+priv fn is_legal_text(mut d: Delims, s: [u8]) -> bool {
+    d.work += s.len()
+    let open: u64 = 0
+    let escaped = false
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s[i]
+        if c == '`' {
+            let end = i + 1
+            while end < s.len() && s[end] == '`' { end += 1 }
+            let close = same_run(s, end, end - i)
+            d.work += if close == 0 { s.len() - end } else { close - end }
+            if d.work > d.max_work { return false }
+            if close > 0 { i = close } else { escaped = false; i = end }
+            continue
+        }
+        if escaped {
+            escaped = false
+        } else if c == '\\' {
+            escaped = true
+        } else if c == '[' {
+            open += 1
+        } else if c == ']' {
+            if open == 0 { return false }
+            open -= 1
+        }
+        i += 1
+    }
+    open == 0
+}
+
+/// The end of the next run of exactly `len` backticks, or 0.
+priv fn same_run(s: [u8], from: u64, len: u64) -> u64 {
+    let i = from
+    while true {
+        i = s.find_byte(i, s.len(), '`')
+        if i == s.len() { return 0 }
+        let end = i + 1
+        while end < s.len() && s[end] == '`' { end += 1 }
+        if end - i == len { return end }
+        i = end
+    }
+    0
+}
+
+/// Pair up the marks after the entry at `bottom`; -1 is before the first one. `first` is the entry after it.
+priv fn match_emphasis(mut w: Inline, bottom: i64, first: u32) {
+    let star = bottom
+    let under = bottom
+    let cur = first
+    let at = bottom + 1
+    while cur != NONE {
+        let c = w.d.all[cur.to_u64()]
+        if !c.closes { cur = c.next; at += 1; continue }
+        let low = if c.mark == '*' { star } else { under }
+        let i = at - 1
+        let open = c.prev
+        while i > low && open != NONE && !pairs(w.d.all[open.to_u64()], c) {
+            open = w.d.all[open.to_u64()].prev
+            i -= 1
+        }
+        if i > low && open != NONE {
+            let o = w.d.all[open.to_u64()]
+            let n: u32 = if o.len >= 2 && c.len >= 2 { 2 } else { 1 }
+            w.toks.push(Tok { kind: if n == 2 { .Strong } else { .Emphasis }, a: o.end - n, b: c.start + n, ia: o.end, ib: c.start })
+            // Everything between the two goes.
+            w.d.count -= at - i - 1
+            w.d.all[open.to_u64()].next = cur
+            w.d.all[cur.to_u64()].prev = open
+            at = i + 1
+            if o.len <= n {
+                unlink(mut w.d, open)
+                at -= 1
+            } else {
+                w.d.all[open.to_u64()].len -= n
+                w.d.all[open.to_u64()].end -= n
+            }
+            if c.len <= n {
+                unlink(mut w.d, cur)
+                cur = c.next
+            } else {
+                w.d.all[cur.to_u64()].len -= n
+                w.d.all[cur.to_u64()].start += n
+            }
+            continue
+        }
+        let b = if at > 1 { at - 1 } else { -1 }
+        if c.mark == '*' { star = b } else { under = b }
+        if c.opens { at += 1 } else { unlink(mut w.d, cur) }
+        cur = c.next
+    }
+}
+
+/// Whether `c` can close what `o` opens.
+@inline
+priv fn pairs(o: Delim, c: Delim) -> bool {
+    if !o.opens || o.mark != c.mark { return false }
+    if !(o.closes || c.opens) || (o.len + c.len) % 3 != 0 { return true }
+    o.len % 3 == 0 && c.len % 3 == 0
+}

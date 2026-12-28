@@ -1,0 +1,185 @@
+/// EPUB to a document, as upstream's `epub_backend.py` does it with its default options: the chapters of
+/// the book are put together to one web page, and that is converted.
+namespace docling.epub
+
+/// Upstream's limits for one chapter, for all of them, and for their number.
+priv const MAX_FILE: u64 = 10_485_760
+priv const MAX_TOTAL: u64 = 104_857_600
+priv const MAX_FILES: u64 = 1000
+
+/// Convert an EPUB file.
+pub fn convert(data: [u8], info: docling.Info) -> docling.doc.Doc fails { docling.Error } {
+    let zip = docling.zip.open(data)?
+    let chapters = reading_order(mut zip)?
+    check_sizes(zip, chapters)?
+    let page = std.bytes.Bytes.new()
+    page.push_str("<!DOCTYPE html><html><head><meta charset=\"utf-8\"/></head><body>")
+    let failed: Vec<bool> = std.Vec.filled(zip.count(), false)
+    for at in chapters {
+        if failed[at] { continue }
+        // Like upstream, leave out a chapter that can't be read.
+        match try zip.read_at(at) {
+            .Ok(raw) => { if !add_chapter(mut page, raw) { failed[at] = true } },
+            .Err(.TooLarge { what }) => fail docling.Error.TooLarge { what },
+            .Err(_) => { failed[at] = true },
+        }
+    }
+    page.push_str("\n</body></html>")
+    let doc = docling.doc.Doc.new(info.stem())
+    doc.origin = .Some(docling.doc.Origin { mime: "application/epub+zip", hash: 0, filename: info.filename.clone() })
+    docling.html.fill(move doc, page.view_of(), docling.html.Options { title: false, furniture: false })?
+}
+
+/// Members whose real name is not the one in the directory of the archive.
+priv fn odd_names(zip: docling.zip.Zip) -> std.SecureMap<Vec<u8>, u64> {
+    let out = std.SecureMap.with_key<Vec<u8>, u64>(map_key("names"))
+    for i in 0..zip.count() {
+        let name = zip.name(i)
+        if zip.entry(i).utf8_name || std.bytes.is_ascii(name) { continue }
+        let old = std.bytes.Bytes.new()
+        if !docling.html.push_cp437(mut old, name) { continue }
+        if (try std.bytes.validate_utf8(name)) is .Err(_) {
+            let _ = out.put(old.view_of().to_vec(), i)
+        }
+    }
+    out
+}
+
+/// The member with a name. EPUB wants names in UTF-8, but many programs don't mark them as such.
+priv fn find_member(zip: docling.zip.Zip, odd: std.SecureMap<Vec<u8>, u64>, name: [u8]) -> Option<u64> {
+    if odd.index_of_slice_opt(name) is .Some(k) { return .Some(odd.values_view()[k]) }
+    zip.find(name)
+}
+
+/// The members with the chapters, in reading order. A chapter can come more than once.
+priv fn reading_order(mut zip: docling.zip.Zip) -> Vec<u64> fails { docling.Error } {
+    let names = docling.xml.Names.new()
+    let odd = odd_names(zip)
+    let container = read_xml(mut zip, odd, mut names, "META-INF/container.xml")?
+    let rootfile = container.find(docling.xml.ROOT, names.id("ocf:rootfile"))
+    if rootfile == docling.xml.NONE { fail docling.Error.Malformed { what: "the EPUB names no package file" } }
+    let path = (container.attr(rootfile, names.id("full-path")) ?? "").to_vec()
+    if path.len() == 0 { fail docling.Error.Malformed { what: "the EPUB names no package file" } }
+    // The path is an address, but some books have the escaped name in the archive.
+    if find_member(zip, odd, path) is .None { path = unquote(path) }
+    let package = read_xml(mut zip, odd, mut names, path)?
+    let spine = package.find(docling.xml.ROOT, names.id("opf:spine"))
+    let manifest = package.find(docling.xml.ROOT, names.id("opf:manifest"))
+    if spine == docling.xml.NONE || manifest == docling.xml.NONE {
+        fail docling.Error.Malformed { what: "the EPUB has no spine or no manifest" }
+    }
+    let (id, href, idref) = (names.id("id"), names.id("href"), names.id("idref"))
+    let files = std.SecureMap.with_key<Vec<u8>, u32>(map_key(path))
+    let item = package.child(manifest, names.id("opf:item"))
+    while item != docling.xml.NONE {
+        let key = package.attr(item, id) ?? ""
+        if key.len() > 0 && (package.attr(item, href) ?? "").len() > 0 { let _ = files.put(key.to_vec(), item) }
+        item = package.next_named(item, names.id("opf:item"))
+    }
+    let out: Vec<u64> = []
+    let r = package.child(spine, names.id("opf:itemref"))
+    while r != docling.xml.NONE {
+        if files.index_of_slice_opt(package.attr(r, idref) ?? "") is .Some(k) {
+            let target = unquote(package.attr(files.values_view()[k], href) ?? "")
+            if find_member(zip, odd, resolve(path, target)) is .Some(at) { out.push(at) }
+        }
+        r = package.next_named(r, names.id("opf:itemref"))
+    }
+    out
+}
+
+priv fn read_xml(
+    mut zip: docling.zip.Zip, odd: std.SecureMap<Vec<u8>, u64>, mut names: docling.xml.Names, path: [u8]
+) -> docling.xml.Dom fails { docling.Error } {
+    let at = find_member(zip, odd, path) ?? fail docling.Error.Malformed { what: "the EPUB lacks its container or package file" }
+    if zip.entry(at).size > MAX_FILE { fail docling.Error.TooLarge { what: "an EPUB package file over 10 MB" } }
+    let raw = zip.read_at(at)?
+    docling.xml.parse(mut names, move raw, docling.xml.Options {})?
+}
+
+/// Check the sizes that the archive states before anything big is read.
+priv fn check_sizes(zip: docling.zip.Zip, chapters: [u64]) fails { docling.Error } {
+    let seen: Vec<bool> = std.Vec.filled(zip.count(), false)
+    let (count, total) = (0u64, 0u64)
+    for at in chapters {
+        let size = zip.entry(at).size
+        if size > MAX_FILE { fail docling.Error.TooLarge { what: "an EPUB chapter over 10 MB" } }
+        total += size
+        if !seen[at] { count += 1 }
+        seen[at] = true
+    }
+    if count > MAX_FILES { fail docling.Error.TooLarge { what: "an EPUB with more than 1000 chapters" } }
+    if total > MAX_TOTAL { fail docling.Error.TooLarge { what: "an EPUB with more than 100 MB of chapters" } }
+}
+
+priv fn map_key(s: [u8]) -> std.crypto.SipKey {
+    let key: [u8; 16] = [0; 16]
+    std.bytes.store_u64_le_slice(mut key, 0, std.hash.wyhash(s, 1))
+    std.bytes.store_u64_le_slice(mut key, 8, std.hash.wyhash(s, 2))
+    std.crypto.SipKey.from_bytes(key)
+}
+
+/// Python's `urllib.parse.unquote`: decode `%41`, and replace what is no UTF-8 then.
+pub fn unquote(s: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity<u8>(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        if s[i] == '%' && i + 2 < s.len() {
+            let a = std.enc.HEX_VALUES[s[i + 1].to_u64()]
+            let b = std.enc.HEX_VALUES[s[i + 2].to_u64()]
+            if a < 16 && b < 16 {
+                out.push(a * 16 + b)
+                i += 3
+                continue
+            }
+        }
+        out.push(s[i])
+        i += 1
+    }
+    if (try std.bytes.validate_utf8(out)) is .Err(_) {
+        let fixed: [u8] = std.text.from_utf8_lossy(out)
+        return fixed.to_vec()
+    }
+    out
+}
+
+/// The path of `target` as seen from the file `base`, without `.` and `..` (`posixpath.normpath`).
+priv fn resolve(base: [u8], target: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let full: Vec<u8> = []
+    if target.len() == 0 || target[0] != '/' {
+        let n = base.len()
+        while n > 0 && base[n - 1] != '/' { n -= 1 }
+        full.push_bytes(base[0..n])
+    }
+    full.push_bytes(target)
+    let root: u64 = 0
+    while root < full.len() && full[root] == '/' { root += 1 }
+    // Two slashes at the start stay, three or more become one.
+    for _ in 0..(if root > 2 { 1 } else { root }) { out.push('/') }
+    let base_len = out.len()
+    // The parts in `out` that `..` can take back.
+    let depth: u64 = 0
+    let i = root
+    while i < full.len() {
+        let end = full.view_of().find_byte(i, full.len(), '/')
+        let part = full.view_of()[i..end]
+        i = end + 1
+        if part.len() == 0 || part == b"." { continue }
+        if part == b".." {
+            if depth > 0 {
+                let n = out.len()
+                while n > base_len && out[n - 1] != '/' { n -= 1 }
+                out.truncate(if n > base_len { n - 1 } else { n })
+                depth -= 1
+                continue
+            }
+            if base_len > 0 { continue }
+        } else {
+            depth += 1
+        }
+        if out.len() > base_len { out.push('/') }
+        out.push_bytes(part)
+    }
+    out
+}

@@ -1,0 +1,224 @@
+/// Environments and macros that an equation defines.
+namespace docling.mathml
+
+fn Tree.find_macro(t: Tree, name: [u8]) -> u32 {
+    for i in 0..t.macros.len() {
+        if std.bytes.eq(t.get(t.macros[i].name), name) { return i.to_u32() }
+    }
+    NIL
+}
+
+priv fn Tree.set_macro(mut t: Tree, name: Text, move body: Vec<Token>, args: u64) fails { Fault } {
+    let old = t.find_macro(t.get(name))
+    if old != NIL {
+        t.macros[old.to_u64()] = Macro { name, body, args }
+        return
+    }
+    if t.macros.len() >= MAX_DEFINITIONS { fail Fault.Bad }
+    t.macros.push(Macro { name, body, args })
+}
+
+/// The tokens up to the brace that closes an open one.
+priv fn Tree.until_close(mut t: Tree) -> Vec<Token> fails { Fault } {
+    let depth: u64 = 1
+    let out: Vec<Token> = []
+    while t.input.len() > 0 {
+        let k = t.next()?
+        if k.cmd == C_OPENING_BRACE { depth += 1 }
+        if k.cmd == C_CLOSING_BRACE {
+            depth -= 1
+            if depth == 0 { return out }
+        }
+        out.push(k)
+    }
+    out
+}
+
+/// One token, or what is inside braces.
+priv fn Tree.argument(mut t: Tree) -> Vec<Token> fails { Fault } {
+    let k = t.next()?
+    if k.cmd == C_OPENING_BRACE { return t.until_close()? }
+    [k]
+}
+
+priv fn Tree.joined(mut t: Tree, list: [Token]) -> Text {
+    let at = t.pool.len()
+    for k in list {
+        let w = t.word(k).to_vec()
+        t.pool.push_bytes(w)
+    }
+    Text { at: at.to_u32(), len: (t.pool.len() - at).to_u32() }
+}
+
+/// An optional `[2]`, and the token after it.
+priv fn Tree.arity(mut t: Tree) -> (u64, Token) fails { Fault } {
+    let k = t.next()?
+    if k.cmd != C_OPENING_BRACKET { return (0, k) }
+    let digits: Vec<Token> = []
+    while t.input.len() > 0 {
+        let d = t.next()?
+        if d.cmd == C_CLOSING_BRACKET { break }
+        digits.push(d)
+    }
+    let text = std.bytes.to_str(t.get(t.joined(digits))) ?? fail Fault.Bad
+    let n = std.text.parse_u64(text) ?? fail Fault.Bad
+    (n, t.next()?)
+}
+
+fn Tree.define(mut t: Tree, cmd: u16) fails { Fault } {
+    if cmd == C_DEF {
+        let name = as_text(t.next()?)
+        let args: u64 = 0
+        while t.input.len() > 0 {
+            let k = t.next()?
+            if k.cmd == C_OPENING_BRACE { break }
+            if k.cmd == C_HASH && t.input.len() > 0 {
+                let n = std.text.parse_u64(std.bytes.to_str(t.word(t.next()?)) ?? "") ?? 0
+                args = std.num.max(args, n)
+            }
+        }
+        let body = t.until_close()?
+        t.set_macro(name, move body, args)?
+        return
+    }
+    let name_tokens = t.argument()?
+    let name = t.joined(name_tokens)
+    if cmd == C_DECLAREMATHOPERATOR {
+        let words = t.argument()?
+        let text = t.get(t.joined(words)).to_vec()
+        let at = t.pool.len()
+        t.pool.push_str("\\operatorname{")
+        t.pool.push_bytes(text)
+        t.pool.push_byte('}')
+        t.set_macro(name, [t.token_from(at)], 0)?
+        return
+    }
+    let (args, k) = t.arity()?
+    if cmd == C_NEWCOMMAND && k.cmd == C_OPENING_BRACKET {
+        while t.input.len() > 0 { if t.next()?.cmd == C_CLOSING_BRACKET { break } }
+        k = t.next()?
+    }
+    let body: Vec<Token> = [k]
+    if k.cmd == C_OPENING_BRACE { body = t.until_close()? }
+    if cmd == C_NEWCOMMAND {
+        t.set_macro(name, move body, args)?
+        return
+    }
+    let end = t.argument()?
+    let plain = t.get(name).to_vec()
+    t.set_macro(t.environment_name("\\begin{", plain), move body, args)?
+    t.set_macro(t.environment_name("\\end{", plain), move end, 0)?
+}
+
+priv fn Tree.environment_name(mut t: Tree, start: str, name: [u8]) -> Text {
+    let at = t.pool.len()
+    t.pool.push_str(start)
+    t.pool.push_bytes(name)
+    t.pool.push_byte('}')
+    Text { at: at.to_u32(), len: (t.pool.len() - at).to_u32() }
+}
+
+/// The body of a macro with its arguments, which it reads from the input.
+fn Tree.expand(mut t: Tree, m: u32) -> Vec<Token> fails { Fault } {
+    let body = t.macros[m.to_u64()].body.clone()
+    let count = t.macros[m.to_u64()].args
+    let args: Vec<Vec<Token>> = []
+    for _ in 0..count { args.push(t.argument()?) }
+    t.substitute(body, args)?
+}
+
+priv fn Tree.substitute(t: Tree, body: [Token], args: Vec<Vec<Token>>) -> Vec<Token> fails { Fault } {
+    let out: Vec<Token> = []
+    let i: u64 = 0
+    while i < body.len() {
+        let k = body[i]
+        i += 1
+        if out.len() > MAX_EXPANDED { fail Fault.Bad }
+        if k.cmd != C_HASH || args.len() == 0 {
+            out.push(k)
+            continue
+        }
+        if i == body.len() { out.push(k); break }
+        let p = body[i]
+        i += 1
+        let n = std.text.parse_u64(std.bytes.to_str(t.word(p)) ?? "") ?? 0
+        if n >= 1 && n <= args.len() {
+            for x in args[n - 1] { out.push(x) }
+        } else {
+            out.push(k)
+            out.push(p)
+        }
+    }
+    out
+}
+
+priv fn is_alignment(s: [u8]) -> bool {
+    // Upstream asks whether the token is part of `lcr|`.
+    s.len() == 0 || docling.text.find("lcr|", 0, s) < 4
+}
+
+/// `\begin{name}` up to its `\end{name}`.
+fn Tree.environment(mut t: Tree, k: Token, block: bool) -> u32 fails { Fault } {
+    let w = t.word(k).to_vec()
+    let open = std.bytes.find_byte(w, 0, w.len(), '{')
+    if open == w.len() || w[w.len() - 1] != '}' { fail Fault.Bad }
+    let name = w[open + 1..w.len() - 1]
+    let end = t.environment_name("\\end{", name)
+    let m = t.find_macro(w)
+    if m != NIL { return t.macro_environment(m, end, block)? }
+    let kids = t.walk(Stop { end }, 0, block, 0)?
+    if kids.len() > 0 && !t.node_stops(kids[kids.len() - 1], Stop { end }) { fail Fault.Bad }
+    if kids.len() > 0 { kids.truncate(kids.len() - 1) }
+    let alignment = t.pool.len()
+    let from: u64 = 0
+    if kids.len() > 0 && t.cmd(kids[0]) == C_OPENING_BRACKET {
+        from = 1
+        while from < kids.len() {
+            let c = t.nodes[kids[from].to_u64()].token
+            from += 1
+            if c.cmd == C_CLOSING_BRACKET { break }
+            let x = t.word(c).to_vec()
+            if !is_alignment(x) { fail Fault.Bad }
+            t.pool.push_bytes(x)
+        }
+    } else if kids.len() > 0 && t.cmd(kids[0]) == C_BRACES && t.nodes[kids[0].to_u64()].first != NIL {
+        let all = true
+        let inner = t.children(kids[0])
+        for x in inner { if !is_alignment(t.word(t.nodes[x.to_u64()].token)) { all = false } }
+        if all {
+            for x in inner {
+                let c = t.word(t.nodes[x.to_u64()].token).to_vec()
+                t.pool.push_bytes(c)
+            }
+            from = 1
+        }
+    }
+    let align = Text { at: alignment.to_u32(), len: (t.pool.len() - alignment).to_u32() }
+    let at = t.pool.len()
+    t.pool.push_byte('\\')
+    t.pool.push_bytes(name)
+    let n = t.with(Node { token: t.token_from(at), alignment: align }, kids[from..])
+    t.add(n)
+}
+
+/// An environment from `\newenvironment`.
+priv fn Tree.macro_environment(mut t: Tree, m: u32, end: Text, block: bool) -> u32 fails { Fault } {
+    let all = t.expand(m)?
+    let found = false
+    while t.input.len() > 0 {
+        let k = t.next()?
+        if t.stops(k, Stop { end }) { found = true; break }
+        all.push(k)
+    }
+    if !found { fail Fault.Bad }
+    let e = t.find_macro(t.get(end))
+    if e != NIL { for x in t.macros[e.to_u64()].body { all.push(x) } }
+    t.expanded += all.len()
+    if t.expanded > MAX_EXPANDED { fail Fault.Bad }
+    all.reverse()
+    let outer = std.mem.replace(mut t.input, move all)
+    let kids = t.walk(Stop {}, 0, block, 0)?
+    t.input = outer
+    if kids.len() == 1 { return kids[0] }
+    t.braces(kids)
+}

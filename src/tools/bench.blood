@@ -1,0 +1,81 @@
+/// Times repeated conversions inside one process, for bench/run.py.
+///
+/// usage: bench TARGET THREADS WARMUP RUNS PASSES (FORMAT PATH)...
+/// Converts all files PASSES times for each run, and prints the nanoseconds of each run. TARGET is
+/// `md` or `json`. Files are read again every time.
+namespace docling.tools.bench
+
+priv struct Work { format: docling.Format, path: str }
+
+/// Convert one file and return the size of the output.
+priv fn once(w: Work, json: bool, renderer: str) -> u64 needs { std.sys.Fs, std.os.Libc, std.sys.Process } {
+    let data = std.sys.Fs.read(w.path) catch { std.sys.IoError { .. } => return 0 }
+    let format = docling.detect(w.path, data)
+    if format != w.format { return 0 }
+    match try docling.convert_path(data, w.path, format, renderer) {
+        .Ok(d) => match try { if json { docling.json.write(d, docling.json.Options {})? } else { docling.markdown.write(d, docling.markdown.Options {})? } } {
+            .Ok(out) => out.len(),
+            .Err(_) => 0,
+        },
+        .Err(_) => 0,
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        let args = std.os.args()
+        if args.len() < 7 {
+            std.sys.Stdio.eprintln("usage: bench TARGET THREADS WARMUP RUNS PASSES (FORMAT PATH)...")
+            return 2
+        }
+        let renderer = docling.latex.pdf_renderer()
+        let json = args[0] == "json"
+        let threads = std.text.parse_u64(args[1]) ?? 1
+        let warmup = std.text.parse_u64(args[2]) ?? 1
+        let runs = std.text.parse_u64(args[3]) ?? 1
+        let passes = std.text.parse_u64(args[4]) ?? 1
+        let work: Vec<Work> = []
+        let i: u64 = 5
+        while i + 1 < args.len() {
+            work.push(Work { format: docling.Format.from_name(args[i]), path: args[i + 1].clone() })
+            i += 2
+        }
+        for w in work {
+            if once(w, json, renderer) == 0 {
+                std.sys.Stdio.eprintln("cannot convert ${w.path}")
+                return 1
+            }
+        }
+        let n = work.len()
+        for run in 0..warmup + runs {
+            let start = std.perf.now_ns()
+            let total: u64 = 0
+            if threads == 1 {
+                for _ in 0..passes {
+                    for w in work {
+                        let size = once(w, json, renderer)
+                        if size == 0 {
+                            std.sys.Stdio.eprintln("cannot convert ${w.path}")
+                            return 1
+                        }
+                        total += size
+                    }
+                }
+            } else {
+                for size in std.tasks.for_n_bounded(n * passes, threads, |k| once(work[k % n], json, renderer)) {
+                    if size == 0 {
+                        std.sys.Stdio.eprintln("a conversion failed during the run")
+                        return 1
+                    }
+                    total += size
+                }
+            }
+            let took = std.perf.now_ns() - start
+            if total == 0 { return 1 }
+            if run >= warmup {
+                match try std.sys.Stdio.write_out("$took\n") { .Ok(_) => {}, .Err(_) => return 1 }
+            }
+        }
+        0
+    }
+}

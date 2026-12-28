@@ -1,0 +1,320 @@
+/// The tokens of a text that need no delimiter stack: code, HTML, breaks, escapes, struck text, addresses.
+namespace docling.md
+
+/// Find code spans, for `w.codes`. A backslash before a backtick keeps it from opening one, but not from
+/// closing one.
+priv fn find_code(mut w: Inline, s: [u8]) {
+    // Lengths of runs that have no partner any more, so that looking for one again costs nothing.
+    let lonely: Vec<u64> = []
+    let i: u64 = 0
+    while i < s.len() {
+        if s[i] == '\\' { i += 2; continue }
+        if s[i] != '`' { i += 1; continue }
+        let end = i + 1
+        while end < s.len() && s[end] == '`' { end += 1 }
+        let len = end - i
+        let close = if lonely.contains(len) { 0 } else { same_run(s, end, len) }
+        if close == 0 {
+            if !lonely.contains(len) { lonely.push(len) }
+            i = end
+            continue
+        }
+        w.codes.push(Tok { kind: .Code, a: i.to_u32(), b: close.to_u32(), ia: end.to_u32(), ib: (close - len).to_u32() })
+        i = close
+    }
+}
+
+/// `<address>`.
+priv fn find_auto(mut w: Inline, s: [u8]) {
+    let i = s.find_byte(0, s.len(), '<')
+    while i < s.len() {
+        let end = uri_end(s, i + 1)
+        let info = AUTO_PLAIN
+        if end == 0 {
+            end = mail_end(s, i + 1)
+            info = AUTO_MAIL
+        }
+        if end > 0 {
+            w.toks.push(Tok { kind: .Auto, a: i.to_u32(), b: (end + 1).to_u32(), ia: (i + 1).to_u32(), ib: end.to_u32(), info })
+        }
+        i = s.find_byte(i + 1, s.len(), '<')
+    }
+}
+
+/// The position of the `>` after an address with a scheme, or 0.
+priv fn uri_end(s: [u8], from: u64) -> u64 {
+    let i = from
+    if i >= s.len() || !is_letter(s[i]) { return 0 }
+    i += 1
+    while i < s.len() && i - from < 32 && (is_letter(s[i]) || s[i] == '-' || s[i] == '.' || s[i] == '+') { i += 1 }
+    if i - from < 2 || i >= s.len() || s[i] != ':' { return 0 }
+    while i < s.len() {
+        if s[i] == '>' { return i }
+        if s[i] == '<' || docling.text.space_len(s, i) > 0 { return 0 }
+        i += 1
+    }
+    0
+}
+
+@inline
+priv fn is_mail_char(c: u8) -> bool {
+    is_letter_or_digit(c) || (c >= 33 && c <= 126 && c != '"' && c != '(' && c != ')' && c != ',' && c != ':'
+        && c != ';' && c != '<' && c != '>' && c != '@' && c != '[' && c != '\\' && c != ']')
+}
+
+/// The position of the `>` after an email address, or 0.
+priv fn mail_end(s: [u8], from: u64) -> u64 {
+    let i = from
+    while i < s.len() && is_mail_char(s[i]) { i += 1 }
+    if i == from || i >= s.len() || s[i] != '@' { return 0 }
+    while true {
+        i += 1
+        let part = i
+        while i < s.len() && (is_letter_or_digit(s[i]) || s[i] == '-') { i += 1 }
+        if i == part || i - part > 63 || s[part] == '-' || s[i - 1] == '-' || i >= s.len() { return 0 }
+        if s[i] == '>' { return i }
+        if s[i] != '.' { return 0 }
+    }
+    0
+}
+
+/// Tags, comments and other HTML.
+priv fn find_html(mut w: Inline, s: [u8]) {
+    // Ends that don't come any more, so that looking for them again costs nothing.
+    let no_comment = false
+    let no_instruction = false
+    let no_cdata = false
+    let no_declaration = false
+    let i = s.find_byte(0, s.len(), '<')
+    while i + 1 < s.len() {
+        let rest = s[i + 1..]
+        let end: u64 = 0
+        if rest[0] == '/' {
+            end = closing_tag(s, i, false)
+        } else if rest[0] == '?' {
+            if !no_instruction { end = after(s, i + 2, "?>") }
+            no_instruction = end == 0
+        } else if rest.starts_with("!--") {
+            if rest.starts_with("!-->") {
+                end = i + 5
+            } else if rest.starts_with("!--->") {
+                end = i + 6
+            } else {
+                if !no_comment { end = after(s, i + 4, "-->") }
+                no_comment = end == 0
+            }
+        } else if rest.starts_with("![CDATA[") {
+            if !no_cdata { end = after(s, i + 9, "]]>") }
+            no_cdata = end == 0
+        } else if rest[0] == '!' {
+            if rest.len() > 1 && is_letter(rest[1]) && !no_declaration {
+                end = after(s, i + 3, ">")
+                no_declaration = end == 0
+            }
+        } else {
+            end = opening_tag(s, i, false)
+        }
+        if end > 0 { w.toks.push(Tok { kind: .Html, a: i.to_u32(), b: end.to_u32(), ia: i.to_u32(), ib: end.to_u32() }) }
+        i = s.find_byte(if end > 0 { end } else { i + 1 }, s.len(), '<')
+    }
+}
+
+/// The end of the next `what`, or 0.
+priv fn after(s: [u8], from: u64, what: [u8]) -> u64 {
+    if from > s.len() { return 0 }
+    let i = docling.text.find(s, from, what)
+    if i < s.len() { i + what.len() } else { 0 }
+}
+
+/// Line breaks, except one at the end. Two spaces or a backslash before one force a new line.
+priv fn find_breaks(mut w: Inline, s: [u8]) {
+    let i = s.find_byte(0, s.len(), '\n')
+    while i + 1 < s.len() {
+        let a = i
+        while a > 0 && s[a - 1] == ' ' { a -= 1 }
+        let soft = i - a < 2
+        if a == i && i > 0 && s[i - 1] == '\\' {
+            let k = i
+            while k > 0 && s[k - 1] == '\\' { k -= 1 }
+            if (i - k) % 2 == 1 { a = i - 1; soft = false }
+        }
+        w.toks.push(Tok { kind: .Break, a: a.to_u32(), b: (i + 1).to_u32(), soft })
+        i = s.find_byte(i + 1, s.len(), '\n')
+    }
+}
+
+/// Punctuation after a backslash.
+priv fn find_escapes(mut w: Inline, s: [u8]) {
+    let i = s.find_byte(0, s.len(), '\\')
+    while i + 1 < s.len() {
+        let hit = is_ascii_punct(s[i + 1])
+        if hit { w.toks.push(Tok { kind: .Escape, a: i.to_u32(), b: (i + 2).to_u32(), ia: (i + 1).to_u32(), ib: (i + 2).to_u32() }) }
+        i = s.find_byte(if hit { i + 2 } else { i + 1 }, s.len(), '\\')
+    }
+}
+
+/// Text between two pairs of tildes.
+priv fn find_strikes(mut w: Inline, s: [u8]) {
+    // The end of the last pair.
+    let open: u64 = 0
+    let i = s.find_byte(0, s.len(), '~')
+    while i < s.len() {
+        let end = i + 1
+        while end < s.len() && s[end] == '~' { end += 1 }
+        let pair = end - i == 2
+        if pair && open > 0 {
+            w.toks.push(Tok { kind: .Strike, a: (open - 2).to_u32(), b: end.to_u32(), ia: open.to_u32(), ib: i.to_u32() })
+            open = 0
+        } else {
+            open = if pair { end } else { 0 }
+        }
+        i = s.find_byte(end, s.len(), '~')
+    }
+}
+
+/// Whether a bare address may start at `i`, going by the character before it.
+priv fn may_start(s: [u8], i: u64) -> bool {
+    if i == 0 { return true }
+    let c = s[i - 1]
+    if c < 0x80 { return c == '*' || c == '_' || c == '~' || c == '(' || docling.text.space_len(s, i - 1) > 0 }
+    if docling.text.space_len_end(s[0..i]) > 0 { return true }
+    // U+FF00 to U+FFEF
+    i >= 3 && s[i - 3] == 0xEF && s[i - 2] >= 0xBC && s[i - 2] <= 0xBF && (s[i - 2] != 0xBF || c <= 0xAF)
+}
+
+/// The end of the run of letters, digits, `_`, `-` and `.` that starts at `from`, and of `+` if `plus`.
+priv fn host_end(s: [u8], from: u64) -> u64 {
+    let i = from
+    while i < s.len() && is_host_char(s, i) { i += docling.text.char_len(s, i) }
+    i
+}
+
+@inline
+priv fn is_host_char(s: [u8], i: u64) -> bool {
+    let c = s[i]
+    if c < 0x80 { return is_letter_or_digit(c) || c == '_' || c == '-' || c == '.' }
+    docling.unicode.is_word(docling.text.char_at(s, i))
+}
+
+/// Add the address `s[from..]` whose host starts at `host`, and return its end, or 0 if it is none.
+priv fn add_address(mut w: Inline, s: [u8], from: u64, host: u64) -> u64 {
+    let host_to = host_end(s, host)
+    let dot = s.find_byte(host, host_to, '.')
+    if dot + 1 >= host_to { return 0 }
+    let end = host_to
+    while end < s.len() && s[end] != '<' && docling.text.space_len(s, end) == 0 { end += 1 }
+    // An underscore in one of the last two parts of the host rules it out.
+    let parts: u64 = 0
+    let k = host_to
+    while k > host && parts < 2 {
+        k -= 1
+        if s[k] == '_' { return end }
+        if s[k] == '.' { parts += 1 }
+    }
+    let shown = trim_address(s, from, end)
+    if shown > from { push_address(mut w, s, from, shown) }
+    end
+}
+
+/// The end of an address without the punctuation that ends the sentence around it.
+priv fn trim_address(s: [u8], from: u64, end: u64) -> u64 {
+    let c = s[end - 1]
+    if c == '?' || c == '!' || c == '.' || c == ',' || c == ':' || c == '*' || c == '_' || c == '~' { return end - 1 }
+    if c == ')' {
+        let (open, close) = (0u64, 0u64)
+        for x in s[from..end] {
+            if x == '(' { open += 1 }
+            if x == ')' { close += 1 }
+        }
+        if close > open { return if close - open < end - from { end - (close - open) } else { from } }
+    }
+    if c == ';' {
+        let k = end - 1
+        while k > from && is_letter(s[k - 1]) { k -= 1 }
+        if k < end - 1 && k > from && s[k - 1] == '&' { return k - 1 }
+    }
+    end
+}
+
+priv fn push_address(mut w: Inline, s: [u8], from: u64, end: u64) {
+    let info = AUTO_PLAIN
+    let i = from
+    while i < end && is_mail_char(s[i]) { i += 1 }
+    if i > from && i + 1 < end && s[i] == '@' && is_letter_or_digit(s[i + 1]) {
+        info = AUTO_MAIL
+    } else if s[from..end].starts_with("www.") {
+        let part = s[0..end]
+        let to = host_end(part, from + 4)
+        if part.find_byte(from + 4, to, '.') + 1 < to { info = AUTO_WWW }
+    }
+    let (a, b) = (from.to_u32(), end.to_u32())
+    w.toks.push(Tok { kind: .Auto, a, b, ia: a, ib: b, info })
+}
+
+/// Bare addresses: `www.`, `http://`, `https://`, `ftp://`, and email.
+priv fn find_addresses(mut w: Inline, s: [u8], has: u32) {
+    let i = docling.text.find(s, 0, "www.")
+    while i < s.len() {
+        let end = if may_start(s, i) { add_address(mut w, s, i, i + 4) } else { 0 }
+        i = docling.text.find(s, if end > 0 { end } else { i + 1 }, "www.")
+    }
+    let urls: Vec<Piece> = []
+    if (has & HAS_COLON) != 0 {
+        let from: u64 = 0
+        i = docling.text.find(s, 0, "://")
+        while i < s.len() {
+            let len: u64 = if ends_with(s, from, i, "https") { 5 } else if ends_with(s, from, i, "http") { 4 } else if ends_with(s, from, i, "ftp") { 3 } else { 0 }
+            let end = if len > 0 && may_start(s, i - len) { add_address(mut w, s, i - len, i + 3) } else { 0 }
+            if end > 0 {
+                urls.push(Piece { a: (i - len).to_u32(), b: end.to_u32() })
+                from = end
+            }
+            i = docling.text.find(s, if end > 0 { end } else { i + 1 }, "://")
+        }
+    }
+    if (has & HAS_AT) != 0 { find_mail(mut w, s, urls) }
+}
+
+@inline
+priv fn ends_with(s: [u8], from: u64, end: u64, what: [u8]) -> bool {
+    end >= from + what.len() && s[end - what.len()..end] == what
+}
+
+/// Email addresses outside of `urls`.
+priv fn find_mail(mut w: Inline, s: [u8], urls: [Piece]) {
+    let last_end: u64 = 0
+    let u: u64 = 0
+    let at = s.find_byte(0, s.len(), '@')
+    while at < s.len() {
+        let here = at
+        at = s.find_byte(here + 1, s.len(), '@')
+        while u < urls.len() && urls[u].b.to_u64() <= here { u += 1 }
+        if u < urls.len() && urls[u].a.to_u64() <= here { continue }
+        let start = here
+        while start > 0 {
+            let k = start - 1
+            while k > 0 && (s[k] & 0xC0) == 0x80 { k -= 1 }
+            if s[k] != '+' && !is_host_char(s, k) { break }
+            start = k
+        }
+        start = std.num.max(start, last_end)
+        while start < here && !may_start(s, start) { start += docling.text.char_len(s, start) }
+        if start >= here { continue }
+        let end = mail_host_end(s, here + 1)
+        if end == 0 { continue }
+        last_end = end
+        push_address(mut w, s, start, trim_address(s, start, end))
+    }
+}
+
+/// The end of the host of a bare email address, or 0.
+priv fn mail_host_end(s: [u8], from: u64) -> u64 {
+    let end = host_end(s, from)
+    let dot = s.find_byte(from, end, '.')
+    let k = end
+    while k > dot + 1 {
+        if is_letter_or_digit(s[k - 1]) && (k == s.len() || s[k] == '.' || s[k] == '<' || docling.text.space_len(s, k) > 0) { return k }
+        k -= 1
+    }
+    0
+}

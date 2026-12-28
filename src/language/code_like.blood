@@ -1,0 +1,67 @@
+/// Two tests for "this line of a Word document is code", from `msword_backend.py`.
+namespace docling.language
+
+/// `[A-Za-z_]\((?:\s*\)|[^)\d,._='"]{0,200}[\d,._='"][^)]{0,200}\))`: a call without arguments, or with
+/// arguments that look like code. Plain `party(ies)` does not count.
+pub fn has_call(t: [u8]) -> bool {
+    for i in 1..t.len() {
+        if t[i] != '(' || !(std.text.is_ascii_alpha(t[i - 1]) || t[i - 1] == '_') { continue }
+        let p = i + 1
+        while docling.text.space_len(t, p) > 0 { p += docling.text.space_len(t, p) }
+        if p < t.len() && t[p] == ')' { return true }
+        p = i + 1
+        let n: u64 = 0
+        while p < t.len() && n <= 200 && !(t[p] == ')' || is_argument(t, p)) {
+            p += docling.text.char_len(t, p)
+            n += 1
+        }
+        if p >= t.len() || n > 200 || t[p] == ')' { continue }
+        p += docling.text.char_len(t, p)
+        n = 0
+        while p < t.len() && n <= 200 && t[p] != ')' {
+            p += docling.text.char_len(t, p)
+            n += 1
+        }
+        if p < t.len() && n <= 200 { return true }
+    }
+    false
+}
+
+priv fn is_argument(t: [u8], i: u64) -> bool {
+    let c = t[i]
+    if c >= 0x80 { return docling.unicode.is_decimal(docling.text.char_at(t, i)) }
+    std.text.is_ascii_digit(c) || c == ',' || c == '.' || c == '_' || c == '=' || c == '\'' || c == '"'
+}
+
+priv const KEYWORDS: [str; 18] = ["def", "class", "if", "elif", "while", "for", "with", "except", "finally", "try", "catch",
+    "switch", "function", "func", "fn", "sub", "proc", ""]
+
+/// `^[ \t]*(?:async\s+)?(?:def|class|...)\s+\S[^\n]*:[ \t]*$` on any line.
+pub fn has_block_header(t: [u8]) -> bool {
+    let line: u64 = 0
+    while line < t.len() {
+        let next = std.bytes.find_byte(t, line, t.len(), '\n') + 1
+        let p = line
+        line = next
+        while p < t.len() && (t[p] == ' ' || t[p] == '\t') { p += 1 }
+        if exact(t, p, "async") {
+            let q = skip_space(t, p + 5)
+            if q > p + 5 { p = q }
+        }
+        for k in KEYWORDS {
+            if k.len() == 0 || !exact(t, p, k) { continue }
+            let q = skip_space(t, p + k.len())
+            if q == p + k.len() || q >= t.len() { continue }
+            let end = std.bytes.find_byte(t, q, t.len(), '\n')
+            while end > q && (t[end - 1] == ' ' || t[end - 1] == '\t') { end -= 1 }
+            if end > q + 1 && t[end - 1] == ':' { return true }
+        }
+    }
+    false
+}
+
+priv fn skip_space(t: [u8], from: u64) -> u64 {
+    let p = from
+    while docling.text.space_len(t, p) > 0 { p += docling.text.space_len(t, p) }
+    p
+}

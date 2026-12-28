@@ -1,0 +1,132 @@
+/// Pure CALS table column-width and column-range unification math for USPTO XML tables,
+/// matching `XmlTable._create_tg_range` and `_get_max_ncols` in `uspto_backend.py`.
+namespace docling.uspto
+
+pub struct ColGroupRange {
+    pub col_count: u64
+    pub cell_offst: Vec<u64>
+}
+
+/// Parse a USPTO CALS `colwidth` string (stripping `pt`/`mm` case-insensitively) to f64.
+pub fn parse_colwidth(raw: [u8]) -> Option<f64> {
+    let cleaned = std.bytes.Bytes.with_capacity(raw.len())
+    let i: u64 = 0
+    while i < raw.len() {
+        if i + 1 < raw.len() {
+            let c0 = raw[i]
+            let c1 = raw[i + 1]
+            let is_pt = (c0 == 'p' || c0 == 'P') && (c1 == 't' || c1 == 'T')
+            let is_mm = (c0 == 'm' || c0 == 'M') && (c1 == 'm' || c1 == 'M')
+            if is_pt || is_mm {
+                i += 2
+                continue
+            }
+        }
+        cleaned.push_byte(raw[i])
+        i += 1
+    }
+    let tr = docling.text.strip(cleaned.view_of())
+    if tr.len() == 0 { return .None }
+    let s = try { std.text.from_utf8_slice(tr)? } catch { std.Malformed { .. } => return .None }
+    let val = try { std.num.parse_f64(s)? } catch { std.Malformed { .. } => return .None }
+    .Some(val)
+}
+
+priv fn sort_f64(mut xs: Vec<f64>) {
+    // Insertion sort is plenty fast for column counts (typically < 30).
+    for i in 1..xs.len() {
+        let key = xs[i]
+        let j = i
+        while j > 0 && xs[j - 1] > key {
+            xs[j] = xs[j - 1]
+            j -= 1
+        }
+        xs[j] = key
+    }
+}
+
+priv fn contains_f64(xs: Vec<f64>, val: f64) -> bool {
+    for i in 0..xs.len() {
+        if xs[i] == val { return true }
+    }
+    false
+}
+
+/// Unify column offsets across all `<tgroup>` column specs of a USPTO CALS table.
+/// Returns empty `Vec` if malformed (matching `_create_tg_range` returning `{}`).
+pub fn create_tg_ranges(tg_widths: Vec<Vec<f64>>) -> Vec<ColGroupRange> {
+    let empty: Vec<ColGroupRange> = []
+    if tg_widths.len() == 0 { return empty }
+
+    let offsets: Vec<Vec<f64>> = []
+    for itg in 0..tg_widths.len() {
+        let off_list: Vec<f64> = []
+        let offst: f64 = 0.0
+        for ic in 0..tg_widths[itg].len() {
+            off_list.push(offst)
+            offst += tg_widths[itg][ic]
+        }
+        off_list.push(offst)
+        offsets.push(move off_list)
+    }
+
+    let min_offsets: Vec<f64> = []
+    for i in 0..offsets[0].len() {
+        if !contains_f64(min_offsets, offsets[0][i]) {
+            min_offsets.push(offsets[0][i])
+        }
+    }
+    let offset_w0: Vec<f64> = []
+    for itg in 0..tg_widths.len() {
+        for ic in 0..tg_widths[itg].len() {
+            if tg_widths[itg][ic] == 0.0 {
+                let ov = offsets[itg][ic]
+                if !contains_f64(offset_w0, ov) { offset_w0.push(ov) }
+            }
+        }
+        for k in 0..offsets[itg].len() {
+            let ov = offsets[itg][k]
+            if !contains_f64(min_offsets, ov) { min_offsets.push(ov) }
+        }
+    }
+    for k in 0..offset_w0.len() {
+        min_offsets.push(offset_w0[k])
+    }
+    sort_f64(mut min_offsets)
+
+    let out: Vec<ColGroupRange> = []
+    for itg in 0..tg_widths.len() {
+        let cell_offst: Vec<u64> = [0u64]
+        let i: u64 = 1
+        let rng: u64 = 1
+        for min_i in 1..min_offsets.len() {
+            if i >= offsets[itg].len() { return empty }
+            let min_offst = min_offsets[min_i]
+            let offst = offsets[itg][i]
+            if min_offst == offst {
+                if offsets[itg].len() == i + 1 && min_offsets.len() > min_i + 1 {
+                    rng += 1
+                } else {
+                    let prev = cell_offst[cell_offst.len() - 1]
+                    cell_offst.push(prev + rng)
+                    rng = 1
+                    i += 1
+                }
+            } else if min_offst < offst {
+                rng += 1
+            } else {
+                return empty
+            }
+        }
+        out.push(ColGroupRange { col_count: tg_widths[itg].len(), cell_offst })
+    }
+    out
+}
+
+pub fn max_ncols(ranges: Vec<ColGroupRange>) -> u64 {
+    let m: u64 = 0
+    for i in 0..ranges.len() {
+        if ranges[i].col_count > m { m = ranges[i].col_count }
+    }
+    m
+}

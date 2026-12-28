@@ -1,0 +1,309 @@
+/// Everything outside the body: headers and footers, comments, footnotes and endnotes.
+namespace docling.docx
+
+/// Which part each section uses for the first, the default and the even pages.
+priv struct Shown { first: str, default: str, even: str }
+
+/// Convert each header and footer part once, in the order of the sections that show them.
+fn Conv.headers_and_footers(mut c: Conv, main: Part, body: u32) fails { docling.Error } {
+    let d = main.dom
+    let settings = load_dom(mut c.zip, mut c.names, main.rels.by_kind("settings"))?
+    let even = false
+    if settings.len() > 0 {
+        let e = settings.child(docling.xml.ROOT, c.t.even_odd)
+        even = e != docling.xml.NONE && is_on(settings.attr(e, c.t.val))
+    }
+    let layer = c.layer
+    let parents = c.lists.parents.clone()
+    let level = c.level
+    c.layer = .Furniture
+    let done: Vec<str> = []
+    // A section without its own header shows the one of the section before it.
+    let header = Shown { first: "", default: "", even: "" }
+    let footer = Shown { first: "", default: "", even: "" }
+    let s = d.find(body, c.t.sect_pr)
+    while s != docling.xml.NONE {
+        let old_header = header.clone()
+        let old_footer = footer.clone()
+        c.read_shown(main, s, c.t.header_ref, mut header)
+        c.read_shown(main, s, c.t.footer_ref, mut footer)
+        // As in python-docx, only the body and its own paragraphs end a section. Others, such as those in a content
+        // control, only pass their headers on.
+        let p = d.parent(s)
+        let ends = p == body || (d.name(p) == c.t.ppr && d.parent(d.parent(p)) == body && d.name(d.parent(p)) == c.t.p)
+        if ends {
+            let t = d.child(s, c.t.title_pg)
+            let first = t != docling.xml.NONE && is_on(d.attr(t, c.t.val))
+            if first { c.furniture(header.first, "page header", mut done)? }
+            c.furniture(header.default, "page header", mut done)?
+            if even { c.furniture(header.even, "page header", mut done)? }
+            if first { c.furniture(footer.first, "page footer", mut done)? }
+            c.furniture(footer.default, "page footer", mut done)?
+            if even { c.furniture(footer.even, "page footer", mut done)? }
+        }
+        if d.find(s, c.t.sect_pr) != docling.xml.NONE {
+            // The properties from before a tracked change follow inside. python-docx goes back from there to the
+            // section before this one.
+            header = old_header
+            footer = old_footer
+        }
+        s = d.find_from(s + 1, d.end(body), c.t.sect_pr)
+    }
+    c.force_code = true
+    c.blank_code_lines = 0
+    c.layer = layer
+    c.lists.parents = parents
+    c.level = level
+}
+
+priv fn Conv.read_shown(c: Conv, main: Part, section: u32, name: u32, mut s: Shown) {
+    let d = main.dom
+    let r = d.child(section, name)
+    // The first reference of each type counts. Others, such as "odd", mean nothing.
+    let seen = [false, false, false]
+    while r != docling.xml.NONE {
+        let kind = d.attr(r, c.t.kind) ?? ""
+        let k: u64 = if std.bytes.eq(kind, "first") { 0 } else if std.bytes.eq(kind, "even") { 1 } else if std.bytes.eq(kind, "default") { 2 } else { 3 }
+        let at = main.rels.find(d.attr(r, c.t.rid) ?? "")
+        if k < 3 && !seen[k] && at != 0 && !main.rels.items[at].external {
+            seen[k] = true
+            let target = main.rels.items[at].target.clone()
+            match k { 0 => { s.first = target }, 1 => { s.even = target }, _ => { s.default = target } }
+        }
+        r = d.next_named(r, name)
+    }
+}
+
+priv fn Conv.furniture(mut c: Conv, name: str, title: str, mut done: Vec<str>) fails { docling.Error } {
+    if name.len() == 0 { return }
+    for x in done { if x == name { return } }
+    done.push(name.clone())
+    let part = load_part(mut c.zip, mut c.names, name)?
+    if !c.has_content(part.dom) { return }
+    c.lists.close(0)
+    c.lists.parents.truncate(LEVELS + 1)
+    c.level = 0
+    c.lists.nested.clear()
+    let g = c.add_group(.Section, title, NONE)
+    c.lists.set(0, g)
+    c.force_code = true
+    c.blank_code_lines = 0
+    let body_done = std.mem.replace(mut c.done, [])
+    let refs: Vec<u32> = []
+    c.walk(part, docling.xml.ROOT, mut refs)?
+    c.done = move body_done
+}
+
+/// Whether a header or footer has text, a table, a picture or a text box.
+priv fn Conv.has_content(c: Conv, d: docling.xml.Dom) -> bool {
+    let mask = c.scan(d, docling.xml.ROOT)
+    if mask & (HAS_BLIP | HAS_DRAWING) != 0 { return true }
+    let text = std.bytes.Bytes.new()
+    let k = d.first(docling.xml.ROOT)
+    while k != docling.xml.NONE {
+        if d.name(k) == c.t.tbl { return true }
+        if d.name(k) == c.t.p {
+            text.clear()
+            push_plain(mut text, d, c.t, k)
+            if docling.text.strip_start(text) < text.len() || d.find(k, c.t.sym) != docling.xml.NONE { return true }
+        }
+        k = d.next(k)
+    }
+    if mask & HAS_BOX == 0 { return false }
+    for i in 1u32..d.len() {
+        let n = d.name(i)
+        if n == c.t.txbx_content || (n == c.t.at && d.inside(i, c.t.ap)) { return true }
+        if n == c.t.p && (d.inside(i, c.t.textbox) || d.inside(i, c.t.wps_txbx)) { return true }
+    }
+    false
+}
+
+/// Remember the items of a paragraph that comments point to.
+fn Conv.note_comments(mut c: Conv, d: docling.xml.Dom, p: u32, items: [u32]) {
+    let ids: Vec<str> = []
+    for i in p + 1..d.end(p) {
+        let n = d.name(i)
+        if n != c.t.comment_start && n != c.t.comment_end && n != c.t.comment_ref { continue }
+        let id = std.bytes.to_str(d.attr(i, c.t.id) ?? continue) ?? continue
+        if id.len() > 0 && !ids.contains(id) { ids.push(id) }
+    }
+    if ids.len() == 0 { return }
+    for m in mut c.marked {
+        if m.part == c.part_no && m.node == p {
+            m.comments = ids
+            m.items = items.to_vec()
+            return
+        }
+    }
+    c.marked.push(Marked { part: c.part_no, node: p, comments: ids, items: items.to_vec() })
+}
+
+/// Add the comments, each in a group of its own that the commented items refer to.
+fn Conv.comments(mut c: Conv, main: Part) fails { docling.Error } {
+    let part = main.rels.by_kind("comments")
+    let d = load_dom(mut c.zip, mut c.names, part)?
+    if d.len() == 0 { return }
+    let k = d.child(docling.xml.ROOT, c.t.comment)
+    let body = std.bytes.Bytes.new()
+    let text = std.bytes.Bytes.new()
+    while k != docling.xml.NONE {
+        let node = k
+        k = d.next_named(k, c.t.comment)
+        body.clear()
+        let p = d.child(node, c.t.p)
+        let first = true
+        while p != docling.xml.NONE {
+            if !first { body.push_byte('\n') }
+            first = false
+            push_plain(mut body, d, c.t, p)
+            p = d.next_named(p, c.t.p)
+        }
+        text.clear()
+        let author = d.attr(node, c.t.author) ?? ""
+        if author.len() > 0 {
+            text.push_str("[author: ")
+            text.push_bytes(author)
+            let initials = d.attr(node, c.t.initials) ?? ""
+            if initials.len() > 0 {
+                text.push_str(" (")
+                text.push_bytes(initials)
+                text.push_byte(')')
+            }
+        }
+        if d.attr(node, c.t.date) is .Some(date) {
+            text.push_str(if text.len() > 0 { ", time: " } else { "[time: " })
+            push_time(mut text, date)
+        }
+        if text.len() > 0 { text.push_byte(']') }
+        let said = docling.text.strip(body)
+        if said.len() > 0 {
+            if text.len() > 0 { text.push_str(": ") }
+            text.push_bytes(said)
+        }
+        if text.len() == 0 { continue }
+        let id = std.bytes.Bytes.new()
+        id.push_i64(parse_int(d.attr(node, c.t.id) ?? "0"))
+        let name = std.bytes.Bytes.new()
+        name.push_str("comment-")
+        name.push_bytes(id)
+        let g = c.doc.group(.CommentSection, name, docling.doc.BODY)
+        c.doc.set_layer(g, .Notes)
+        let item = c.doc.text(.Text, text, g)
+        c.doc.set_layer(item, .Notes)
+        c.link_comment(g, id)
+    }
+}
+
+/// Point the items of the commented paragraphs to the group of a comment.
+priv fn Conv.link_comment(mut c: Conv, group: u32, id: [u8]) {
+    let targets: Vec<u32> = []
+    for m in c.marked {
+        let hit = false
+        for x in m.comments { if std.bytes.eq(x, id) { hit = true } }
+        if !hit { continue }
+        for i in m.items { if !targets.contains(i) { targets.push(i) } }
+    }
+    for t in targets {
+        if c.doc.nodes[t.to_u64()].kind != docling.doc.Kind.Group { c.doc.add_comment_ref(t, group, false, 0, 0) }
+    }
+}
+
+/// A date as Python's `isoformat(timespec="milliseconds")` writes it. python-docx takes the start of 1970
+/// for what it cannot read.
+priv fn push_time(mut out: std.bytes.Bytes, s: [u8]) {
+    let pattern: [u8] = "0000-00-00T00:00:00"
+    let ok = s.len() >= 19
+    if ok {
+        for i in 0u64..19u64 {
+            if pattern[i] == '0' { if !std.text.is_ascii_digit(s[i]) { ok = false } } else if s[i] != pattern[i] { ok = false }
+        }
+    }
+    if ok {
+        let month = two_digits(s, 5)
+        let day = two_digits(s, 8)
+        ok = month >= 1 && month <= 12 && day >= 1 && day <= 31 && two_digits(s, 11) < 24 && two_digits(s, 14) < 60
+            && two_digits(s, 17) < 60
+    }
+    if !ok {
+        out.push_str("1970-01-01T00:00:00.000+00:00")
+        return
+    }
+    out.push_bytes(s[0..19])
+    let i: u64 = 19
+    out.push_byte('.')
+    let digits: u64 = 0
+    if i < s.len() && s[i] == '.' {
+        i += 1
+        while i < s.len() && std.text.is_ascii_digit(s[i]) {
+            if digits < 3 { out.push_byte(s[i]) }
+            digits += 1
+            i += 1
+        }
+    }
+    while digits < 3 {
+        out.push_byte('0')
+        digits += 1
+    }
+    if i < s.len() && s[i] == 'Z' { out.push_str("+00:00") } else if s.len() - i == 6 { out.push_bytes(s[i..]) }
+}
+
+priv fn two_digits(s: [u8], i: u64) -> u8 { (s[i] - '0') * 10 + (s[i + 1] - '0') }
+
+/// Add the footnotes or endnotes at the end of the document.
+fn Conv.notes(mut c: Conv, main: Part, kind: str, name: u32) fails { docling.Error } {
+    let target = main.rels.by_kind(kind)
+    if target.len() == 0 || c.zip.find(target) is .None { return }
+    let part = load_part(mut c.zip, mut c.names, target)?
+    let d = part.dom
+    let k = d.child(docling.xml.ROOT, name)
+    while k != docling.xml.NONE {
+        let note = k
+        k = d.next_named(k, name)
+        let t = d.attr(note, c.t.kind) ?? ""
+        if std.bytes.eq(t, "separator") || std.bytes.eq(t, "continuationSeparator") || std.bytes.eq(t, "continuationNotice") { continue }
+        c.note(part, note)
+    }
+}
+
+priv fn Conv.note(mut c: Conv, x: Part, note: u32) {
+    let d = x.dom
+    let paras: Vec<Para> = []
+    let linked = false
+    for p in note + 1..d.end(note) {
+        if d.name(p) != c.t.p { continue }
+        let a = c.around(d, p, c.style_of(d, p))
+        if c.hides && a.show_all { continue }
+        let w = Para.new()
+        c.read_runs(mut w, x, p, a, true)
+        if docling.text.strip_start(w.text()) == w.text().len() { continue }
+        w.merge()
+        for s in w.parts { if s.href.is_some() { linked = true } }
+        paras.push(w)
+    }
+    if paras.len() == 0 { return }
+    if !linked {
+        let text = std.bytes.Bytes.new()
+        for w in paras {
+            if text.len() > 0 { text.push_byte(' ') }
+            text.push_bytes(docling.text.strip(w.text()))
+        }
+        let id = c.doc.text(.Footnote, text, docling.doc.BODY)
+        c.doc.set_layer(id, .Furniture)
+        return
+    }
+    let g = c.doc.group(.Inline, "group", docling.doc.BODY)
+    c.doc.set_layer(g, .Furniture)
+    let text = std.bytes.Bytes.new()
+    for i in 0..paras.len() {
+        for k in 0..paras[i].parts.len() {
+            let s = paras[i].parts[k]
+            text.clear()
+            if i > 0 && k == 0 { text.push_byte(' ') }
+            text.push_bytes(paras[i].seg(s))
+            let id = c.doc.text(.Footnote, text, g)
+            c.doc.set_layer(id, .Furniture)
+            c.doc.nodes[id.to_u64()].fmt = s.fmt
+            c.doc.nodes[id.to_u64()].href = s.href
+        }
+    }
+}

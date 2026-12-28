@@ -1,0 +1,121 @@
+/// What Docling 2.159.2 makes of odd emails. The mails are made by hand; the results are Docling's.
+namespace docling.email
+
+/// Label and text of each item.
+priv fn shown(raw: [u8]) -> std.bytes.Bytes fails { docling.Error } {
+    let d = convert(raw, docling.Info { filename: "a.eml", dir: "" })?
+    let out = std.bytes.Bytes.new()
+    for n in d.nodes.view_of() {
+        if !(n.kind is .Text) { continue }
+        if out.len() > 0 { out.push_byte('\n') }
+        out.push_str(n.label.name())
+        out.push_byte('|')
+        out.push_bytes(d.get(n.text))
+    }
+    out
+}
+
+test "odd mail: first header counts" {
+    let out = shown(b"From: a@x.org\r\nFrom: b@x.org\r\nTo: c@x.org, d@x.org\r\nTo: e@x.org\r\nSubject: one\r\nSubject: two\r\n\r\nBody")?
+    assert out.view_of() == b"text|From: a@x.org\ntext|To: c@x.org, d@x.org\ntext|Body"
+}
+
+test "odd mail: addresses" {
+    let out = shown(b"From: a@b.org <c@d.org>\r\nTo: Undisclosed:;, Pete(A nice \\) chap) <pete(his account)@silly.test(his host)>, \"x@y.z\" <x@y.z>, bad address, \"=?utf-8?q?q=C3=A9?=\" <q@e.org>\r\nCc: <@a.b,@c.d:joe@where.test>, one@two@three, jdoe@test   . example, A Group:Ed <ed@a.test>,bob@b.test;\r\n\r\nBody")?
+    assert out.view_of() == b"text|From: \"a@b.org\" <c@d.org>\ntext|To: \"Pete (A nice ) chap his account his host)\" <pete@silly.test>, x@y.z, q\xC3\xA9 <q@e.org>\ntext|Cc: joe@where.test, jdoe@test.example, Ed <ed@a.test>, bob@b.test\ntext|Body"
+}
+
+test "odd mail: subject that can't be decoded" {
+    let out = shown(b"Subject: caf\xE9 =?utf-8?q?a?=\r\n\r\nBody")?
+    assert out.view_of() == b"title|caf\\udce9 =?utf-8?q?a?=\ntext|Body"
+}
+
+test "odd mail: split word" {
+    let out = shown(b"Subject: =?utf-8?b?w6k=?= =?utf-8?q?_=C3?= =?utf-8?q?=A9?=\r\n\r\nBody")?
+    assert out.view_of() == b"title|=?utf-8?b?w6k=?= =?utf-8?q?_=C3?= =?utf-8?q?=A9?=\ntext|Body"
+}
+
+test "odd mail: glued word" {
+    let out = shown(b"Subject: a=?utf-8?q?b?=c =?euc-kr?B?sKE=?=\r\n\r\nBody")?
+    assert out.view_of() == b"title|abc \xEA\xB0\x80\ntext|Body"
+}
+
+test "odd mail: dates" {
+    let out = shown(b"Date: Mon, 1 Jan 99 5:06 GMT\r\n\r\nBody")?
+    assert out.view_of() == b"text|Body"
+}
+
+test "odd mail: date2" {
+    let out = shown(b"Date: Tue, 01 Jan 2002 10:11:60 (c (d)) XYZ\r\n\r\nBody")?
+    assert out.view_of() == b"text|Date: 2002-01-01T10:12:00+00:00\ntext|Body"
+}
+
+test "odd mail: date3" {
+    let out = shown(b"Date: 01 Jan 2002 10:11:12+0100\r\n\r\nBody")?
+    assert out.view_of() == b"text|Body"
+}
+
+test "odd mail: charset fallback" {
+    let out = shown(b"Content-Type: text/plain; charset=nothing\r\n\r\ncaf\xC3\xA9 \xFF")?
+    assert out.view_of() == b"text|caf\xC3\xA9 \xEF\xBF\xBD"
+}
+
+test "odd mail: ks_c" {
+    let out = shown(b"Content-Type: text/plain; charset=ks_c_5601-1987\r\nContent-Transfer-Encoding: base64\r\n\r\nsKG=")?
+    assert out.view_of() == b"text|\xEA\xB0\x80"
+}
+
+test "odd mail: iso2022 7bit" {
+    let out = shown(b"Content-Type: text/plain; charset=iso-2022-jp\r\n\r\n\x1B$B$\"\x1B(B")?
+    assert out.view_of() == b"text|\x1B$B$\"\x1B(B"
+}
+
+test "odd mail: no first delimiter" {
+    let out = shown(b"Content-Type: multipart/mixed; boundary=x\r\n\r\nplain\r\ntext\r\n")?
+    assert out.view_of() == b"text|plain\ntext"
+}
+
+test "odd mail: no boundary" {
+    let out = shown(b"Content-Type: multipart/mixed\r\n\r\nplain\r\ntext\r\n")?
+    assert out.view_of() == b"text|plain\ntext"
+}
+
+test "odd mail: after the end" {
+    let out = shown(b"Content-Type: multipart/mixed; boundary=x\r\n\r\n--x\r\n\r\none\r\n--x--\r\n\r\n--x\r\nContent-Type: text/plain\r\n\r\ntwo\r\n--x--\r\n")?
+    assert out.view_of() == b"text|one\ntext|two"
+}
+
+test "odd mail: delivery" {
+    let out = shown(b"Content-Type: multipart/report; boundary=x\r\n\r\n--x\r\n\r\none\r\n--x\r\nContent-Type: message/delivery-status\r\n\r\nReporting-MTA: dns; a\r\n\r\nAction: failed\r\n--x\r\nContent-Type: message/partial\r\n\r\nSubject: s\r\n\r\ninner\r\n--x--")?
+    assert out.view_of() == b"text|one\ntext|inner"
+}
+
+test "odd mail: qp" {
+    let out = shown(b"Content-Transfer-Encoding: quoted-printable\r\n\r\na= \r\nb=\r\nc=3D==41=zz=")?
+    assert out.view_of() == b"text|a= \nbc==41=zz"
+}
+
+test "odd mail: cte comment" {
+    let out = shown(b"Content-Transfer-Encoding: (c) Base64 (d)\r\n\r\nYWJj\r\nZA==ZZ")?
+    assert out.view_of() == b"text|abcd"
+}
+
+test "odd mail: uu" {
+    let out = shown(b"Content-Transfer-Encoding: x-uuencode\r\n\r\nbegin 644 a.txt\r\n#86)C\r\n`\r\nend\r\n")?
+    assert out.view_of() == b"text|abc"
+}
+
+test "odd mail: bad type" {
+    let out = shown(b"Content-Type: text\r\n\r\nBody <b>x</b>")?
+    assert out.view_of() == b"text|Body <b>x</b>"
+}
+
+test "odd mail: control" {
+    let out = shown(b"From: =?utf-8?q?a=0Ab?= <a@b.org>, =?utf-8?q?a?=b <c@d.org>\r\n\r\nBody")?
+    assert out.view_of() == b"text|From: a b <a@b.org>, a b <c@d.org>\ntext|Body"
+}
+
+test "odd mail: text in a delivery status" {
+    let out = shown(b"Content-Type: multipart/report; boundary=b\r\n\r\n--b\r\nContent-Type: message/delivery-status;\r\n\r\nNot delivered to these:\r\n\r\n\r\n<u@x.org> is full\r\n--b\r\nContent-Type: message/delivery-status\r\n\r\nReporting-MTA: dns; x.org\r\n\r\nAction: failed\r\n--b--\r\n")?
+    assert out.view_of() == b"text|Not delivered to these:\ntext|<u@x.org> is full"
+}

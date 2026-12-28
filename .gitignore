@@ -1,0 +1,11 @@
+.upstream/
+.local-*
+node_modules/
+.venv/
+.blood/
+/build/
+.DS_Store
+.env*
+.local-*/
+__pycache__/
+*.pyc

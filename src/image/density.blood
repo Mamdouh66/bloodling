@@ -1,0 +1,84 @@
+// SPDX-FileCopyrightText: The Docling Contributors
+// SPDX-License-Identifier: MIT
+namespace docling.image
+
+priv fn word(s: [u8], i: u64, little: bool) -> u16 {
+    if little { std.bytes.load_u16_le(s, i) } else { std.bytes.load_u16_be(s, i) }
+}
+
+priv fn dword(s: [u8], i: u64, little: bool) -> u64 {
+    if little { std.bytes.load_u32_le(s, i).to_u64() } else { std.bytes.load_u32_be(s, i).to_u64() }
+}
+
+/// Read XResolution and ResolutionUnit from the first TIFF directory only.
+priv fn exif_density(s: [u8]) -> f64 {
+    let little = s.starts_with(b"II\x2a\x00")
+    if s.len() < 8 || (!little && !s.starts_with(b"MM\x00\x2a")) { return 0.0 }
+    let start = dword(s, 4, little)
+    if start + 2 > s.len() { return 0.0 }
+    let n = word(s, start, little).to_u64()
+    if start + 2 + n * 12 > s.len() { return 0.0 }
+    let unit = 0u16
+    let density = 0.0
+    for k in 0..n {
+        let i = start + 2 + k * 12
+        let tag = word(s, i, little)
+        let kind = word(s, i+2, little)
+        if dword(s, i+4, little) != 1 { continue }
+        if tag == 0x0128 && kind == 3 { unit = word(s, i+8, little) }
+        if tag == 0x011a && kind == 5 {
+            let pos = dword(s, i+8, little)
+            if pos + 8 > s.len() { continue }
+            let divisor = dword(s, pos+4, little)
+            if divisor > 0 { density = dword(s, pos, little).to_f64() / divisor.to_f64() }
+        }
+    }
+    if unit == 0 { return 0.0 }
+    if unit == 3 { density * 2.54 } else { density }
+}
+
+/// Pillow prefers JFIF over EXIF, even when APP1 precedes APP0.
+priv fn jpeg_density(s: [u8]) -> f64 {
+    let i: u64 = 2
+    let density = 0.0
+    while i + 4 <= s.len() && s[i] == 255 {
+        let tag = s[i+1]
+        if tag == 255 { i += 1; continue }
+        if tag == 0xda || tag == 0xd9 { break }
+        let size = std.bytes.load_u16_be(s, i+2).to_u64()
+        if size < 2 || i + 2 + size > s.len() { break }
+        let segment = s[i+4..i+2+size]
+        if tag == 0xe0 && segment.len() >= 12 && segment.starts_with(b"JFIF\x00") {
+            let n = std.bytes.load_u16_be(segment, 8).to_f64()
+            if segment[7] == 1 { return n }
+            if segment[7] == 2 { return n * 2.54 }
+        }
+        if tag == 0xe1 && segment.starts_with(b"Exif\x00\x00") { density = exif_density(segment[6..]) }
+        i += 2 + size
+    }
+    density
+}
+
+pub fn density(s: [u8]) -> f64 {
+    let density: f64 = 0.0
+    if s.starts_with(b"\x89PNG\r\n\x1a\n") {
+        let i: u64 = 8
+        while i + 12 <= s.len() {
+            let n = std.bytes.load_u32_be(s, i).to_u64()
+            if i + 12 + n > s.len() { break }
+            if std.bytes.eq(s[i+4..i+8], "IDAT") { break }
+            if n == 9 && std.bytes.eq(s[i+4..i+8], "pHYs") && s[i+16] == 1 {
+                density = std.bytes.load_u32_be(s, i+8).to_f64() * 0.0254
+                break
+            }
+            i += n + 12
+        }
+    } else if s.starts_with(b"\xff\xd8") {
+        density = jpeg_density(s)
+    } else if s.len() >= 46 && s.starts_with("BM") && std.bytes.load_u32_le(s, 14) >= 40 {
+        density = std.bytes.load_u32_le(s, 38).to_f64() / 39.3701
+    } else if is_tiff(s) {
+        density = exif_density(s)
+    }
+    density
+}

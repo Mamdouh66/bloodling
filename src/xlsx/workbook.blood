@@ -1,0 +1,186 @@
+// SPDX-FileCopyrightText: The Docling Contributors
+// SPDX-FileCopyrightText: 2010-2024 openpyxl
+// SPDX-License-Identifier: MIT
+namespace docling.xlsx
+
+priv fn read_styles(mut zip: docling.zip.Zip, path: str) -> Vec<Style> fails { docling.Error } {
+    if path.is_empty() { return [Style {}] }
+    let x = docling.office.read(mut zip, path)?
+    let custom = Vec.filled<u32>(65536, NONE)
+    let item = x.child(x.child(0, "x:numFmts"), "x:numFmt")
+    while item != NONE {
+        let id = x.number(item, "numFmtId", NONE)
+        if id < 65536 { custom[id.to_u64()] = item }
+        item = x.same(item)
+    }
+    let result: Vec<Style> = []
+    let amount: u64 = 0
+    item = x.child(x.child(0, "x:cellXfs"), "x:xf")
+    while item != NONE {
+        if result.len() >= 65536 || amount > 8388608 { fail .TooLarge { what: "XLSX styles" } }
+        let id = x.number(item, "numFmtId", 0).to_u64()
+        if id < custom.len() && custom[id] != NONE {
+            let code = x.attr(custom[id], "formatCode")
+            amount += code.len()
+            result.push(style(code))
+        } else { result.push(style(builtin(id))) }
+        item = x.same(item)
+    }
+    if result.is_empty() { result.push(Style {}) }
+    result
+}
+
+priv fn read_sheets(mut zip: docling.zip.Zip, book: docling.office.Part, rels: docling.office.Rels,
+    mut doc: docling.doc.Doc, mut budget: Budget) -> Vec<Sheet> fails { docling.Error } {
+    let styles = read_styles(mut zip, rels.by_type("styles"))?
+    let mac = docling.office.truth(book.attr(book.child(0, "x:workbookPr"), "date1904"))
+    let shared: Vec<docling.doc.Span> = []
+    let strings = rels.by_type("sharedStrings")
+    if !strings.is_empty() {
+        if zip.read(strings)? is .Some(data) {
+            let temp = Sheet {}
+            let xml = docling.xml.to_utf8(move data)?
+            scan(xml, mut doc, mut temp, styles, mut shared, mac, true, mut budget)?
+        }
+    }
+    let sheets: Vec<Sheet> = []
+    let item = book.child(book.child(0, "x:sheets"), "x:sheet")
+    while item != NONE {
+        let id = book.attr(item, "r:id")
+        let path = rels.target(id)
+        let name = book.string(item, "name")
+        let state = book.attr(item, "state")
+        let hidden = state.len() != 0 && !std.bytes.eq(state, "visible")
+        item = book.same(item)
+        if path.is_empty() || name.is_empty() { continue }
+        if sheets.len() >= 10000 || name.len() > 4096 { fail .TooLarge { what: "XLSX sheet names" } }
+        let .Some(index) = zip.find(path) else { continue }
+        let size = zip.entry(index).size
+        if size > budget.referenced { fail .TooLarge { what: "XLSX sheet references" } }
+        budget.referenced -= size
+        let chart = rels.items[rels.index(id).to_u64()].kind == "chartsheet"
+        let sheet = Sheet { name, path: path.to_owned(), hidden, chart }
+        let xml = zip.read_at(index)?
+        if chart {
+            let x = docling.office.parse(xml)?
+            sheet.drawing = x.string(x.child(0, "x:drawing"), "r:id")
+        } else {
+            let decoded = docling.xml.to_utf8(move xml)?
+            scan(decoded, mut doc, mut sheet, styles, mut shared, mac, false, mut budget)?
+        }
+        if !sheet.links.is_empty() {
+            let links = docling.office.relations(mut zip, path)?
+            for link in mut sheet.links {
+                let key = links.index(link.id)
+                if key != NONE {
+                    let target = links.items[key.to_u64()].target
+                    if target.len() > budget.referenced { fail .TooLarge { what: "XLSX link targets" } }
+                    budget.referenced -= target.len()
+                    link.location = target.clone()
+                }
+            }
+        }
+        prepare(mut sheet, mut doc, mut budget)
+        if data_bounds(sheet.cells) is .Some(limits) { sheet.last_col = limits.right }
+        sheets.push(sheet)
+    }
+    sheets
+}
+
+@derive(Copy)
+priv struct Child {
+    priv id: u32
+    priv top: f64
+}
+
+priv fn by_row(a: Child, b: Child) -> Ordering {
+    if a.top < b.top || (a.top == b.top && a.id < b.id) { return .Less }
+    if a.top == b.top && a.id == b.id { return .Equal }
+    .Greater
+}
+
+/// Keep global ordinals unchanged while placing images before lower tables.
+priv fn finish_page(mut doc: docling.doc.Doc, page: Page, start: u64) {
+    let width: f64 = 0.0
+    let height: f64 = 0.0
+    for i in start..doc.provs.len() {
+        let p = doc.provs[i]
+        if p.r > width { width = p.r }
+        if p.b > height { height = p.b }
+    }
+    doc.add_page(page.no, width, height)
+    let parent = page.parent.to_u64()
+    let children: Vec<Child> = []
+    let id = doc.nodes[parent].first
+    while id != NONE {
+        let n = doc.nodes[id.to_u64()]
+        let top = if n.prov == NONE { 1e30 } else { doc.provs[n.prov.to_u64()].t }
+        children.push(Child { id, top })
+        id = n.next
+    }
+    if children.len() < 2 { return }
+    children.sort_by(by_row)
+    doc.nodes[parent].first = children[0].id
+    doc.nodes[parent].last = children[children.len()-1].id
+    for i in 0..children.len() {
+        let next = if i + 1 < children.len() { children[i+1].id } else { NONE }
+        let prev = if i > 0 { children[i-1].id } else { NONE }
+        doc.nodes[children[i].id.to_u64()].prev = prev
+        doc.nodes[children[i].id.to_u64()].next = next
+    }
+}
+
+pub fn convert(data: [u8], info: docling.Info) -> docling.doc.Doc fails { docling.Error } {
+    convert_with(data, info, Options {})?
+}
+
+pub fn convert_with(data: [u8], info: docling.Info, options: Options) -> docling.doc.Doc fails { docling.Error } {
+    let zip = docling.zip.open(data)?
+    docling.office.check_archive(zip, options.max_member_count, options.max_file_bytes, options.max_total_bytes)?
+    // Upstream finds the workbook without these, so damaged ones don't matter.
+    let path = "xl/workbook.xml"
+    if (try docling.office.relations(mut zip, "")) is .Ok(root) {
+        let target = root.by_type("officeDocument")
+        if !target.is_empty() { path = target.to_owned() }
+    }
+    let book = docling.office.read(mut zip, path)?
+    if !std.bytes.eq(book.name(0), "x:workbook") { fail .Malformed { what: "Excel workbook" } }
+    let rels = docling.office.relations(mut zip, path)?
+    let doc = docling.doc.Doc.new(info.stem())
+    doc.origin = .Some(docling.doc.Origin { filename: info.filename.clone(), hash: 0,
+        mime: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" })
+    let budget = Budget {}
+    let sheets = read_sheets(mut zip, book, rels, mut doc, mut budget)?
+    let active = book.number(book.find(0, "x:workbookView"), "activeTab", 0)
+    let rich = rich_values(mut zip, rels, mut doc) ?? Rich {}
+    let no: u32 = 0
+    for index in 0..sheets.len() {
+        let sheet = sheets[index]
+        if options.sheet_names is .Some(filter) {
+            if !filter.contains(sheet.name) { continue }
+        }
+        no += 1
+        if no < options.first_page || no > options.last_page { continue }
+        let start = doc.provs.len()
+        let parent = doc.group(.Sheet, sheet.name, docling.doc.BODY)
+        let layer: docling.doc.Layer = if sheet.hidden { .Invisible } else { .Body }
+        doc.set_layer(parent, layer)
+        let page = Page { parent, layer, no }
+        let pending = tables(mut doc, page, sheet, options, mut budget)?
+        let links = docling.office.relations(mut zip, sheet.path)?
+        // Pivot caches are not needed for saved values. A missing pivot table
+        // itself is a broken worksheet relationship.
+        for rel in links.items {
+            if rel.kind == "pivotTable" && !rel.external && zip.find(rel.target) is .None {
+                fail .Malformed { what: "missing Excel pivot table" }
+            }
+        }
+        attach_images(mut zip, mut doc, page, pending, mut rich)?
+        comments(mut zip, links, sheet, mut doc, page)?
+        let drawing_path = links.target(sheet.drawing).to_owned()
+        drawings(mut zip, drawing_path, mut doc, page, sheets, active, options.parse_charts)?
+        finish_page(mut doc, page, start)
+    }
+    docling.office.check_content(doc)?
+    doc
+}

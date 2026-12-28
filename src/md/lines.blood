@@ -1,0 +1,224 @@
+/// The input as lines, each with the marks of the quotes and list items around it in front.
+///
+/// This follows the `Source` class of marko, the Markdown parser that upstream uses, because its handling
+/// of tabs and of lines that go on lazily decides how nested blocks come out.
+namespace docling.md
+
+priv const NONE: u32 = 0xFFFF_FFFF
+/// No position.
+priv const NOPE: u64 = 0xFFFF_FFFF_FFFF
+
+@derive(Copy)
+priv struct Piece {
+    priv a: u32
+    priv b: u32
+}
+
+/// An open block that puts something in front of its lines, or a list, which does not.
+@derive(Copy)
+priv struct Open {
+    priv kind: OpenKind
+    /// List items: the columns before the marker, the marker in the text, and the columns after it.
+    priv indent: u64 = 0
+    priv bullet: Piece = Piece { a: 0, b: 0 }
+    priv mid: u64 = 0
+    /// List items: the columns in front of every line after the first.
+    priv wide: u64 = 0
+    /// Lists: whether it is ordered, and the last byte of its markers.
+    priv ordered: bool = false
+    priv mark: u8 = 0
+}
+
+@derive(Copy, Eq)
+priv enum OpenKind {
+    Quote
+    List
+    Item
+}
+
+/// How far the marks of the open blocks reach into a line.
+@derive(Copy)
+priv struct Scan {
+    /// Position in the text, and the columns up to there with tabs expanded.
+    priv i: u64
+    priv col: u64 = 0
+    /// Columns of the tab before `i` that nothing has used yet.
+    priv pend: u64 = 0
+    /// Spaces that must come next, and that may.
+    priv lo: u64 = 0
+    priv hi: u64 = 0
+    /// Spaces taken from behind the end of a blank line, which counts as long enough.
+    priv virt: u64 = 0
+    priv ok: bool = true
+}
+
+priv struct Lines {
+    priv pos: u64 = 0
+    /// Where to go back to. Upstream has only one such place, and so blocks change it for each other.
+    priv anchor: u64 = 0
+    priv open: Vec<Open>
+    /// The number of open blocks. While a line is tried against fewer of them, `open` holds the rest.
+    priv depth: u64 = 0
+    /// Items from this one on are at their first line.
+    priv fresh: u64 = 0
+    /// `scans[k]` is the state after `k` open blocks, for the line at `line`.
+    priv scans: Vec<Scan>
+    priv line: u64 = NOPE
+    /// The end of that line, after its line break.
+    priv end: u64 = 0
+}
+
+priv fn new_lines() -> Lines { Lines { open: [], scans: [] } }
+
+/// Take the spaces that are due.
+priv fn settle(mut k: Scan, buf: [u8], end: u64) {
+    if k.hi == 0 { return }
+    let got: u64 = 0
+    while got < k.hi {
+        if k.pend > 0 {
+            let t = std.num.min(k.pend, k.hi - got)
+            k.pend -= t
+            got += t
+            continue
+        }
+        if k.i >= end { break }
+        let c = buf[k.i]
+        if c == ' ' {
+            k.col += 1
+            got += 1
+        } else if c == '\t' {
+            k.pend = 4 - k.col % 4
+            k.col += k.pend
+        } else {
+            break
+        }
+        k.i += 1
+    }
+    if got < k.lo {
+        let short = k.lo - got
+        if k.i < end && buf[k.i] == '\n' && k.virt + short <= 99 { k.virt += short } else { k.ok = false }
+    }
+    k.lo = 0
+    k.hi = 0
+}
+
+/// Take the `>` of a quote and the whitespace character after it, if there is one.
+priv fn take_quote(mut k: Scan, buf: [u8], end: u64, need_space: bool) {
+    k.hi += 3
+    settle(mut k, buf, end)
+    if !k.ok || k.pend > 0 || k.i >= end || buf[k.i] != '>' { k.ok = false; return }
+    k.i += 1
+    k.col += 1
+    if k.i < end && buf[k.i] == '\t' {
+        k.pend = 4 - k.col % 4 - 1
+        k.col += k.pend + 1
+        k.i += 1
+        return
+    }
+    let w = if k.i < end && buf[k.i] != '\n' { docling.text.space_len(buf, k.i) } else { 0 }
+    if w == 0 && need_space { k.ok = false; return }
+    if w > 0 { k.col += 1 }
+    k.i += w
+}
+
+priv fn take_item(mut k: Scan, o: Open, buf: [u8], end: u64, first: bool) {
+    if !first {
+        k.lo += o.wide
+        k.hi += o.wide
+        return
+    }
+    k.lo += o.indent
+    k.hi += o.indent
+    settle(mut k, buf, end)
+    let mark = buf[o.bullet.a.to_u64()..o.bullet.b.to_u64()]
+    if !k.ok || k.virt > 0 || k.pend > 0 || k.i + mark.len() > end || buf[k.i..k.i + mark.len()] != mark {
+        k.ok = false
+        return
+    }
+    k.i += mark.len()
+    k.col += docling.text.count_chars(mark)
+    k.lo = o.mid
+    k.hi = o.mid
+}
+
+/// Make `scans` cover the current line and all open blocks.
+priv fn load(mut s: Lines, buf: [u8]) {
+    if s.line != s.pos {
+        s.line = s.pos
+        let nl = buf.find_byte(s.pos, buf.len(), '\n')
+        s.end = if nl < buf.len() { nl + 1 } else { nl }
+        s.scans.clear()
+        s.scans.push(Scan { i: s.pos })
+    }
+    while s.scans.len() <= s.depth {
+        let n = s.scans.len()
+        let k = s.scans[n - 1]
+        let o = s.open[n - 1]
+        if k.ok {
+            match o.kind {
+                .Quote => take_quote(mut k, buf, s.end, false),
+                .Item => take_item(mut k, o, buf, s.end, n - 1 >= s.fresh),
+                .List => {},
+            }
+        }
+        s.scans.push(k)
+    }
+}
+
+/// The scan of the current line after `depth` open blocks, with nothing due.
+@inline
+priv fn scan_at(s: Lines, buf: [u8], depth: u64) -> Scan {
+    let k = s.scans[depth]
+    if k.hi > 0 && k.ok { settle(mut k, buf, s.end) }
+    k
+}
+
+/// Where the content of the current line starts, or `NOPE` if the marks of the open blocks are missing.
+priv fn content(mut s: Lines, buf: [u8]) -> u64 {
+    if s.pos >= buf.len() { return NOPE }
+    load(mut s, buf)
+    let k = scan_at(s, buf, s.depth)
+    if !k.ok { NOPE } else if k.virt > 0 { s.end - 1 } else { k.i }
+}
+
+/// Go to the next line.
+priv fn consume(mut s: Lines, buf: [u8]) {
+    load(mut s, buf)
+    s.pos = s.end
+    if s.end > 0 && buf[s.end - 1] == '\n' { leave_first(mut s) }
+}
+
+/// All open list items are past their first line.
+priv fn leave_first(mut s: Lines) {
+    if s.fresh < s.depth { s.fresh = s.depth }
+    s.line = NOPE
+}
+
+priv fn push_open(mut s: Lines, o: Open) fails { docling.Error } {
+    if s.depth >= docling.MAX_DEPTH { fail docling.Error.TooLarge { what: "Markdown with too many nested blocks" } }
+    s.open.push(o)
+    s.depth += 1
+    if s.scans.len() > s.depth { s.scans.truncate(s.depth) }
+}
+
+priv fn pop_open(mut s: Lines) {
+    s.depth -= 1
+    s.open.truncate(s.depth)
+    if s.fresh > s.depth { s.fresh = s.depth }
+    if s.scans.len() > s.depth + 1 { s.scans.truncate(s.depth + 1) }
+}
+
+/// Where the text of an indented code line starts, and how many spaces of a tab go in front of it.
+/// `NOPE` if the line is no such line.
+priv fn code_line(mut s: Lines, buf: [u8]) -> (u64, u64) {
+    load(mut s, buf)
+    let in_quote = s.depth > 0 && s.open[s.depth - 1].kind == .Quote
+    let k = s.scans[if in_quote { s.depth - 1 } else { s.depth }]
+    if in_quote && k.ok { take_quote(mut k, buf, s.end, true) }
+    if !k.ok { return (NOPE, 0) }
+    k.lo += 4
+    k.hi += 4
+    settle(mut k, buf, s.end)
+    if !k.ok || k.virt > 0 || (k.i == s.end && k.pend == 0) { return (NOPE, 0) }
+    (k.i, k.pend)
+}

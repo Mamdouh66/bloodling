@@ -1,0 +1,89 @@
+// SPDX-FileCopyrightText: The Docling Contributors
+// SPDX-License-Identifier: MIT
+namespace docling.office
+
+pub fn plots(x: Part) -> Vec<u32> {
+    let area = x.child(x.child(0, "c:chart"), "c:plotArea")
+    let result: Vec<u32> = []
+    let i = x.first(area)
+    while i != NONE {
+        if x.local(i).ends_with("Chart") { result.push(i) }
+        i = x.next(i)
+    }
+    result
+}
+
+/// Category and date axes are tied to plots by axId. A scatter plot
+/// instead uses its first value axis in an Excel workbook.
+pub fn axis(x: Part, plot: u32, excel: bool) -> u32 {
+    let xy = std.bytes.eq(x.local(plot), "scatterChart") || std.bytes.eq(x.local(plot), "bubbleChart")
+    let first_id = x.child(plot, "c:axId")
+    let second_id = x.same(first_id)
+    let a = x.attr(first_id, "val")
+    let b = x.attr(second_id, "val")
+    let i = x.first(x.tree.parent(plot))
+    while i != NONE {
+        let name = x.local(i)
+        if std.bytes.eq(name, "catAx") || std.bytes.eq(name, "dateAx") || (excel && xy && std.bytes.eq(name, "valAx")) {
+            let id = x.attr(x.child(i, "c:axId"), "val")
+            if id.len() != 0 && (std.bytes.eq(id, a) || ((!xy || !excel) && std.bytes.eq(id, b))) { return i }
+        }
+        i = x.next(i)
+    }
+    NONE
+}
+
+pub fn title(mut doc: docling.doc.Doc, x: Part, root: u32, separator: str) -> docling.doc.Span {
+    let tx = x.child(x.child(root, "c:title"), "c:tx")
+    let out = std.bytes.Bytes.new()
+    let cache = x.find(tx, "c:strCache")
+    if cache != NONE {
+        let pt = x.child(cache, "c:pt")
+        while pt != NONE {
+            out.push_bytes(x.text(x.child(pt, "c:v")))
+            pt = x.same(pt)
+        }
+    } else {
+        let p = x.child(x.child(tx, "c:rich"), "a:p")
+        while p != NONE {
+            let start = out.len()
+            if start > 0 { out.push_str(separator) }
+            let run = x.first(p)
+            while run != NONE {
+                if std.bytes.eq(x.local(run), "r") || std.bytes.eq(x.local(run), "fld") {
+                    out.push_bytes(x.text(x.child(run, "a:t")))
+                }
+                run = x.next(run)
+            }
+            if out.len() == start + separator.len() && start > 0 { out.truncate(start) }
+            p = x.same(p)
+        }
+    }
+    doc.put(docling.text.strip(out))
+}
+
+pub fn levels(mut doc: docling.doc.Doc, x: Part, cat: u32, limit: u64) -> Vec<Column> {
+    let cache = x.child(x.child(cat, "c:multiLvlStrRef"), "c:multiLvlStrCache")
+    let nodes: Vec<u32> = []
+    let level = x.child(cache, "c:lvl")
+    while level != NONE && nodes.len() < MAX_LEVELS {
+        nodes.push(level)
+        level = x.same(level)
+    }
+    let columns: Vec<Column> = []
+    while nodes.try_pop() is .Some(id) {
+        let column = Column {}
+        let pt = x.child(id, "c:pt")
+        while pt != NONE {
+            let index = x.number(pt, "idx", 0).to_u64()
+            if index < limit {
+                column.pad(index + 1, docling.doc.EMPTY)
+                column.values[index] = doc.put(x.text(x.child(pt, "c:v")))
+            }
+            pt = x.same(pt)
+        }
+        columns.push(column)
+    }
+    fill_levels(mut columns)
+    columns
+}

@@ -1,0 +1,109 @@
+/// One chapter: its text, and links in it that go to other chapters.
+namespace docling.epub
+
+/// Add the body of a chapter to the page. Return false if it can't be decoded.
+priv fn add_chapter(mut page: std.bytes.Bytes, raw: [u8]) -> bool {
+    let wide = std.bytes.Bytes.new()
+    let text = raw
+    if raw.len() >= 2 && ((raw[0] == 0xFF && raw[1] == 0xFE) || (raw[0] == 0xFE && raw[1] == 0xFF)) {
+        if !docling.html.push_utf16(mut wide, raw[2..], raw[0] == 0xFE) { return false }
+        text = wide.view_of()
+    } else if (try std.bytes.validate_utf8(raw)) is .Err(_) {
+        return false
+    }
+    page.push_byte('\n')
+    push_with_links(mut page, body_of(text))
+    true
+}
+
+/// What is between `<body>` and `</body>`, or everything if they are missing.
+priv fn body_of(s: [u8]) -> [u8] {
+    let from = find_tag(s, 0, "<body")
+    if from == s.len() { return s }
+    let open = s.find_byte(from, s.len(), '>')
+    if open == s.len() { return s }
+    let end = find_tag(s, open + 1, "</body>")
+    if end == s.len() { s } else { s[open + 1..end] }
+}
+
+/// The next `tag`, which is in small letters, without regard to case, or the length.
+priv fn find_tag(s: [u8], from: u64, tag: [u8]) -> u64 {
+    let i = s.find_byte(from, s.len(), '<')
+    while i + tag.len() <= s.len() {
+        let k: u64 = 1
+        while k < tag.len() && std.text.ascii_lower(s[i + k]) == tag[k] { k += 1 }
+        if k == tag.len() { return i }
+        i = s.find_byte(i + 1, s.len(), '<')
+    }
+    s.len()
+}
+
+/// Append HTML, with links like `notes.xhtml#n1` cut down to `#n1`, because all chapters are on one page.
+priv fn push_with_links(mut out: std.bytes.Bytes, s: [u8]) {
+    let done: u64 = 0
+    let i = s.find_byte(0, s.len(), '<')
+    while i < s.len() {
+        let end = tag_end(s, i)
+        if end == 0 {
+            i = s.find_byte(i + 1, s.len(), '<')
+            continue
+        }
+        let k = docling.text.find(s[0..end], i, "href=")
+        while k < end {
+            let (from, hash) = chapter_link(s[0..end], k + 5)
+            if hash > 0 {
+                out.push_bytes(s[done..from])
+                done = hash
+                // Go on after the closing quote.
+                k = docling.text.find(s[0..end], s.find_byte(hash, end, s[from - 1]) + 1, "href=")
+            } else {
+                k = docling.text.find(s[0..end], k + 5, "href=")
+            }
+        }
+        i = s.find_byte(end, s.len(), '<')
+    }
+    out.push_bytes(s[done..])
+}
+
+/// The end of the start tag at `at`, or 0 if none is there. A quoted value may have a `>` in it.
+priv fn tag_end(s: [u8], at: u64) -> u64 {
+    let i = at + 1
+    if i >= s.len() || (s[i] | 32) < 'a' || (s[i] | 32) > 'z' { return 0 }
+    while i < s.len() {
+        let c = s[i]
+        if c == '>' { return i + 1 }
+        if c == '<' { return 0 }
+        i += 1
+        if c == '"' || c == '\'' {
+            while i < s.len() && s[i] != c {
+                if s[i] == '<' { return 0 }
+                i += 1
+            }
+            i += 1
+        }
+    }
+    0
+}
+
+/// For the attribute value that starts with a quote at `at`: where its text starts, and where the `#` is
+/// if it goes to a place in another chapter, else 0.
+priv fn chapter_link(s: [u8], at: u64) -> (u64, u64) {
+    if at >= s.len() || (s[at] != '"' && s[at] != '\'') { return (0, 0) }
+    let from = at + 1
+    let end = s.find_byte(from, s.len(), s[at])
+    if end == s.len() { return (0, 0) }
+    let v = s[from..end]
+    if v.starts_with("//") { return (0, 0) }
+    let i: u64 = 0
+    while i < v.len() && docling.unicode.is_word(docling.text.char_at(v, i)) { i += docling.text.char_len(v, i) }
+    if i > 0 && i < v.len() && v[i] == ':' { return (0, 0) }
+    let hash = v.len()
+    while hash > 0 {
+        hash -= 1
+        if v[hash] != '#' { continue }
+        for ext in [".xhtml", ".xht", ".html", ".htm"] {
+            if v[0..hash].ends_with(ext) { return (from, from + hash) }
+        }
+    }
+    (0, 0)
+}

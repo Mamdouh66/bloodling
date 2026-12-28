@@ -1,0 +1,155 @@
+/// Whitespace and typographic characters in UTF-8 bytes, without decoding.
+namespace docling.text
+
+/// Length in bytes of the whitespace character at `i`, or 0 if there is none. This is `str.isspace`,
+/// which is also what `\s` matches.
+@inline
+pub fn space_len(s: [u8], i: u64) -> u64 {
+    if i >= s.len() { return 0 }
+    let c = s[i]
+    if c < 0x80 {
+        return if c == ' ' || (c >= 9 && c <= 13) || (c >= 28 && c <= 31) { 1 } else { 0 }
+    }
+    wide_space_len(s, i)
+}
+
+priv fn wide_space_len(s: [u8], i: u64) -> u64 {
+    let c = s[i]
+    if c == 0xC2 && i + 1 < s.len() {
+        return if s[i + 1] == 0x85 || s[i + 1] == 0xA0 { 2 } else { 0 }
+    }
+    if (c < 0xE1 || c > 0xE3) || i + 2 >= s.len() { return 0 }
+    let b = s[i + 1]
+    let d = s[i + 2]
+    let hit = match c {
+        0xE1 => b == 0x9A && d == 0x80,
+        0xE2 => (b == 0x80 && (d <= 0x8A || d == 0xA8 || d == 0xA9 || d == 0xAF)) || (b == 0x81 && d == 0x9F),
+        _ => b == 0x80 && d == 0x80,
+    }
+    if hit { 3 } else { 0 }
+}
+
+/// Length in bytes of the whitespace character that ends `s`, or 0.
+@inline
+pub fn space_len_end(s: [u8]) -> u64 {
+    let n = s.len()
+    if n == 0 { return 0 }
+    let c = s[n - 1]
+    if c < 0x80 { return space_len(s, n - 1) }
+    if n >= 2 && s[n - 2] == 0xC2 { return space_len(s, n - 2) }
+    if n >= 3 { return if space_len(s, n - 3) == 3 { 3 } else { 0 } }
+    0
+}
+
+/// `str.lstrip()`.
+pub fn trim_start(s: [u8]) -> [u8] {
+    let i: u64 = 0
+    while i < s.len() {
+        let k = space_len(s, i)
+        if k == 0 { break }
+        i += k
+    }
+    s[i..]
+}
+
+/// `str.rstrip()`.
+pub fn trim_end(s: [u8]) -> [u8] {
+    let n = s.len()
+    while n > 0 {
+        let k = space_len_end(s[0..n])
+        if k == 0 { break }
+        n -= k
+    }
+    s[0..n]
+}
+
+/// `str.strip()`.
+pub fn trim(s: [u8]) -> [u8] { trim_end(trim_start(s)) }
+
+/// Whether `s` is empty or only whitespace.
+pub fn is_blank(s: [u8]) -> bool { trim_start(s).len() == 0 }
+
+/// Append `s` with each run of whitespace replaced by one space: `re.sub(r"\s+", " ", s)`.
+pub fn push_collapsed(mut out: std.bytes.Bytes, s: [u8]) {
+    let n = s.len()
+    let from: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        let c = s[i]
+        if c > ' ' && c < 0x80 { i += 1; continue }
+        let k = space_len(s, i)
+        if k == 0 { i += 1; continue }
+        if c == ' ' && space_len(s, i + 1) == 0 { i += 1; continue }
+        out.push_bytes(s[from..i])
+        out.push_byte(' ')
+        i += k
+        while true {
+            let more = space_len(s, i)
+            if more == 0 { break }
+            i += more
+        }
+        from = i
+    }
+    out.push_bytes(s[from..n])
+}
+
+/// The replacement upstream's `_clean_unicode` makes for the character at `i`: its length and
+/// the new text, or a length of 0.
+@inline
+priv fn clean_at(s: [u8], i: u64) -> (u64, view str) {
+    let c = s[i]
+    if c == 0xC2 {
+        if i + 1 < s.len() {
+            if s[i + 1] == 0xA0 { return (2, " ") }
+            if s[i + 1] == 0xAD { return (2, "") }
+        }
+        return (0, "")
+    }
+    if i + 2 >= s.len() { return (0, "") }
+    let b = s[i + 1]
+    let d = s[i + 2]
+    if c == 0xEF { return if b == 0xBB && d == 0xBF { (3, "") } else { (0, "") } }
+    if c != 0xE2 { return (0, "") }
+    if b == 0x81 { return if d == 0xA0 { (3, "") } else { (0, "") } }
+    if b != 0x80 { return (0, "") }
+    match d {
+        0x8B | 0x8C | 0x8D => (3, ""),
+        0x90 | 0x91 | 0x92 | 0x93 | 0x94 | 0x95 => (3, "-"),
+        0x98 | 0x99 => (3, "'"),
+        0x9C | 0x9D => (3, "\""),
+        0xA6 => (3, "..."),
+        0xAF => (3, " "),
+        _ => (0, ""),
+    }
+}
+
+/// Where the first character that `push_clean` would change starts, or `s.len()`.
+pub fn find_unclean(s: [u8]) -> u64 {
+    let i: u64 = 0
+    let n = s.len()
+    while i < n {
+        i = s.find_non_ascii(i, n)
+        while i < n && s[i] >= 0x80 {
+            let c = s[i]
+            if c == 0xC2 || c == 0xE2 || c == 0xEF {
+                let (k, _) = clean_at(s, i)
+                if k > 0 { return i }
+            }
+            i += 1
+        }
+    }
+    n
+}
+
+/// Append `s` with typographic characters replaced by plain ones, like upstream's `_clean_unicode`.
+pub fn push_clean(mut out: std.bytes.Bytes, s: [u8]) {
+    let from: u64 = 0
+    while from < s.len() {
+        let at = from + find_unclean(s[from..])
+        out.push_bytes(s[from..at])
+        if at == s.len() { return }
+        let (k, text) = clean_at(s, at)
+        out.push_str(text)
+        from = at + k
+    }
+}

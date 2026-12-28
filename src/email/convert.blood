@@ -1,0 +1,611 @@
+/// Email (`.eml` and Outlook `.msg`) to `docling.doc.Doc`, porting `docling/backend/email_backend.py`.
+namespace docling.email
+
+@derive(Copy)
+pub struct Options {
+    pub list_attachments: bool = false
+    pub parse_calendar_invitations: bool = true
+}
+
+priv struct BodyParagraph {
+    pub text: std.bytes.Bytes
+    pub layer: docling.doc.Layer
+}
+
+priv const MAILPARSER_BODY_DELIMITER: str = "\n--- mail_boundary ---\n"
+
+/// Convert an email file with default options.
+pub fn convert(data: [u8], info: docling.Info) -> docling.doc.Doc fails { docling.Error } {
+    convert_with(data, info, Options {})?
+}
+
+/// Convert an email file with explicit options.
+pub fn convert_with(data: [u8], info: docling.Info, opts: Options) -> docling.doc.Doc fails { docling.Error } {
+    // Upstream goes by the content, not by the name.
+    let (parsed, sender) = if is_msg(data) { parse_msg(data)? } else { (parse_eml(data)?, std.bytes.Bytes.new()) }
+    let fname = if info.filename.len() > 0 { info.filename.clone() } else { "file.eml" }
+    let stem = info.stem()
+    let doc_name = if stem.len() > 0 { stem } else { "file" }
+    let doc = docling.doc.Doc.new(doc_name)
+    doc.origin = .Some(docling.doc.Origin {
+        mime: "message/rfc822",
+        hash: 0,
+        filename: fname,
+    })
+
+    let subject = header_safe(parsed.subject.view_of())
+    let from_text = if parsed.from.len() > 0 { format_addresses(parsed.from) } else { sender }
+    let to_text = format_addresses(parsed.to)
+    let cc_text = format_addresses(parsed.cc)
+    let date_text = match parsed.date {
+        .Some(d) => make_bytes(d.view_of()),
+        .None => std.bytes.Bytes.new(),
+    }
+
+    let calendar_parts: Vec<Vec<docling.calendar.Component>> = []
+    if opts.parse_calendar_invitations {
+        for ci in 0..parsed.calendar_raws.len() {
+            let text_res = try docling.calendar.read_calendar_text(
+                parsed.calendar_raws[ci].data.view_of(),
+                parsed.calendar_raws[ci].charset.view_of(),
+            )
+            if text_res is .Ok(cal_text) {
+                let comps = docling.calendar.parse_components(cal_text.view_of())
+                if docling.calendar.holds_calendar(comps) {
+                    calendar_parts.push(comps)
+                }
+            }
+        }
+    }
+
+    let (shown_parts, calendars) = merge_calendar_parts(calendar_parts)
+    let body_paragraphs = get_body_paragraphs(parsed, shown_parts)?
+
+    if subject.len() > 0 {
+        let sp = doc.put(subject.view_of())
+        let _ = doc.add(docling.doc.Node {
+            kind: .Text,
+            label: .Title,
+            layer: .Body,
+            text: sp,
+            orig: sp,
+        }, docling.doc.BODY)
+    }
+    if from_text.len() > 0 {
+        add_header_line(mut doc, "From: ", from_text.view_of())
+    }
+    if to_text.len() > 0 {
+        add_header_line(mut doc, "To: ", to_text.view_of())
+    }
+    if cc_text.len() > 0 {
+        add_header_line(mut doc, "Cc: ", cc_text.view_of())
+    }
+    if date_text.len() > 0 {
+        add_header_line(mut doc, "Date: ", date_text.view_of())
+    }
+    for pi in 0..body_paragraphs.len() {
+        let sp = doc.put(body_paragraphs[pi].text.view_of())
+        let _ = doc.add(docling.doc.Node {
+            kind: .Text,
+            label: .Text,
+            layer: body_paragraphs[pi].layer,
+            text: sp,
+            orig: sp,
+        }, docling.doc.BODY)
+    }
+
+    if calendars.len() > 0 {
+        // Build whitespace-normalized body text across ContentLayer.BODY paragraphs
+        let body_joined = std.bytes.Bytes.new()
+        for pi in 0..body_paragraphs.len() {
+            if body_paragraphs[pi].layer == .Body {
+                if body_joined.len() > 0 { body_joined.push_byte(' ') }
+                body_joined.push_bytes(body_paragraphs[pi].text.view_of())
+            }
+        }
+        let body_norm = collapse_ws(body_joined.view_of())
+        let h_sp = doc.put("Calendar")
+        let _ = doc.add(docling.doc.Node {
+            kind: .Text,
+            label: .SectionHeader,
+            layer: .Body,
+            level: 2,
+            text: h_sp,
+            orig: h_sp,
+        }, docling.doc.BODY)
+        let filtered = without_repeated_descriptions(calendars, body_norm.view_of())
+        docling.calendar.add_calendar_components(mut doc, filtered, docling.doc.BODY, 3, false)
+    }
+
+    if opts.list_attachments && parsed.attachments.len() > 0 {
+        let h_sp = doc.put("Attachments")
+        let _ = doc.add(docling.doc.Node {
+            kind: .Text,
+            label: .SectionHeader,
+            layer: .Body,
+            level: 2,
+            text: h_sp,
+            orig: h_sp,
+        }, docling.doc.BODY)
+        let grp = doc.group(.List, "attachments", docling.doc.BODY)
+        for ai in 0..parsed.attachments.len() {
+            let lbl = format_attachment_label(parsed.attachments[ai], ai)
+            let sp = doc.put(lbl.view_of())
+            let _ = doc.add(docling.doc.Node {
+                kind: .Text,
+                label: .ListItem,
+                layer: .Body,
+                text: sp,
+                orig: sp,
+            }, grp)
+        }
+    }
+
+    doc
+}
+
+/// The signature of a compound file.
+priv fn is_msg(data: [u8]) -> bool {
+    data.len() >= 8
+        && data[0] == 0xD0 && data[1] == 0xCF && data[2] == 0x11 && data[3] == 0xE0
+        && data[4] == 0xA1 && data[5] == 0xB1 && data[6] == 0x1A && data[7] == 0xE1
+}
+
+priv fn add_header_line(mut doc: docling.doc.Doc, prefix: str, value: [u8]) {
+    let b = std.bytes.Bytes.with_capacity(prefix.len() + value.len())
+    b.push_str(prefix)
+    b.push_bytes(value)
+    let sp = doc.put(b.view_of())
+    let _ = doc.add(docling.doc.Node {
+        kind: .Text,
+        label: .Text,
+        layer: .Body,
+        text: sp,
+        orig: sp,
+    }, docling.doc.BODY)
+}
+
+priv fn format_addresses(addrs: [Address]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    for i in 0..addrs.len() {
+        if i > 0 { out.push_str(", ") }
+        let decoded_name = decode_rfc2047(addrs[i].name.view_of())
+        let safe_name = header_safe(decoded_name.view_of())
+        if safe_name.len() > 0 {
+            let quoted = quote_display_name(safe_name.view_of())
+            out.push_bytes(quoted.view_of())
+            out.push_str(" <")
+            out.push_bytes(addrs[i].addr.view_of())
+            out.push_byte('>')
+        } else {
+            out.push_bytes(addrs[i].addr.view_of())
+        }
+    }
+    out
+}
+
+priv fn format_attachment_label(att: AttachmentMeta, index: u64) -> std.bytes.Bytes {
+    let fname = header_safe(att.filename.view_of())
+    let out = std.bytes.Bytes.new()
+    if fname.len() > 0 {
+        out.push_bytes(fname.view_of())
+    } else {
+        out.push_str("attachment-${index + 1}")
+    }
+    let ct = header_safe(att.content_type.view_of())
+    if ct.len() > 0 {
+        out.push_str(" (")
+        out.push_bytes(ct.view_of())
+        out.push_byte(')')
+    }
+    out
+}
+
+/// Port of `EmailDocumentBackend._unflow` (RFC 3676 section 4.2).
+pub fn unflow(text: [u8], delsp: bool) -> std.bytes.Bytes {
+    let norm = normalize_line_endings(text)
+    let s = norm.view_of()
+    let lines: Vec<std.bytes.Bytes> = []
+    let pending = std.bytes.Bytes.new()
+    let has_pending = false
+    let pending_depth: u64 = 0
+
+    let pos: u64 = 0
+    let n = s.len()
+    while true {
+        let eol = s.find_byte(pos, n, '\n')
+        let line = s[pos..eol]
+        let depth: u64 = 0
+        while depth < line.len() && line[depth] == '>' { depth += 1 }
+        let stripped = line[depth..line.len()]
+        if stripped.len() > 0 && stripped[0] == ' ' {
+            stripped = stripped[1..stripped.len()]
+        }
+        let joins = has_pending
+            && depth == pending_depth
+            && stripped.len() > 0
+            && stripped != b"-- "
+        if has_pending && !joins {
+            lines.push(make_bytes(pending.view_of()))
+            pending.clear()
+            has_pending = false
+        }
+        let piece = std.bytes.Bytes.new()
+        if joins {
+            piece.push_bytes(stripped)
+        } else {
+            for _ in 0..depth { piece.push_byte('>') }
+            if depth > 0 { piece.push_byte(' ') }
+            piece.push_bytes(stripped)
+        }
+        let flowing = stripped.len() > 0 && stripped[stripped.len() - 1] == ' ' && stripped != b"-- "
+        if flowing {
+            let pv = piece.view_of()
+            let keep = if delsp && pv.len() > 0 { pv[0..pv.len() - 1] } else { pv }
+            pending.push_bytes(keep)
+            has_pending = true
+            pending_depth = depth
+        } else {
+            let full = std.bytes.Bytes.with_capacity(pending.len() + piece.len())
+            if has_pending {
+                full.push_bytes(pending.view_of())
+                pending.clear()
+                has_pending = false
+            }
+            full.push_bytes(piece.view_of())
+            lines.push(full)
+        }
+        if eol >= n { break }
+        pos = eol + 1
+    }
+    if has_pending {
+        lines.push(pending)
+    }
+
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..lines.len() {
+        if i > 0 { out.push_byte('\n') }
+        out.push_bytes(lines[i].view_of())
+    }
+    out
+}
+
+priv fn normalize_line_endings(s: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let n = s.len()
+    let i: u64 = 0
+    while i < n {
+        if s[i] == '\r' {
+            out.push_byte('\n')
+            if i + 1 < n && s[i + 1] == '\n' { i += 2 } else { i += 1 }
+        } else {
+            out.push_byte(s[i])
+            i += 1
+        }
+    }
+    out
+}
+
+/// Port of `EmailDocumentBackend._split_paragraphs`:
+/// normalizes `\r\n` and `\r` to `\n`, strips, and splits on `\n\s*\n+`.
+pub fn split_paragraphs(text: [u8]) -> Vec<std.bytes.Bytes> {
+    let norm = normalize_line_endings(text)
+    let s = py_strip(norm.view_of())
+    let out: Vec<std.bytes.Bytes> = []
+    if s.len() == 0 { return out }
+
+    let n = s.len()
+    let para_start: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        if s[i] == '\n' {
+            // Check if followed by \s*\n+
+            let j = i + 1
+            let saw_nl = false
+            let last_nl = j
+            while j < n {
+                if s[j] == '\n' {
+                    saw_nl = true
+                    j += 1
+                    last_nl = j
+                } else {
+                    let sp = py_space_len(s, j)
+                    if sp > 0 {
+                        j += sp
+                    } else {
+                        break
+                    }
+                }
+            }
+            if saw_nl {
+                let p = py_strip(s[para_start..i])
+                if p.len() > 0 { out.push(make_bytes(p)) }
+                para_start = last_nl
+                i = last_nl
+                continue
+            }
+        }
+        i += 1
+    }
+    let tail = py_strip(s[para_start..n])
+    if tail.len() > 0 { out.push(make_bytes(tail)) }
+    out
+}
+
+priv fn get_body_paragraphs(
+    parsed: ParsedEmail,
+    shown_parts: [Vec<docling.calendar.Component>],
+) -> Vec<BodyParagraph> fails { docling.Error } {
+    if parsed.text_plain.len() > 0 {
+        let paras: Vec<BodyParagraph> = []
+        for i in 0..parsed.text_plain.len() {
+            let raw_text = if parsed.text_plain[i].flowed {
+                unflow(parsed.text_plain[i].text.view_of(), parsed.text_plain[i].delsp)
+            } else {
+                make_bytes(parsed.text_plain[i].text.view_of())
+            }
+            let ps = split_paragraphs(raw_text.view_of())
+            for pi in 0..ps.len() {
+                paras.push(BodyParagraph { text: make_bytes(ps[pi].view_of()), layer: .Body })
+            }
+        }
+        if paras.len() > 0 { return paras }
+    }
+
+    if parsed.text_html.len() > 0 {
+        let paras: Vec<BodyParagraph> = []
+        for i in 0..parsed.text_html.len() {
+            let html_doc = docling.doc.Doc.new("email-body")
+            html_doc = docling.html.fill(
+                move html_doc,
+                parsed.text_html[i].view_of(),
+                docling.html.Options { title: false, furniture: false },
+            )?
+            // Export Body then Furniture separately with escaping disabled
+            let body_md = docling.markdown.write(
+                html_doc,
+                docling.markdown.Options { layers: docling.doc.Layer.Body.bit(), escape_html: false, escape_underscores: false },
+            )?
+            let bps = split_paragraphs(body_md.view_of())
+            for pi in 0..bps.len() {
+                paras.push(BodyParagraph { text: make_bytes(bps[pi].view_of()), layer: .Body })
+            }
+
+            let furn_md = docling.markdown.write(
+                html_doc,
+                docling.markdown.Options { layers: docling.doc.Layer.Furniture.bit(), escape_html: false, escape_underscores: false },
+            )?
+            let fps = split_paragraphs(furn_md.view_of())
+            for pi in 0..fps.len() {
+                paras.push(BodyParagraph { text: make_bytes(fps[pi].view_of()), layer: .Furniture })
+            }
+        }
+        if paras.len() > 0 { return paras }
+    }
+
+    // Fallback body
+    let fallback = get_fallback_body(parsed, shown_parts)
+    let fps = split_paragraphs(fallback.view_of())
+    let paras: Vec<BodyParagraph> = []
+    for pi in 0..fps.len() {
+        paras.push(BodyParagraph { text: make_bytes(fps[pi].view_of()), layer: .Body })
+    }
+    paras
+}
+
+priv fn get_fallback_body(
+    parsed: ParsedEmail,
+    shown_parts: [Vec<docling.calendar.Component>],
+) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    let count: u64 = 0
+    for i in 0..parsed.text_plain.len() {
+        if count > 0 { out.push_str(MAILPARSER_BODY_DELIMITER) }
+        out.push_bytes(parsed.text_plain[i].text.view_of())
+        count += 1
+    }
+    for i in 0..parsed.text_html.len() {
+        if count > 0 { out.push_str(MAILPARSER_BODY_DELIMITER) }
+        out.push_bytes(parsed.text_html[i].view_of())
+        count += 1
+    }
+    for i in 0..parsed.text_not_managed.len() {
+        let t = parsed.text_not_managed[i].view_of()
+        let skip = false
+        if shown_parts.len() > 0 {
+            let unfolded = docling.calendar.unfold_bytes(t)
+            let comps = docling.calendar.parse_components(unfolded.view_of())
+            for si in 0..shown_parts.len() {
+                if docling.calendar.comp_list_eq(comps, shown_parts[si]) {
+                    skip = true
+                    break
+                }
+            }
+        }
+        if !skip {
+            if count > 0 { out.push_str(MAILPARSER_BODY_DELIMITER) }
+            out.push_bytes(t)
+            count += 1
+        }
+    }
+    out
+}
+
+priv fn is_calendar_entry_name(name: [u8]) -> bool {
+    name == b"VEVENT" || name == b"VTODO" || name == b"VJOURNAL" || name == b"VFREEBUSY"
+}
+
+priv fn has_calendar_label(c: docling.calendar.Component) -> bool {
+    let keys: [view str; 4] = ["X-WR-CALNAME", "NAME", "X-WR-CALDESC", "DESCRIPTION"]
+    for i in 0..4 {
+        let k: [u8] = keys[i]
+        if py_strip(c.text(k)).len() > 0 { return true }
+    }
+    false
+}
+
+priv fn make_entry_key(entry: docling.calendar.Component) -> Option<std.bytes.Bytes> {
+    let uid = py_strip(entry.text("UID"))
+    if uid.len() == 0 { return .None }
+    let rec = py_strip(entry.text("RECURRENCE-ID"))
+    let seq = py_strip(entry.text("SEQUENCE"))
+    let key = std.bytes.Bytes.with_capacity(uid.len() + rec.len() + seq.len() + 2)
+    key.push_bytes(uid)
+    key.push_byte(0)
+    key.push_bytes(rec)
+    key.push_byte(0)
+    key.push_bytes(seq)
+    .Some(key)
+}
+
+priv fn is_new_entry(entry: docling.calendar.Component, mut seen: Vec<std.bytes.Bytes>) -> bool {
+    match make_entry_key(entry) {
+        .None => true,
+        .Some(k) => {
+            for i in 0..seen.len() {
+                if seen[i].view_of() == k.view_of() { return false }
+            }
+            seen.push(k)
+            true
+        },
+    }
+}
+
+priv fn new_components(
+    components: [docling.calendar.Component],
+    mut seen: Vec<std.bytes.Bytes>,
+) -> Vec<docling.calendar.Component> {
+    let kept: Vec<docling.calendar.Component> = []
+    for i in 0..components.len() {
+        let cname = components[i].name.view_of()
+        if cname == b"VCALENDAR" {
+            let has_any_entry = false
+            for ci in 0..components[i].components.len() {
+                if is_calendar_entry_name(components[i].components[ci].name.view_of()) {
+                    has_any_entry = true
+                    break
+                }
+            }
+            if !has_any_entry {
+                if has_calendar_label(components[i]) {
+                    kept.push(components[i].duplicate())
+                }
+                continue
+            }
+            let children: Vec<docling.calendar.Component> = []
+            let kept_entry = false
+            for ci in 0..components[i].components.len() {
+                let child_name = components[i].components[ci].name.view_of()
+                if !is_calendar_entry_name(child_name) {
+                    children.push(components[i].components[ci].duplicate())
+                } else if is_new_entry(components[i].components[ci], mut seen) {
+                    children.push(components[i].components[ci].duplicate())
+                    kept_entry = true
+                }
+            }
+            if kept_entry {
+                let props: Vec<docling.calendar.Property> = []
+                for pi in 0..components[i].properties.len() {
+                    props.push(components[i].properties[pi].duplicate())
+                }
+                kept.push(docling.calendar.Component {
+                    name: make_bytes(cname),
+                    properties: props,
+                    components: children,
+                })
+            }
+        } else if is_calendar_entry_name(cname) && is_new_entry(components[i], mut seen) {
+            kept.push(components[i].duplicate())
+        }
+    }
+    kept
+}
+
+priv fn merge_calendar_parts(
+    calendar_parts: [Vec<docling.calendar.Component>],
+) -> (Vec<Vec<docling.calendar.Component>>, Vec<docling.calendar.Component>) {
+    let seen: Vec<std.bytes.Bytes> = []
+    let shown_parts: Vec<Vec<docling.calendar.Component>> = []
+    let merged: Vec<docling.calendar.Component> = []
+    for i in 0..calendar_parts.len() {
+        let kept = new_components(calendar_parts[i], mut seen)
+        if kept.len() > 0 {
+            let copy_part: Vec<docling.calendar.Component> = []
+            for j in 0..calendar_parts[i].len() {
+                copy_part.push(calendar_parts[i][j].duplicate())
+            }
+            shown_parts.push(copy_part)
+            for j in 0..kept.len() {
+                merged.push(kept[j].duplicate())
+            }
+        }
+    }
+    (shown_parts, merged)
+}
+
+priv fn collapse_ws(s: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let n = s.len()
+    let i: u64 = 0
+    let need_space = false
+    while i < n {
+        let sp = py_space_len(s, i)
+        if sp > 0 {
+            if out.len() > 0 { need_space = true }
+            i += sp
+            continue
+        }
+        if need_space {
+            out.push_byte(' ')
+            need_space = false
+        }
+        out.push_byte(s[i])
+        i += 1
+    }
+    out
+}
+
+priv fn without_repeated_descriptions(
+    components: [docling.calendar.Component],
+    body_norm: [u8],
+) -> Vec<docling.calendar.Component> {
+    let out: Vec<docling.calendar.Component> = []
+    for i in 0..components.len() {
+        let cname = components[i].name.view_of()
+        if cname == b"VCALENDAR" {
+            let props: Vec<docling.calendar.Property> = []
+            for pi in 0..components[i].properties.len() {
+                props.push(components[i].properties[pi].duplicate())
+            }
+            let kids = without_repeated_descriptions(components[i].components, body_norm)
+            out.push(docling.calendar.Component {
+                name: make_bytes(cname),
+                properties: props,
+                components: kids,
+            })
+        } else if is_calendar_entry_name(cname) {
+            let props: Vec<docling.calendar.Property> = []
+            for pi in 0..components[i].properties.len() {
+                if components[i].properties[pi].name.view_of() == b"DESCRIPTION" {
+                    let norm_desc = collapse_ws(components[i].properties[pi].value_view())
+                    if docling.text.find(body_norm, 0, norm_desc.view_of()) < body_norm.len() {
+                        continue
+                    }
+                }
+                props.push(components[i].properties[pi].duplicate())
+            }
+            let kids: Vec<docling.calendar.Component> = []
+            for ki in 0..components[i].components.len() {
+                kids.push(components[i].components[ki].duplicate())
+            }
+            out.push(docling.calendar.Component {
+                name: make_bytes(cname),
+                properties: props,
+                components: kids,
+            })
+        } else {
+            out.push(components[i].duplicate())
+        }
+    }
+    out
+}

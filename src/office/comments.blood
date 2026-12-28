@@ -1,0 +1,30 @@
+// SPDX-FileCopyrightText: The Docling Contributors
+// SPDX-License-Identifier: MIT
+namespace docling.office
+
+pub fn comment_group(mut doc: docling.doc.Doc, name: str) -> u32 {
+    let group = doc.group(.CommentSection, name, docling.doc.BODY)
+    doc.set_layer(group, .Notes)
+    group
+}
+
+pub fn comment(mut doc: docling.doc.Doc, group: u32, target: u32, author: [u8], time: [u8], body: [u8]) {
+    let text = std.bytes.Bytes.new()
+    if author.len() != 0 || time.len() != 0 {
+        text.push_byte('[')
+        if author.len() != 0 {
+            text.push_str("author: ")
+            text.push_bytes(author)
+            if time.len() != 0 { text.push_str(", ") }
+        }
+        if time.len() != 0 {
+            text.push_str("time: ")
+            text.push_bytes(time)
+        }
+        text.push_str("]: ")
+    }
+    text.push_bytes(body)
+    let id = doc.text(.Text, text, group)
+    doc.set_layer(id, .Notes)
+    if target != docling.doc.NONE { doc.add_comment_ref(target, id, false, 0, 0) }
+}

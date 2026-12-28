@@ -1,0 +1,15 @@
+/// Development tool: write the HTML tree of each file, for `tests/compat/html_tree.py`.
+namespace docling.tools.htmltree
+
+pub fn main() fails { std.sys.IoError } {
+    provide { std.sys.Host } {
+        let out = std.bytes.Bytes.new()
+        for path in std.os.args() {
+            out.clear()
+            let data = std.sys.Fs.read(path)?
+            docling.html.dump_tree(mut out, data)
+            out.push_str("==END==\n")
+            std.sys.Stdio.write_out(out)?
+        }
+    }
+}

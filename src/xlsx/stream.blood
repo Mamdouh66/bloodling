@@ -1,0 +1,296 @@
+// SPDX-FileCopyrightText: 2010-2024 openpyxl
+// SPDX-License-Identifier: MIT
+/// The two large XML parts never become trees. Keep only active element
+/// names, the current cell and its decoded value. Byte searches use std SIMD.
+namespace docling.xlsx
+
+@derive(Copy, Eq)
+priv enum Kind { Sheet, Row, Cell, V, T, Inline, Shared, Strings, Phonetic, Merge, Drawing, Link, Other }
+
+@derive(Copy)
+priv struct Element {
+    priv kind: Kind = .Other
+    priv start: u64 = 0
+    priv end: u64 = 0
+}
+
+@derive(Copy)
+priv struct CellState {
+    priv point: Point = Point {}
+    priv kind: u8 = 'n'
+    priv style: u32 = 0
+    priv vm: u32 = 0
+    priv inline: bool = false
+}
+
+priv fn local_name(name: [u8]) -> [u8] {
+    let colon = name.find_byte(0, name.len(), ':')
+    if colon < name.len() { return name[colon+1..] }
+    name
+}
+
+@inline
+priv fn element(name: [u8]) -> Kind {
+    if name.len() == 1 {
+        return match name[0] { 'c' => .Cell, 'v' => .V, 't' => .T, _ => .Other, }
+    }
+    let n = local_name(name)
+    if n.len() == 1 {
+        return match n[0] { 'c' => .Cell, 'v' => .V, 't' => .T, _ => .Other, }
+    }
+    if std.bytes.eq(n, "row") { return .Row }
+    if std.bytes.eq(n, "si") { return .Shared }
+    if std.bytes.eq(n, "is") { return .Inline }
+    if std.bytes.eq(n, "rPh") { return .Phonetic }
+    if std.bytes.eq(n, "mergeCell") { return .Merge }
+    if std.bytes.eq(n, "drawing") { return .Drawing }
+    if std.bytes.eq(n, "hyperlink") { return .Link }
+    if std.bytes.eq(n, "worksheet") || std.bytes.eq(n, "macrosheet") { return .Sheet }
+    if std.bytes.eq(n, "sst") { return .Strings }
+    .Other
+}
+
+priv fn unescape(mut out: std.bytes.Bytes, s: [u8]) fails { docling.Error } {
+    let i: u64 = 0
+    while i < s.len() {
+        let end = s.find_byte2(i, s.len(), '&', '\r')
+        out.push_bytes(s[i..end])
+        if end == s.len() { break }
+        i = end + 1
+        if s[end] == '\r' {
+            out.push_byte('\n')
+            if i < s.len() && s[i] == '\n' { i += 1 }
+            continue
+        }
+        let semi = s.find_byte(i, s.len(), ';')
+        if semi == s.len() { fail bad() }
+        let name = s[i..semi]
+        if std.bytes.eq(name, "amp") { out.push_byte('&') }
+        else if std.bytes.eq(name, "lt") { out.push_byte('<') }
+        else if std.bytes.eq(name, "gt") { out.push_byte('>') }
+        else if std.bytes.eq(name, "apos") { out.push_byte('\'') }
+        else if std.bytes.eq(name, "quot") { out.push_byte('"') }
+        else if name.len() > 1 && name[0] == '#' {
+            let hex = name[1] == 'x'
+            let p: u64 = if hex { 2 } else { 1 }
+            let cp = std.bytes.parse_u64(name, if hex { 16 } else { 10 }, mut p) ?? 0
+            if p != name.len() || cp == 0 || cp > 0x10ffff || (cp >= 0xd800 && cp <= 0xdfff) { fail bad() }
+            let _ = out.push_scalar(cp.to_u32())
+        } else { fail bad() }
+        i = semi + 1
+    }
+}
+
+priv fn decoded(s: [u8]) -> str fails { docling.Error } {
+    let out = std.bytes.Bytes.new()
+    unescape(mut out, s)?
+    out.into_str() ?? ""
+}
+
+priv fn shared_text(mut doc: docling.doc.Doc, s: [u8]) -> docling.doc.Span {
+    let start = doc.pool.len()
+    let i: u64 = 0
+    while i < s.len() {
+        let end = s.find(i, s.len(), "x005F_")
+        doc.pool.push_bytes(s[i..end])
+        i = end + 6
+    }
+    span(doc.pool, start)
+}
+
+@inline
+priv fn space(c: u8) -> bool { c == ' ' || c == '\t' || c == '\r' || c == '\n' }
+
+@inline
+priv fn attributes(s: [u8], mut i: u64, tag: Kind, mut cell: CellState, mut sheet: Sheet) -> bool fails { docling.Error } {
+    let id = ""
+    let location = ""
+    let rect: Option<Rect> = .None
+    while i < s.len() {
+        let b = s[i]
+        if b == '>' || b == '/' { break }
+        if !space(b) { fail bad() }
+        i += 1
+        while i < s.len() && space(s[i]) { i += 1 }
+        if i == s.len() || s[i] == '/' || s[i] == '>' { break }
+        let start = i
+        while i < s.len() && !space(s[i]) && s[i] != '=' && s[i] != '>' { i += 1 }
+        if i == start { fail bad() }
+        let name = s[start..i]
+        while i < s.len() && space(s[i]) { i += 1 }
+        if i == s.len() || s[i] != '=' { fail bad() }
+        i += 1
+        while i < s.len() && space(s[i]) { i += 1 }
+        if i == s.len() || (s[i] != '"' && s[i] != '\'') { fail bad() }
+        let q = s[i]
+        let stop = s.find_byte(i+1, s.len(), q)
+        if stop == s.len() { fail bad() }
+        let value = s[i+1..stop]
+        i = stop + 1
+        if tag == .Cell {
+            if std.bytes.eq(name, "r") { cell.point = coordinate(value)? }
+            else if std.bytes.eq(name, "s") { cell.style = unsigned(value)? }
+            else if std.bytes.eq(name, "vm") { cell.vm = unsigned(value)? }
+            else if std.bytes.eq(name, "t") {
+                if value.len() == 1 { cell.kind = value[0] }
+                else if std.bytes.eq(value, "inlineStr") { cell.kind = 'i' }
+                else { cell.kind = 'x' }
+            }
+        } else if tag == .Row && std.bytes.eq(name, "r") {
+            let row = unsigned(value)?
+            if row == 0 || row > 1048576 { fail bad() }
+            cell.point.row = row - 1
+        } else if (tag == .Merge || tag == .Link) && std.bytes.eq(name, "ref") {
+            rect = .Some(range_ref(value)?)
+        } else if (tag == .Drawing || tag == .Link) && std.bytes.eq(local_name(name), "id") {
+            id = decoded(value)?
+        } else if tag == .Link && std.bytes.eq(name, "location") {
+            location = decoded(value)?
+        }
+    }
+    if tag == .Drawing { sheet.drawing = id.clone() }
+    if rect is .Some(r) {
+        if sheet.merges.len() + sheet.links.len() >= 200000 { fail .TooLarge { what: "XLSX ranges" } }
+        if tag == .Merge { sheet.merges.push(r) }
+        else { sheet.links.push(Hyperlink { rect: r, id, location }) }
+    }
+    let empty = i < s.len() && s[i] == '/'
+    if empty { i += 1 }
+    if i == s.len() || s[i] != '>' { fail bad() }
+    i += 1
+    empty
+}
+
+@inline
+priv fn store_cell(mut sheet: Sheet, mut doc: docling.doc.Doc, cell: CellState, buf: [u8], styles: [Style],
+    shared: [docling.doc.Span], mac: bool, mut budget: Budget, mut col: u32) fails { docling.Error } {
+    if cell.point.col >= 16384 || cell.point.row >= 1048576 { fail bad() }
+    col = cell.point.col + 1
+    if buf.len() == 0 && !(cell.kind == 'i' && cell.inline) { return }
+    if budget.cells == 0 || doc.pool.len() > 512 * 1024 * 1024 { fail .TooLarge { what: "XLSX values" } }
+    budget.cells -= 1
+    let value = cell_value(mut doc, buf, cell.kind, cell.style, styles, shared, mac)?
+    let vm = if cell.kind == 'e' { cell.vm } else { 0u32 }
+    let n = sheet.cells.len()
+    if n > 0 && !before(sheet.cells[n-1].point, cell.point) { sheet.sorted = false }
+    sheet.cells.push(Entry { point: cell.point, value, vm })
+}
+
+priv fn scan(s: [u8], mut doc: docling.doc.Doc, mut sheet: Sheet, styles: [Style],
+    mut shared: Vec<docling.doc.Span>, mac: bool, strings: bool, mut budget: Budget) fails { docling.Error } {
+    // The caller has decoded and validated the XML as UTF-8.
+    // A regular numeric or shared-string cell takes about 32 bytes of XML.
+    // Use the actual part size, never a worksheet's declared extent.
+    if s.len() >= 65536 {
+        if strings { shared.reserve(std.num.min(s.len() / 24, 1000000)) }
+        else {
+            let hint = std.num.min(s.len() / 32, std.num.min(budget.cells, 2000000))
+            sheet.cells.reserve(hint)
+            doc.pool.reserve(hint * 8)
+        }
+    }
+    let stack = [Element {}; 201]
+    let depth: u64 = 0
+    let opened = false
+    let in_value = false
+    let phonetic: u64 = 0
+    let row: u32 = 0
+    let col: u32 = 0
+    let cell = CellState {}
+    let buf = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < s.len() {
+        let start = s.find_byte(i, s.len(), '<')
+        let parent = stack[depth].kind
+        let collecting = in_value && phonetic == 0 &&
+            ((parent == .T && (strings || cell.kind == 'i')) || (parent == .V && !strings && cell.kind != 'i'))
+        if collecting && start > i { unescape(mut buf, s[i..start])? }
+        if start == s.len() { break }
+        i = start + 1
+        if i == s.len() { fail bad() }
+        if s[i] == '!' || s[i] == '?' {
+            if s[i..].starts_with("!--") {
+                i = s.find(i+3, s.len(), "-->")
+                if i == s.len() { fail bad() }
+                i += 3
+            } else if s[i..].starts_with("![CDATA[") {
+                let end = s.find(i+8, s.len(), "]]>")
+                if end == s.len() { fail bad() }
+                if collecting { buf.push_bytes(s[i+8..end]) }
+                i = end + 3
+            } else if s[i] == '?' {
+                i = s.find(i+1, s.len(), "?>")
+                if i == s.len() { fail bad() }
+                i += 2
+            } else { fail bad() }
+            continue
+        }
+        let closing = s[i] == '/'
+        if closing { i += 1 }
+        let name_start = i
+        while i < s.len() && !space(s[i]) && s[i] != '>' && s[i] != '/' { i += 1 }
+        if name_start == i || i == s.len() { fail bad() }
+        let name = s[name_start..i]
+        let kind = parent
+        if closing {
+            if depth == 0 || !std.bytes.eq(name, s[stack[depth].start..stack[depth].end]) { fail bad() }
+            while i < s.len() && space(s[i]) { i += 1 }
+            if i == s.len() || s[i] != '>' { fail bad() }
+            i += 1
+            depth -= 1
+        } else {
+            kind = element(name)
+            if depth == 0 {
+                if opened || (strings && kind != .Strings) || (!strings && kind != .Sheet) { fail bad() }
+                opened = true
+            }
+            if kind == .Row {
+                cell.point = Point { row }
+                col = 0
+            } else if (strings && kind == .Shared) || (!strings && kind == .Cell) {
+                if in_value { fail bad() }
+                in_value = true
+                buf.clear()
+                cell = CellState { point: Point { row: if row == 0 { 0 } else { row - 1 }, col } }
+            } else if kind == .Phonetic { phonetic += 1 }
+            else if kind == .Inline { cell.inline = true }
+            let name_end = i
+            let empty = if s[i] == '>' {
+                i += 1
+                false
+            } else { attributes(s, mut i, kind, mut cell, mut sheet)? }
+            if kind == .Row {
+                if cell.point.row >= 1048576 { fail bad() }
+                row = cell.point.row + 1
+            }
+            // The common <c ...><v>...</v></c> form can borrow its value and
+            // skip two stack frames. Escapes, formulas and rich text use the
+            // general path, which collects all text fragments in one buffer.
+            if !empty && kind == .Cell && !strings && name.len() == 1 && cell.kind != 'i' && s[i..].starts_with("<v>") {
+                let stop = s.find_byte3(i+3, s.len(), '<', '&', '\r')
+                if s[stop..].starts_with("</v></c>") {
+                    store_cell(mut sheet, mut doc, cell, s[i+3..stop], styles, shared, mac, mut budget, mut col)?
+                    i = stop + 8
+                    in_value = false
+                    continue
+                }
+            }
+            if !empty {
+                if depth >= docling.MAX_DEPTH.to_u64() { fail .TooLarge { what: "worksheet XML depth" } }
+                depth += 1
+                stack[depth] = Element { kind, start: name_start, end: name_end }
+                continue
+            }
+        }
+        if kind == .Phonetic { phonetic -= 1 }
+        if kind == .Shared && strings {
+            if shared.len() >= 5000000 { fail .TooLarge { what: "XLSX shared strings" } }
+            shared.push(shared_text(mut doc, buf))
+            in_value = false
+        } else if kind == .Cell && !strings {
+            in_value = false
+            store_cell(mut sheet, mut doc, cell, buf, styles, shared, mac, mut budget, mut col)?
+        }
+    }
+    if depth != 0 || !opened { fail bad() }
+}

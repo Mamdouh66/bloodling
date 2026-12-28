@@ -1,0 +1,72 @@
+namespace docling.chunk
+
+priv const VOCAB: str = "[UNK]\n[SEP]\n[MASK]\ncat\n##s\n##a\n##b\n##c\n##t\nc\nt\n##ta\n##r\na\n##x\n"
+
+test "WordPiece greedy match, whole-word fallback and literal special tokens" {
+    let t = tokenizer(VOCAB, true, "", "", 20)?
+    assert t.count_tokens("") == 0
+    assert t.count_tokens("Cats CAT caTs") == 5
+    assert t.count_tokens("catsss?") == 5
+    assert t.count_tokens("catsZ") == 1
+    assert t.count_tokens("cats[MASK]cat [SEP]") == 5
+    assert t.count_tokens("[mask]") == 3
+    assert t.count_tokens("ca\x00ts") == 2
+    assert t.count_tokens("cats\tcats\ncats\r") == 6
+    assert t.count_tokens("cats.cats") == 5
+    assert t.count_tokens("tar") == 3
+}
+
+test "WordPiece model limit excludes the post-processor unless the budget is explicit" {
+    let cfg = "{\"model_max_length\":512}"
+    let sentence = "{\"max_seq_length\":256}"
+    assert tokenizer(VOCAB, true, cfg, sentence, 0)?.max_tokens == 254
+    assert tokenizer(VOCAB, true, cfg, "", 0)?.max_tokens == 510
+    assert tokenizer(VOCAB, true, cfg, sentence, 32)?.max_tokens == 32
+    assert (try tokenizer(VOCAB, true, "", "", 0)) is .Err(_)
+    assert (try tokenizer("{\"model\":{\"type\":\"Unigram\"}}", false, "", "", 32)) is .Err(_)
+    assert (try tokenizer("{}", false, "", "", 32)) is .Err(_)
+    assert (try tokenizer("not json", false, "", "", 32)) is .Err(_)
+}
+
+test "BERT normalizes accents, controls, punctuation and CJK before counting" {
+    let t = tokenizer(VOCAB, true, "", "", 20)?
+    assert t.count_tokens("Cáts cáts") == 4
+    assert t.count_tokens("ca\u{200D}ts") == 2
+    assert t.count_tokens("cat`cat") == 3
+    assert t.count_tokens("cat中cat") == 3
+    assert t.count_tokens("cat𫠲cat") == 1
+    assert t.count_tokens("cats🐈cat") == 1
+}
+
+test "WordPiece JSON selects normalization, registered tokens, post-processing and word limit" {
+    let data = """
+        {"version":"1.0",
+         "added_tokens":[{"id":9,"content":"[TAG]","normalized":false,"special":true,"single_word":false,"lstrip":false,"rstrip":false}],
+         "model":{"type":"WordPiece","vocab":{"[UNK]":0,"cat":1,"##s":2,"##x":3},"unk_token":"[UNK]",
+                  "continuing_subword_prefix":"##","max_input_chars_per_word":4},
+         "normalizer":{"type":"BertNormalizer","clean_text":true,"handle_chinese_chars":false,"lowercase":false,"strip_accents":true},
+         "pre_tokenizer":{"type":"BertPreTokenizer"},
+         "post_processor":{"type":"TemplateProcessing","single":[{"Sequence":{"id":"A"}},{"SpecialToken":{"id":"[TAG]"}}],
+                           "special_tokens":{"[TAG]":{"ids":[9]}}}}
+        """
+    let cfg = "{\"model_max_length\":16}"
+    let t = tokenizer(data, false, cfg, "", 0)?
+    assert t.max_tokens == 15
+    assert t.count_tokens("cats") == 2
+    assert t.count_tokens("Cats") == 1
+    assert t.count_tokens("catsx") == 1
+    assert t.count_tokens("cáts[TAG]cat") == 4
+    assert t.count_tokens("cat中cat") == 1
+    assert (try tokenizer(data, false, "{\"do_lower_case\":true}", "", 20)) is .Err(_)
+    assert (try tokenizer(data, false, "{\"never_split\":[\"x\"]}", "", 20)) is .Err(_)
+}
+
+test "Invalid WordPiece files and unsupported pipelines return errors" {
+    for s in ["", "[]", "{\"model\":{\"type\":\"Unigram\"}}", "{\"model\":{\"type\":\"BPE\"}}",
+        "{\"version\":\"9.9\"}", "{\"pre_tokenizer\":{\"type\":\"ByteLevel\"}}"] {
+        assert (try tokenizer(s, false, "", "", 40)) is .Err(_)
+    }
+    assert (try tokenizer("a\nb", true, "", "", 40)) is .Err(_)
+    assert (try tokenizer(VOCAB, true, "{\"split_special_tokens\":true}", "", 40)) is .Err(_)
+    assert (try tokenizer(VOCAB, true, "{\"model_max_length\":2}", "", 0)) is .Err(_)
+}

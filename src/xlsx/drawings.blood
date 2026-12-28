@@ -1,0 +1,76 @@
+// SPDX-FileCopyrightText: The Docling Contributors
+// SPDX-License-Identifier: MIT
+namespace docling.xlsx
+
+priv fn integer(s: [u8]) -> u32 {
+    unsigned(s.trim_ascii()) ?? 0
+}
+
+priv fn anchor(x: docling.office.Part, node: u32, page: Page) -> docling.doc.Prov {
+    let from = x.child(node, "xdr:from")
+    let to = x.child(node, "xdr:to")
+    if from == NONE { return docling.doc.Prov { page: page.no, l: 0.0, t: 0.0, r: 0.0, b: 0.0 } }
+    if to == NONE { to = from }
+    docling.doc.Prov {
+        page: page.no,
+        l: integer(x.text(x.child(from, "xdr:col"))).to_f64(),
+        t: integer(x.text(x.child(from, "xdr:row"))).to_f64(),
+        r: integer(x.text(x.child(to, "xdr:col"))).to_f64() + 1.0,
+        b: integer(x.text(x.child(to, "xdr:row"))).to_f64() + 1.0
+    }
+}
+
+priv fn picture(mut zip: docling.zip.Zip, path: str, mut doc: docling.doc.Doc, parent: u32,
+    layer: docling.doc.Layer, bbox: docling.doc.Prov, required: bool) -> u32 fails { docling.Error } {
+    if !path.is_empty() {
+        if zip.read(path)? is .Some(data) {
+            if docling.image.size(data) is .Some(size) {
+                let (w, h) = size
+                let id = doc.picture(parent)
+                doc.set_layer(id, layer)
+                doc.add_prov(id, bbox)
+                doc.set_image(id, move data, "image/png", w.to_f64(), h.to_f64(), docling.image.DPI)
+                return id
+            }
+        }
+    }
+    if !required { return NONE }
+    let id = doc.picture(parent)
+    doc.set_layer(id, layer)
+    doc.add_prov(id, bbox)
+    id
+}
+
+priv fn drawings(mut zip: docling.zip.Zip, path: str, mut doc: docling.doc.Doc, page: Page,
+    sheets: [Sheet], active: u32, parse_charts: bool) fails { docling.Error } {
+    if path.is_empty() { return }
+    let x = docling.office.read(mut zip, path)?
+    let rels = docling.office.relations(mut zip, path)?
+    // openpyxl returns all pictures first, grouping each kind of anchor.
+    for pass in 0..2 {
+        let charts = pass == 1
+        if charts && !parse_charts { break }
+        for position in 0..3 {
+            let tag = if position == 0 { "xdr:absoluteAnchor" } else if position == 1 { "xdr:oneCellAnchor" } else { "xdr:twoCellAnchor" }
+            let node = x.child(0, tag)
+            while node != NONE {
+                let bbox = anchor(x, node, page)
+                if charts {
+                    let item = x.find(x.child(node, "xdr:graphicFrame"), "c:chart")
+                    let target = rels.target(x.attr(item, "r:id")).to_owned()
+                    if !target.is_empty() {
+                        let part = docling.office.read(mut zip, target)?
+                        chart(mut doc, part, page, bbox, sheets, active)?
+                    }
+                } else {
+                    let blip = x.find(x.find(node, "xdr:pic"), "a:blip")
+                    let target = rels.target(x.attr(blip, "r:embed")).to_owned()
+                    if !target.is_empty() {
+                        let _ = picture(mut zip, target, mut doc, page.parent, page.layer, bbox, false)?
+                    }
+                }
+                node = x.same(node)
+            }
+        }
+    }
+}

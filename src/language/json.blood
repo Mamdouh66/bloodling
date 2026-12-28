@@ -1,0 +1,122 @@
+/// Whether a text is JSON for Python's `json.loads`, which also takes `NaN` and `Infinity`.
+namespace docling.language
+
+fn is_json(t: [u8]) -> bool {
+    // One entry for each open bracket.
+    let open: Vec<u8> = []
+    let i = blank(t, 0)
+    while true {
+        // A value.
+        if i >= t.len() { return false }
+        let c = t[i]
+        if c == '{' {
+            i = blank(t, i + 1)
+            if i < t.len() && t[i] == '}' {
+                i += 1
+            } else {
+                open.push('}')
+                i = key(t, i)
+                continue
+            }
+        } else if c == '[' {
+            i = blank(t, i + 1)
+            if i < t.len() && t[i] == ']' {
+                i += 1
+            } else {
+                open.push(']')
+                continue
+            }
+        } else if c == '"' {
+            i = quoted(t, i)
+        } else {
+            i = scalar(t, i)
+        }
+        // What follows it.
+        while true {
+            i = blank(t, i)
+            if open.len() == 0 { return i == t.len() }
+            if i >= t.len() { return false }
+            let close = open[open.len() - 1]
+            if t[i] == close {
+                open.truncate(open.len() - 1)
+                i += 1
+            } else if t[i] == ',' {
+                i = blank(t, i + 1)
+                if close == '}' { i = key(t, i) }
+                break
+            } else {
+                return false
+            }
+        }
+    }
+    false
+}
+
+/// An impossible position: every reader takes it for the end of the text.
+priv const BAD: u64 = 0x7FFF_FFFF_FFFF_FFFF
+
+priv fn blank(t: [u8], at: u64) -> u64 {
+    let i = at
+    while i < t.len() && (t[i] == 32 || t[i] == 9 || t[i] == 10 || t[i] == 13) { i += 1 }
+    i
+}
+
+/// `"key":` and the space behind it.
+priv fn key(t: [u8], at: u64) -> u64 {
+    if at >= t.len() || t[at] != '"' { return BAD }
+    let i = blank(t, quoted(t, at))
+    if i >= t.len() || t[i] != ':' { return BAD }
+    blank(t, i + 1)
+}
+
+priv fn quoted(t: [u8], at: u64) -> u64 {
+    let i = at + 1
+    while i < t.len() {
+        let c = t[i]
+        if c == '"' { return i + 1 }
+        if c < 32 { return BAD }
+        if c == '\\' {
+            i += 1
+            if i >= t.len() { return BAD }
+            let e = t[i]
+            if e == 'u' {
+                for k in 1u64..5u64 {
+                    if i + k >= t.len() || !is_hex(t[i + k]) { return BAD }
+                }
+                i += 4
+            } else if !(e == '"' || e == '\\' || e == '/' || e == 'b' || e == 'f' || e == 'n' || e == 'r' || e == 't') {
+                return BAD
+            }
+        }
+        i += 1
+    }
+    BAD
+}
+
+priv fn is_hex(c: u8) -> bool { (c >= '0' && c <= '9') || ((c | 32) >= 'a' && (c | 32) <= 'f') }
+
+priv fn digits(t: [u8], at: u64) -> u64 {
+    let i = at
+    while i < t.len() && t[i] >= '0' && t[i] <= '9' { i += 1 }
+    i
+}
+
+priv fn scalar(t: [u8], at: u64) -> u64 {
+    for name in ["true", "false", "null", "NaN", "Infinity", "-Infinity"] {
+        if exact(t, at, name) { return at + name.len() }
+    }
+    let i = if t[at] == '-' { at + 1 } else { at }
+    let e = digits(t, i)
+    if e == i { return BAD }
+    if t[i] == '0' { e = i + 1 }
+    if e < t.len() && t[e] == '.' {
+        let f = digits(t, e + 1)
+        if f > e + 1 { e = f }
+    }
+    if e < t.len() && (t[e] | 32) == 'e' {
+        let x = if e + 1 < t.len() && (t[e + 1] == '+' || t[e + 1] == '-') { e + 2 } else { e + 1 }
+        let f = digits(t, x)
+        if f > x { e = f }
+    }
+    e
+}

@@ -1,0 +1,252 @@
+/// Paragraphs, which go on until something else starts, and the tables that can cut them short.
+namespace docling.md
+
+/// Whether a line under a paragraph makes it a heading.
+priv fn is_underline(line: [u8]) -> bool {
+    let i = indent_of(line)
+    if i == line.len() || (line[i] != '=' && line[i] != '-') { return false }
+    let mark = line[i]
+    while i < line.len() && line[i] == mark { i += 1 }
+    docling.text.is_blank(line[i..])
+}
+
+/// Whether the current line ends a paragraph, leaving tables aside. `lazy` means that the line does not
+/// have the marks of the open blocks, so the paragraph would have to reach out of them.
+priv fn breaks(mut s: Lines, buf: [u8], lazy: bool) -> bool {
+    let at = content(mut s, buf)
+    if at == NOPE { return false }
+    let line = buf[at..s.end]
+    let i = indent_of(line)
+    let c = if i < line.len() { line[i] } else { '\n' }
+    match c {
+        '`' | '~' => return fence(line).b > 0,
+        '#' => return heading_text(line).a > 0,
+        '>' => return quote_starts(mut s, buf),
+        '<' => { let k = html_kind(line); return k > 0 && k < 7 },
+        ' ' | '\t' | '\n' => return is_blank_line(line),
+        _ => {},
+    }
+    if c != '-' && c != '*' && c != '+' && c != '_' && !(c >= '0' && c <= '9') && c < 0x80 { return false }
+    let m = marker(line)
+    if m.b > 0 {
+        if lazy { return true }
+        let one = m.b - m.a == 1 || (m.b - m.a == 2 && c == '1')
+        if one && !docling.text.is_blank(line[m.b.to_u64()..]) { return true }
+    }
+    if c != '-' && c != '*' && c != '_' { return false }
+    is_rule(line) && (lazy || !is_underline(line))
+}
+
+/// `breaks`, or the start of a table.
+priv fn breaks_or_table(mut s: Lines, mut t: Tree, buf: [u8], lazy: bool) -> bool {
+    if breaks(mut s, buf, lazy) { return true }
+    if table_starts(mut s, mut t, buf) {
+        s.pos = s.anchor
+        return true
+    }
+    false
+}
+
+/// Read a paragraph, or the heading that an underline makes of it.
+priv fn paragraph(mut s: Lines, mut t: Tree, buf: [u8]) -> u32 {
+    let at = content(mut s, buf)
+    t.lines.clear()
+    t.lines.push(Piece { a: at.to_u32(), b: s.end.to_u32() })
+    consume(mut s, buf)
+    let done = false
+    while s.pos < buf.len() && !done {
+        if breaks_or_table(mut s, mut t, buf, false) { break }
+        at = content(mut s, buf)
+        if at != NOPE {
+            let line = Piece { a: at.to_u32(), b: s.end.to_u32() }
+            let under = is_underline(buf[at..s.end])
+            consume(mut s, buf)
+            if under { return underlined(mut t, buf, if buf[at + indent_of(buf[at..line.b.to_u64()])] == '=' { 1 } else { 2 }) }
+            t.lines.push(line)
+            continue
+        }
+        // Try the line with fewer of the open blocks.
+        let all = s.depth
+        let depth = all - 1
+        while depth > 0 && !scan_at(s, buf, depth).ok { depth -= 1 }
+        s.depth = depth
+        if breaks_or_table(mut s, mut t, buf, true) {
+            done = true
+        } else {
+            at = content(mut s, buf)
+            t.lines.push(Piece { a: at.to_u32(), b: s.end.to_u32() })
+            consume(mut s, buf)
+        }
+        s.depth = all
+    }
+    let a = t.text.len()
+    for i in 0..t.lines.len() {
+        let l = buf[t.lines[i].a.to_u64()..t.lines[i].b.to_u64()]
+        if i == 0 {
+            l = docling.text.trim_start(l)
+        } else {
+            let k: u64 = 0
+            while k < l.len() && (l[k] == ' ' || l[k] == '\t') { k += 1 }
+            l = l[k..]
+        }
+        t.text.push_bytes(l)
+    }
+    let b = t.text.len()
+    while b > a {
+        let c = t.text.byte(b - 1)
+        if c != ' ' && c != '\t' && c != '\n' { break }
+        b -= 1
+    }
+    t.text.truncate(b)
+    if is_task(t.text.view_range(a, b)) { a += 3 }
+    add_block(mut t, Block { kind: .Paragraph, text: Piece { a: a.to_u32(), b: b.to_u32() } })
+}
+
+/// Whether a paragraph starts with the box of a task list.
+priv fn is_task(s: [u8]) -> bool {
+    if s.len() < 5 || s[0] != '[' || s[2] != ']' { return false }
+    if s[1] != 'x' && s[1] != 'X' && docling.text.space_len(s, 1) == 0 { return false }
+    docling.text.space_len(s, 3) > 0 && !docling.text.is_blank(s[3..])
+}
+
+/// The heading that an underline makes of the lines before it.
+priv fn underlined(mut t: Tree, buf: [u8], level: u32) -> u32 {
+    let a = t.text.len()
+    for i in 0..t.lines.len() {
+        t.text.push_bytes(docling.text.trim_start(buf[t.lines[i].a.to_u64()..t.lines[i].b.to_u64()]))
+    }
+    let kept = docling.text.trim_end(t.text.view_range(a, t.text.len())).len()
+    t.text.truncate(a + kept)
+    add_block(mut t, Block { kind: .Heading, level, underlined: true, text: Piece { a: a.to_u32(), b: (a + kept).to_u32() } })
+}
+
+/// Split the row on the current line into `Tree.row`. Return whether there is a row, and whether it looks
+/// like the one under the header.
+priv fn split_row(mut s: Lines, mut t: Tree, buf: [u8]) -> (bool, bool) {
+    t.row.clear()
+    let at = content(mut s, buf)
+    if at == NOPE { return (false, false) }
+    let line = buf[at..s.end]
+    let i = indent_of(line)
+    if i == line.len() || docling.text.space_len(line, i) > 0 { return (false, false) }
+    let b = at + docling.text.trim_end(line).len()
+    let from = at + i
+    let p = from
+    while true {
+        p = buf.find_byte(p, b, '|')
+        if p < b && p > at + i && buf[p - 1] == '\\' { p += 1; continue }
+        let cell_end = if p == b { b } else { from + docling.text.trim_end(buf[from..p]).len() }
+        t.row.push(Piece { a: from.to_u32(), b: cell_end.to_u32() })
+        if p == b { break }
+        p += 1
+        while p < b {
+            let w = docling.text.space_len(buf, p)
+            if w == 0 { break }
+            p += w
+        }
+        from = p
+    }
+    if t.row.len() > 0 && t.row[0].a == t.row[0].b { let _ = try t.row.remove(0) }
+    let n = t.row.len()
+    if n > 0 && t.row[n - 1].a == t.row[n - 1].b { t.row.truncate(n - 1) }
+    if t.row.len() == 0 { return (false, false) }
+    for c in t.row {
+        let k = c.a.to_u64()
+        let end = c.b.to_u64()
+        if k < end && buf[k] == ':' { k += 1 }
+        if k >= end || buf[k] != '-' { return (true, false) }
+    }
+    (true, true)
+}
+
+/// Whether a table starts here: a row with a `|`, and a row of dashes with as many cells under it. If so,
+/// go past the two and leave the cells of the first one in `Tree.head`, else stay.
+priv fn table_starts(mut s: Lines, mut t: Tree, buf: [u8]) -> bool {
+    s.anchor = s.pos
+    let at = content(mut s, buf)
+    if at == NOPE || !has_pipe(buf[at..s.end]) { return false }
+    if s.end >= buf.len() || !may_be_dashes(buf, s.end) { return false }
+    let (ok, dashes) = split_row(mut s, mut t, buf)
+    if !ok || dashes { return false }
+    let cols = t.row.len()
+    t.head.clear()
+    t.head.append_copy(t.row)
+    s.pos = s.end
+    let (_, under) = split_row(mut s, mut t, buf)
+    if !under || t.row.len() != cols { s.pos = s.anchor; return false }
+    consume(mut s, buf)
+    true
+}
+
+/// A quick look at the line from `at` on: a row of dashes has one, and few other characters.
+priv fn may_be_dashes(buf: [u8], at: u64) -> bool {
+    let i = at
+    while i < buf.len() && buf[i] != '\n' {
+        if buf[i] == '-' { return true }
+        i += 1
+    }
+    false
+}
+
+/// Whether a line has a `|` without a backslash before it.
+priv fn has_pipe(line: [u8]) -> bool {
+    let i = line.find_byte(0, line.len(), '|')
+    while i < line.len() {
+        if i == 0 || line[i - 1] != '\\' { return true }
+        i = line.find_byte(i + 1, line.len(), '|')
+    }
+    false
+}
+
+/// Read a table. `table_starts` has gone past its first two rows.
+priv fn table(mut s: Lines, mut t: Tree, buf: [u8]) -> u32 {
+    let start = t.cells.len().to_u32()
+    let cols = t.head.len()
+    t.row.clear()
+    t.row.append_copy(t.head)
+    push_row(mut t, buf, cols)
+    let rows: u32 = 1
+    while s.pos < buf.len() {
+        let at = content(mut s, buf)
+        if at == NOPE { break }
+        let line = buf[at..s.end]
+        let kind = simple(mut s, buf, at, line)
+        if kind == .Definition {
+            if definition_at(mut s, buf, at).end > 0 { break }
+        } else if kind != .Other {
+            break
+        }
+        let (code, _) = code_line(mut s, buf)
+        if code != NOPE { break }
+        let (ok, _) = split_row(mut s, mut t, buf)
+        if !ok { break }
+        if t.row.len() < cols {
+            t.padded += cols - t.row.len()
+            if t.padded > MAX_PADDED { break }
+        }
+        consume(mut s, buf)
+        push_row(mut t, buf, cols)
+        rows += 1
+    }
+    add_block(mut t, Block { kind: .Table, start, cols: cols.to_u32(), rows })
+}
+
+/// Copy the cells of a row into the tree, as many as the header has.
+priv fn push_row(mut t: Tree, buf: [u8], cols: u64) {
+    for i in 0..cols {
+        let a = t.text.len().to_u32()
+        if i < t.row.len() {
+            let cell = buf[t.row[i].a.to_u64()..t.row[i].b.to_u64()]
+            let done: u64 = 0
+            let k = cell.find_byte(0, cell.len(), '|')
+            while k < cell.len() {
+                // Every `|` inside a cell has a backslash before it.
+                if k > done { t.text.push_bytes(cell[done..k - 1]) }
+                done = k
+                k = cell.find_byte(k + 1, cell.len(), '|')
+            }
+            t.text.push_bytes(cell[done..])
+        }
+        t.cells.push(Piece { a, b: t.text.len().to_u32() })
+    }
+}

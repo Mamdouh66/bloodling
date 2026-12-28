@@ -1,0 +1,260 @@
+// SPDX-FileCopyrightText: The Docling Contributors
+// SPDX-License-Identifier: MIT
+/// The document windows and peer merging of docling-core's HybridChunker.
+namespace docling.chunk
+
+priv fn same_headings(c: Chunks, a: Chunk, b: Chunk) -> bool {
+    if a.headings != b.headings { return false }
+    if a.first_heading == b.first_heading { return true }
+    for i in 0..a.headings {
+        let x = c.headings[(a.first_heading+i).to_u64()]
+        let y = c.headings[(b.first_heading+i).to_u64()]
+        if !std.bytes.eq(c.get(x), c.get(y)) { return false }
+    }
+    true
+}
+
+/// WordPiece counts add across newlines. ByteLevel can merge adjacent
+/// whitespace into one token, so count that context together when needed.
+priv fn context_count(c: Chunks, t: Tokenizer, x: Chunk, text: [u8], meta: u64, count: u64) -> u64 {
+    if x.headings == 0 { return count }
+    if t.bpe is .None { return meta+count }
+    let buf = std.bytes.Bytes.new()
+    for i in x.first_heading..x.first_heading+x.headings {
+        buf.push_bytes(c.get(c.headings[i.to_u64()]))
+        buf.push_byte('\n')
+    }
+    buf.push_bytes(text)
+    t.count_tokens(buf)
+}
+
+/// A newline surrounded by non-whitespace is its own ByteLevel token.
+priv fn simple_join(left: [u8], right: [u8]) -> bool {
+    if left.len() == 0 || right.len() == 0 { return false }
+    let i = left.len()-1
+    while i > 0 && left[i] & 0xC0 == 0x80 { i -= 1 }
+    !docling.text.is_space(docling.text.char_at(left, i)) && !docling.text.is_space(docling.text.char_at(right, 0))
+}
+
+priv fn merged_count(out: Chunks, t: Tokenizer, j: u64, text: [u8], count: u64, prior: u64) -> u64 {
+    if t.bpe is .None { return prior+count }
+    if simple_join(out.get(out.list[j].text), text) { return prior+1+count }
+    let buf = out.context(j)
+    buf.push_byte('\n')
+    buf.push_bytes(text)
+    t.count_up_to(buf, t.max_tokens)
+}
+
+/// Append to the previous chunk when its context and this text fit together.
+priv fn emit(mut out: Chunks, c: Chunks, t: Tokenizer, part: Chunk, text: [u8], total: u64, count: u64) fails { docling.Error } {
+    if out.pool.len()+text.len() > out.max_bytes { fail docling.too_long() }
+    if out.list.len() >= 2_000_000 || out.pool.len()+text.len() >= 1_073_741_824
+        || out.items.len()+part.items.to_u64() > 16_000_000 {
+        fail docling.Error.TooLarge { what: "hybrid chunk output" }
+    }
+    let first = out.items.len().to_u32()
+    for i in part.first_item..part.first_item+part.items { out.items.push(c.items[i.to_u64()]) }
+    if out.list.len() > 0 {
+        let j = out.list.len()-1
+        let prev = out.list[j]
+        if prev.num_tokens is .Some(n) && same_headings(c, prev, part) {
+            let joined = merged_count(out, t, j, text, count, n)
+            if joined <= t.max_tokens {
+                if out.pool.len()+text.len()+1 > out.max_bytes { fail docling.too_long() }
+                out.pool.push_byte('\n')
+                out.pool.push_bytes(text)
+                out.list[j].text.len += 1+text.len().to_u32()
+                out.list[j].num_tokens = .Some(joined)
+                out.list[j].items += part.items
+                return
+            }
+        }
+    }
+    let p = out.put(text)
+    out.list.push(Chunk { text: p, first_item: first, items: part.items, first_heading: part.first_heading,
+        headings: part.headings, num_tokens: .Some(total) })
+}
+
+priv fn overflow(t: Tokenizer, c: Chunks, part: Chunk, text: [u8], pieces: [Segment]) -> u64 {
+    if t.bpe is .None || part.headings == 0 { return 0 }
+    let largest = t.max_tokens
+    for p in pieces {
+        let total = context_count(c, t, part, text[p.start..p.end], 0, 0)
+        if total > largest { largest = total }
+    }
+    largest-t.max_tokens
+}
+
+priv fn append_segments(mut out: Chunks, c: Chunks, t: Tokenizer, part: Chunk, text: [u8],
+    pieces: [Segment], meta: u64) fails { docling.Error } {
+    for p in pieces {
+        let s = text[p.start..p.end]
+        let n = t.count_tokens(s)
+        let total = context_count(c, t, part, s, meta, n)
+        if total > t.max_tokens { fail docling.Error.TooLarge { what: "segment exceeds token budget" } }
+        emit(mut out, c, t, part, s, total, n)?
+    }
+}
+
+priv fn segment(mut out: Chunks, c: Chunks, d: docling.doc.Doc, t: Tokenizer, x: Chunk,
+    text: [u8], meta: u64, count: u64) fails { docling.Error } {
+    let part = x
+    let total = context_count(c, t, x, text, meta, count)
+    if total <= t.max_tokens { emit(mut out, c, t, part, text, total, count)?; return }
+    let limit = if total < t.max_tokens+count { t.max_tokens+count-total } else { 0 }
+    while true {
+        if limit == 0 {
+            // Docling drops the headings and round-trips the chunk through
+            // DocMeta.doc_items (list[DocItem]). Tables lose their subtype.
+            part.headings = 0
+            limit = t.max_tokens
+            if count <= limit { emit(mut out, c, t, part, text, count, count)?; return }
+        }
+        let over: u64 = 0
+        if part.headings == x.headings && part.items == 1 && d.nodes[c.items[part.first_item.to_u64()].to_u64()].kind is .Table {
+            let table = table_segments(t, text, limit)?
+            over = overflow(t, c, part, table.pool, table.segments)
+            if over == 0 { append_segments(mut out, c, t, part, table.pool, table.segments, meta)?; return }
+        } else {
+            let parts = semantic(t, text, limit)?
+            over = overflow(t, c, part, text, parts)
+            if over == 0 { append_segments(mut out, c, t, part, text, parts, meta)?; return }
+        }
+        limit = if over < limit { limit-over } else { 0 }
+    }
+}
+
+/// Split a hierarchical chunk with multiple document items. Upstream
+/// serializes each item independently, even when all items fit together.
+priv fn windows(mut out: Chunks, c: Chunks, d: docling.doc.Doc, t: Tokenizer, x: Chunk, meta: u64,
+    mut m: docling.markdown.Md, mut buf: std.bytes.Bytes) fails { docling.Error } {
+    let part = x
+    part.items = 0
+    let count: u64 = 0
+    buf.clear()
+    for k in x.first_item..x.first_item+x.items {
+        let id = c.items[k.to_u64()]
+        let n = d.nodes[id.to_u64()]
+        m.start()
+        if !(n.label is .Title | .SectionHeader) {
+            let _ = m.node(d, id, docling.markdown.Ctx {})
+            if m.full() { fail docling.too_long() }
+            // The next item starts with its own visited set.
+            for i in m.trail { m.flags[i.to_u64()] = m.flags[i.to_u64()] & ~docling.doc.VISITED }
+        }
+        let tokens = t.count_tokens(m.out)
+        let joined = count+tokens
+        if t.bpe is .Some(_) && buf.len() > 0 && m.out.len() > 0 {
+            if simple_join(buf, m.out) { joined += 1 }
+            else {
+                let at = buf.len()
+                buf.push_byte('\n')
+                buf.push_bytes(m.out)
+                joined = t.count_tokens(buf)
+                buf.truncate(at)
+            }
+        }
+        if part.items > 0 && meta+joined > t.max_tokens {
+            segment(mut out, c, d, t, part, buf, meta, count)?
+            buf.clear()
+            part.first_item = k
+            part.items = 0
+            joined = tokens
+        }
+        if m.out.len() > 0 {
+            if buf.len() > 0 { buf.push_byte('\n') }
+            buf.push_bytes(m.out)
+        }
+        part.items += 1
+        count = joined
+    }
+    segment(mut out, c, d, t, part, buf, meta, count)?
+}
+
+@derive(Copy)
+priv struct CachedHeading {
+    source: Piece
+    copy: Piece
+    count: u64
+}
+
+/// Hierarchical chunks repeat the outer heading references at every new
+/// subheading. At each level, keep the last source span and its token count.
+priv fn prepare(mut out: Chunks, c: Chunks, t: Tokenizer) -> Vec<u64> fails { docling.Error } {
+    let stack: Vec<CachedHeading> = []
+    let costs: Vec<u64> = Vec.filled(c.headings.len(), 0)
+    let first = NONE
+    let depth: u32 = 0
+    for x in c.list {
+        if first == x.first_heading && depth == x.headings { continue }
+        first = x.first_heading
+        depth = x.headings
+        for k in 0..depth {
+            let at = (first+k).to_u64()
+            let i = k.to_u64()
+            let h = c.headings[at]
+            if i >= stack.len() || stack[i].source.at != h.at || stack[i].source.len != h.len {
+                if out.pool.len()+h.len.to_u64() > 1_073_741_824 { fail docling.Error.TooLarge { what: "chunk headings" } }
+                let text = c.get(h)
+                let entry = CachedHeading { source: h, copy: out.put(text), count: t.count_tokens(text) }
+                if i == stack.len() { stack.push(entry) } else { stack[i] = entry }
+            }
+            out.headings[at] = stack[i].copy
+            costs[first.to_u64()] += stack[i].count
+        }
+    }
+    costs
+}
+
+/// Count repeated metadata before materializing the JSON Lines. A heading
+/// made of controls can cost zero tokens but still expand on every line.
+priv fn check_contexts(out: Chunks) fails { docling.Error } {
+    let size = out.pool.len()
+    let first = NONE
+    let depth: u32 = 0
+    let overhead: u64 = 0
+    for x in out.list {
+        if first != x.first_heading || depth != x.headings {
+            first = x.first_heading
+            depth = x.headings
+            overhead = 0
+            for j in first..first+depth { overhead += out.headings[j.to_u64()].len.to_u64()+1 }
+        }
+        size += overhead
+        if size > out.max_bytes { fail docling.too_long() }
+    }
+}
+
+/// Group document items into token-limited chunks with their headings.
+/// Matching adjacent headings allow two chunks to share a window.
+pub fn hybrid(d: docling.doc.Doc, t: Tokenizer) -> Chunks fails { docling.Error } {
+    hybrid_within(d, t, docling.MAX_OUTPUT)?
+}
+
+/// Apply the same byte limit to intermediate text and serialized records.
+pub fn hybrid_within(d: docling.doc.Doc, t: Tokenizer, max_bytes: u64) -> Chunks fails { docling.Error } {
+    if t.max_tokens == 0 || t.max_tokens > 1_000_000 {
+        fail docling.Error.Unsupported { what: "token budgets must be between 1 and 1000000" }
+    }
+    let c = split_within(d, max_bytes)?
+    if t.bpe is .Some(_) && c.pool.len() > 16_777_216 {
+        fail docling.Error.TooLarge { what: "byte-level BPE chunk input over 16 MiB" }
+    }
+    let out = Chunks { list: [], items: [], headings: Vec.filled(c.headings.len(), Piece { at: 0, len: 0 }),
+        pool: std.bytes.Bytes.with_capacity(c.pool.len()), max_bytes }
+    let costs = prepare(mut out, c, t)?
+    let m = docling.markdown.Md.new(d, docling.markdown.Options { chunk: true, max_bytes }, 1024)
+    let buf = std.bytes.Bytes.new()
+    for x in c.list {
+        let meta = if x.headings > 0 { costs[x.first_heading.to_u64()] } else { 0 }
+        if t.bpe is .Some(_) { meta += x.headings.to_u64() }
+        if x.items == 1 {
+            let s = c.get(x.text)
+            segment(mut out, c, d, t, x, s, meta, t.count_tokens(s))?
+        } else {
+            windows(mut out, c, d, t, x, meta, mut m, mut buf)?
+        }
+    }
+    check_contexts(out)?
+    out
+}

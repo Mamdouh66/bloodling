@@ -1,0 +1,1452 @@
+/// OpenDocument converter (`docling.odf`) for ODT, ODS, and ODP files,
+/// porting `docling/backend/opendocument_backend.py`.
+namespace docling.odf
+
+/// Convert OpenDocument (`.odt`, `.ods`, `.odp`) ZIP bytes into a `DoclingDocument`.
+pub fn convert(data: [u8], info: docling.Info) -> docling.doc.Doc fails { docling.Error } {
+    let zip = docling.zip.open(data)?
+    let content_raw = zip.read("content.xml")? ?? fail docling.Error.Malformed { what: "ODF archive missing content.xml" }
+
+    let names = docling.xml.Names.new()
+    let on = intern_odf_names(mut names)
+    let content = docling.xml.parse(mut names, move content_raw, docling.xml.Options {})?
+
+    let (has_styles, styles) = match zip.read("styles.xml")? {
+        .Some(raw) => (true, docling.xml.parse(mut names, move raw, docling.xml.Options {})?),
+        .None => (false, docling.xml.parse(mut names, b"<empty/>".to_vec(), docling.xml.Options {})?),
+    }
+    let (has_manifest, manifest_dom) = match zip.read("META-INF/manifest.xml")? {
+        .Some(raw) => {
+            match try docling.xml.parse(mut names, move raw, docling.xml.Options {}) {
+                .Ok(d) => (true, d),
+                .Err(_) => (false, docling.xml.parse(mut names, b"<empty/>".to_vec(), docling.xml.Options {})?),
+            }
+        },
+        .None => (false, docling.xml.parse(mut names, b"<empty/>".to_vec(), docling.xml.Options {})?),
+    }
+
+    let sip_key = derive_sip_key(data)
+    let idx = build_style_index(content, has_styles, styles, has_manifest, manifest_dom, on, sip_key)
+    let del_c: Vec<bool> = Vec.filled(content.len().to_u64(), false)
+    let del_s: Vec<bool> = Vec.filled(styles.len().to_u64(), false)
+
+    let mime_raw = try { zip.read("mimetype")? } catch { _ => .None }
+    let ctx = OdfCtx {
+        names
+        on
+        content
+        has_styles
+        styles
+        idx
+        deleted_content: del_c
+        deleted_styles: del_s
+    }
+
+    let body = ctx.content.find(docling.xml.ROOT, ctx.on.office_body)
+    if body == docling.xml.NONE {
+        fail docling.Error.Malformed { what: "ODF content.xml missing office:body" }
+    }
+
+    // Determine ODF document kind from `mimetype` entry or `office:body` child element.
+    let kind: u8 = 0 // 1=text, 2=spreadsheet, 3=presentation
+    if mime_raw is .Some(mb) {
+        let mt = docling.text.strip(mb.view_of())
+        if mt == b"application/vnd.oasis.opendocument.text" || mt == b"application/vnd.oasis.opendocument.text-template" {
+            kind = 1
+        } else if mt == b"application/vnd.oasis.opendocument.spreadsheet" || mt == b"application/vnd.oasis.opendocument.spreadsheet-template" {
+            kind = 2
+        } else if mt == b"application/vnd.oasis.opendocument.presentation" || mt == b"application/vnd.oasis.opendocument.presentation-template" {
+            kind = 3
+        }
+    }
+    if kind == 0 {
+        if ctx.content.child(body, ctx.on.office_text) != docling.xml.NONE { kind = 1 }
+        else if ctx.content.child(body, ctx.on.office_spreadsheet) != docling.xml.NONE { kind = 2 }
+        else if ctx.content.child(body, ctx.on.office_presentation) != docling.xml.NONE { kind = 3 }
+        else { fail docling.Error.Malformed { what: "unrecognized OpenDocument type" } }
+    }
+
+    let stem = info.stem()
+    let doc_name = if stem.len() > 0 { stem } else { "file" }
+    let fname = if info.filename.len() > 0 { info.filename.clone() } else { "file" }
+    let mime_str = if kind == 1 {
+        "application/vnd.oasis.opendocument.text"
+    } else if kind == 2 {
+        "application/vnd.oasis.opendocument.spreadsheet"
+    } else {
+        "application/vnd.oasis.opendocument.presentation"
+    }
+
+    let doc = docling.doc.Doc.new(doc_name)
+    doc.origin = .Some(docling.doc.Origin { mime: mime_str, hash: 0, filename: fname })
+
+    if kind == 1 {
+        // Upstream takes the first element, whatever its name is.
+        let root = ctx.content.first(body)
+        while root != docling.xml.NONE && ctx.content.is_text(root) { root = ctx.content.next(root) }
+        if root != docling.xml.NONE {
+            convert_odt(mut ctx, mut zip, mut doc, root)
+        }
+    } else if kind == 2 {
+        let root = ctx.content.child(body, ctx.on.office_spreadsheet)
+        if root != docling.xml.NONE {
+            convert_ods(ctx, mut zip, mut doc, root)
+        }
+    } else {
+        let root = ctx.content.child(body, ctx.on.office_presentation)
+        if root != docling.xml.NONE {
+            convert_odp(ctx, mut zip, mut doc, root)
+        }
+    }
+    if full(doc) { fail docling.Error.TooLarge { what: "ODF repeated cells" } }
+
+    doc
+}
+
+// =========================================================================
+// Shared block / list / table walkers (work on either content.xml or styles.xml)
+// =========================================================================
+
+priv fn dom_of(ctx: OdfCtx, in_styles: bool) -> view docling.xml.Dom from { ctx } {
+    if in_styles { ctx.styles } else { ctx.content }
+}
+
+priv fn del_of(ctx: OdfCtx, in_styles: bool) -> [bool] from { ctx } {
+    if in_styles { ctx.deleted_styles.view_of() } else { ctx.deleted_content.view_of() }
+}
+
+priv fn add_charts_in(
+    ctx: OdfCtx,
+    mut zip: docling.zip.Zip,
+    in_styles: bool,
+    mut doc: docling.doc.Doc,
+    el: u32,
+    parent: u32,
+    layer: docling.doc.Layer,
+) -> u64 {
+    let paths = collect_odf_chart_paths(dom_of(ctx, in_styles), ctx.on, del_of(ctx, in_styles), el)
+    add_odf_charts_from_paths(mut zip, paths.view_of(), mut doc, parent, layer)
+}
+
+priv fn add_images_in(
+    ctx: OdfCtx,
+    mut zip: docling.zip.Zip,
+    in_styles: bool,
+    mut doc: docling.doc.Doc,
+    images: [u32],
+    parent: u32,
+    layer: docling.doc.Layer,
+    skip_object_replacements: bool,
+) -> u64 {
+    add_odf_images(dom_of(ctx, in_styles), ctx.on, mut zip, mut doc, images, parent, layer, skip_object_replacements)
+}
+
+priv fn add_heading(
+    ctx: OdfCtx,
+    in_styles: bool,
+    mut doc: docling.doc.Doc,
+    el: u32,
+    parent: u32,
+    layer: docling.doc.Layer,
+    mut comments: OdfComments,
+) {
+    let dom = dom_of(ctx, in_styles)
+    let del = del_of(ctx, in_styles)
+    let level = match dom.attr(el, ctx.on.text_outline_level) {
+        .Some(v) => parse_odf_span(v),
+        .None => 1u32,
+    }
+    let eff_layer = if hides_text(dom, ctx.content, ctx.styles, ctx.idx, ctx.on, el) {
+        docling.doc.Layer.Invisible
+    } else {
+        layer
+    }
+    let runs = odf_text_runs(dom, ctx, del, el, 0, false, "", 0)
+    let item = add_odf_rich_block(mut doc, move runs, level, parent, eff_layer)
+    let blocks: [u32; 1] = [el]
+    comments.attach(mut doc, item, blocks)
+}
+
+priv fn add_paragraph(
+    ctx: OdfCtx,
+    mut zip: docling.zip.Zip,
+    in_styles: bool,
+    mut doc: docling.doc.Doc,
+    el: u32,
+    parent: u32,
+    layer: docling.doc.Layer,
+    mut comments: OdfComments,
+) {
+    let dom = dom_of(ctx, in_styles)
+    let eff_layer = if hides_text(dom, ctx.content, ctx.styles, ctx.idx, ctx.on, el) {
+        docling.doc.Layer.Invisible
+    } else {
+        layer
+    }
+    let chart_count = add_charts_in(ctx, mut zip, in_styles, mut doc, el, parent, eff_layer)
+    let images = collect_descendant_images(dom, ctx.on, del_of(ctx, in_styles), el)
+    let image_count = add_images_in(ctx, mut zip, in_styles, mut doc, images.view_of(), parent, eff_layer, chart_count > 0)
+
+    let runs = odf_text_runs(dom, ctx, del_of(ctx, in_styles), el, 0, false, "", 0)
+    let text_buf = text_from_runs(runs)
+    let text = text_buf.view_of()
+
+    let final_runs = runs
+    let final_text = make_bytes(text)
+    if images.len() > 0 {
+        let stripped_b = strip_image_ref_text(dom, ctx.on, text, images.view_of())
+        let stripped = docling.text.strip(stripped_b.view_of())
+        if stripped != text {
+            final_runs = []
+            if stripped.len() > 0 {
+                final_runs.push(OdfRun {
+                    text: make_bytes(stripped)
+                    fmt: 0
+                    has_link: false
+                    hyperlink: std.bytes.Bytes.new()
+                })
+            }
+            final_text = make_bytes(stripped)
+        }
+    }
+
+    if image_count > 0 {
+        let check = strip_image_ref_text(dom, ctx.on, final_text.view_of(), images.view_of())
+        if docling.text.strip(check.view_of()).len() == 0 { return }
+    }
+    if chart_count > 0 {
+        let ft = final_text.view_of()
+        if ft.len() == 0 || std.bytes.find(ft, 0, ft.len(), "ObjectReplacements") < ft.len() {
+            return
+        }
+    }
+
+    let item: u32 = if para_has_style_name(dom, ctx.content, ctx.styles, ctx.idx, ctx.on, el, "Title") {
+        add_odf_rich_block(mut doc, move final_runs, 0, parent, eff_layer)
+    } else if para_has_style_name(dom, ctx.content, ctx.styles, ctx.idx, ctx.on, el, "Subtitle") {
+        add_odf_rich_block(mut doc, move final_runs, 1, parent, eff_layer)
+    } else {
+        add_odf_text_runs(mut doc, move final_runs, .Text, parent, eff_layer)
+    }
+    let blocks: [u32; 1] = [el]
+    comments.attach(mut doc, item, blocks)
+}
+
+priv fn list_starts_with_empty_nested(
+    dom: docling.xml.Dom,
+    on: OdfNames,
+    del: [bool],
+    list_node: u32,
+    flatten_nested: bool,
+) -> bool {
+    let c = dom.first(list_node)
+    while c != docling.xml.NONE {
+        if !is_deleted(del, c) && dom.name(c) == on.text_list_item {
+            let (txt, nested) = list_item_content(dom, on, del, c, flatten_nested)
+            if txt.len() > 0 { return false }
+            for ni in 0..nested.len() {
+                if list_has_renderable_content(dom, on, del, nested[ni], flatten_nested, 0) { return true }
+            }
+            return false
+        }
+        c = dom.next(c)
+    }
+    false
+}
+
+priv fn list_has_direct_item_text(
+    dom: docling.xml.Dom,
+    on: OdfNames,
+    del: [bool],
+    list_node: u32,
+    flatten_nested: bool,
+) -> bool {
+    let c = dom.first(list_node)
+    while c != docling.xml.NONE {
+        if !is_deleted(del, c) && dom.name(c) == on.text_list_item {
+            let (txt, _) = list_item_content(dom, on, del, c, flatten_nested)
+            if txt.len() > 0 { return true }
+        }
+        c = dom.next(c)
+    }
+    false
+}
+
+priv fn list_item_text_runs(
+    dom: docling.xml.Dom,
+    ctx: OdfCtx,
+    del: [bool],
+    item: u32,
+    flatten_nested: bool,
+) -> Vec<OdfRun> {
+    let runs: Vec<OdfRun> = []
+    let has_nested = false
+    let c = dom.first(item)
+    while c != docling.xml.NONE {
+        if !is_deleted(del, c) {
+            let nm = dom.name(c)
+            if nm == ctx.on.text_list {
+                has_nested = true
+            } else if nm == ctx.on.text_p || nm == ctx.on.text_h {
+                let pr = odf_text_runs(dom, ctx, del, c, 0, false, "", 0)
+                for r in move pr { runs.push(move r) }
+            }
+        }
+        c = dom.next(c)
+    }
+    if runs.len() == 0 && (flatten_nested || !has_nested) {
+        let ir = odf_text_runs(dom, ctx, del, item, 0, false, "", 0)
+        let norm = normalize_odf_runs(move ir)
+        let t = text_from_runs(norm)
+        if t.len() > 0 {
+            runs.push(OdfRun { text: t, fmt: 0, has_link: false, hyperlink: std.bytes.Bytes.new() })
+        }
+    }
+    normalize_odf_runs(move runs)
+}
+
+priv fn add_odf_list(
+    ctx: OdfCtx,
+    in_styles: bool,
+    mut doc: docling.doc.Doc,
+    odf_list: u32,
+    parent: u32,
+    layer: docling.doc.Layer,
+    enumerated: bool,
+    level: u64,
+    continued: Option<OdfListState>,
+    flatten_nested: bool,
+    mut comments: OdfComments,
+    depth: u32,
+) -> Option<OdfListState> {
+    if depth >= docling.MAX_DEPTH { return .None }
+    let dom = dom_of(ctx, in_styles)
+    let del = del_of(ctx, in_styles)
+    if !list_has_renderable_content(dom, ctx.on, del, odf_list, flatten_nested, 0) {
+        return .None
+    }
+
+    let style_enum = list_level_is_enumerated(dom, ctx.content, ctx.styles, ctx.idx, ctx.on, odf_list, level, enumerated)
+    let should_continue = match continued {
+        .Some(st) => st.last_item != docling.doc.NONE && list_starts_with_empty_nested(dom, ctx.on, del, odf_list, flatten_nested),
+        .None => false,
+    }
+
+    if !should_continue && !list_has_direct_item_text(dom, ctx.on, del, odf_list, flatten_nested) {
+        let c = dom.first(odf_list)
+        while c != docling.xml.NONE {
+            if !is_deleted(del, c) && dom.name(c) == ctx.on.text_list_item {
+                let (_, nested) = list_item_content(dom, ctx.on, del, c, flatten_nested)
+                for ni in 0..nested.len() {
+                    let _ = add_odf_list(
+                        ctx, in_styles, mut doc, nested[ni], parent, layer,
+                        style_enum, level + 1, .None, flatten_nested, mut comments, depth + 1,
+                    )
+                }
+            }
+            c = dom.next(c)
+        }
+        return .None
+    }
+
+    let list_group: u32 = 0
+    let cur_enum = false
+    let next_counter = ListCounter.from_u64(1)
+    let prev_item: u32 = docling.doc.NONE
+    if should_continue {
+        if continued is .Some(st) {
+            list_group = st.group
+            cur_enum = st.enumerated
+            next_counter = st.next_counter.duplicate()
+            prev_item = st.last_item
+        }
+    } else {
+        list_group = doc.group(.List, "list", parent)
+        doc.set_layer(list_group, layer)
+        cur_enum = style_enum
+        next_counter = list_start_value(dom, ctx.content, ctx.styles, ctx.idx, ctx.on, odf_list, level)
+        prev_item = docling.doc.NONE
+    }
+
+    let c = dom.first(odf_list)
+    while c != docling.xml.NONE {
+        if !is_deleted(del, c) && dom.name(c) == ctx.on.text_list_item {
+            let (txt, raw_nested) = list_item_content(dom, ctx.on, del, c, flatten_nested)
+            let nested: Vec<u32> = []
+            for ni in 0..raw_nested.len() {
+                if list_has_renderable_content(dom, ctx.on, del, raw_nested[ni], flatten_nested, 0) {
+                    nested.push(raw_nested[ni])
+                }
+            }
+            if txt.len() == 0 && nested.len() == 0 {
+                c = dom.next(c)
+                continue
+            }
+            if txt.len() == 0 {
+                let np = if prev_item != docling.doc.NONE { prev_item } else { list_group }
+                for ni in 0..nested.len() {
+                    let _ = add_odf_list(
+                        ctx, in_styles, mut doc, nested[ni], np, layer,
+                        style_enum, level + 1, .None, flatten_nested, mut comments, depth + 1,
+                    )
+                }
+                c = dom.next(c)
+                continue
+            }
+            let marker = if cur_enum {
+                list_marker(next_counter, dom, ctx.content, ctx.styles, ctx.idx, ctx.on, odf_list, level)
+            } else {
+                std.bytes.Bytes.new()
+            }
+            next_counter.increment()
+            let runs = list_item_text_runs(dom, ctx, del, c, flatten_nested)
+            let item: u32 = if runs.len() <= 1 {
+                let t_slice: [u8] = if runs.len() == 1 { runs[0].text.view_of() } else { "" }
+                let li = doc.list_item(t_slice, cur_enum, marker.view_of(), list_group)
+                doc.set_layer(li, layer)
+                if runs.len() == 1 {
+                    if runs[0].fmt != 0 { doc.set_fmt(li, runs[0].fmt) }
+                    if runs[0].has_link { doc.set_href(li, runs[0].hyperlink.view_of()) }
+                }
+                li
+            } else {
+                let li = doc.list_item("", cur_enum, marker.view_of(), list_group)
+                doc.set_layer(li, layer)
+                let ig = doc.group(.Inline, "group", li)
+                doc.set_layer(ig, layer)
+                for r in move runs {
+                    let rid = doc.text(.Text, r.text.view_of(), ig)
+                    doc.set_layer(rid, layer)
+                    if r.fmt != 0 { doc.set_fmt(rid, r.fmt) }
+                    if r.has_link { doc.set_href(rid, r.hyperlink.view_of()) }
+                }
+                li
+            }
+            // Attach comments from direct `text:p | text:h` children of list-item.
+            let pblocks: Vec<u32> = []
+            let lc = dom.first(c)
+            while lc != docling.xml.NONE {
+                let lnm = dom.name(lc)
+                if lnm == ctx.on.text_p || lnm == ctx.on.text_h { pblocks.push(lc) }
+                lc = dom.next(lc)
+            }
+            comments.attach(mut doc, item, pblocks.view_of())
+            prev_item = item
+
+            for ni in 0..nested.len() {
+                let _ = add_odf_list(
+                    ctx, in_styles, mut doc, nested[ni], item, layer,
+                    style_enum, level + 1, .None, flatten_nested, mut comments, depth + 1,
+                )
+            }
+        }
+        c = dom.next(c)
+    }
+
+    .Some(OdfListState { group: list_group, last_item: prev_item, enumerated: cur_enum, next_counter })
+}
+
+/// The number of the last table among the nodes from `from` on.
+priv fn latest_table_ord(doc: docling.doc.Doc, from: u64) -> Option<u64> {
+    let i = doc.nodes.len()
+    while i > from {
+        i -= 1
+        if doc.nodes[i].kind == .Table && !doc.nodes[i].dead {
+            return .Some(doc.nodes[i].ord.to_u64())
+        }
+    }
+    .None
+}
+
+/// Whether repeated cells have made the document larger than any real one. Their content, which can be a
+/// table with repeated cells, is added again for each repeat, so a small file can ask for any amount.
+priv fn full(doc: docling.doc.Doc) -> bool {
+    doc.pool.len() > 268_435_456 || doc.cells.len() > 10_000_000 || doc.nodes.len() > 10_000_000
+}
+
+@derive(Copy)
+priv struct ShownCell {
+    cell: ExpandedCell
+    text: docling.doc.Span
+    rich: bool
+    rows: u64
+    cols: u64
+}
+
+/// The first row that ends behind `at`.
+priv fn first_row(rows: [ExpandedRow], at: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = rows.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if rows[mid].row_start + rows[mid].repeat <= at { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+/// The first cell that ends behind `at`.
+priv fn first_cell(cells: [ExpandedCell], at: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = cells.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if cells[mid].col_start + cells[mid].repeat <= at { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+priv fn add_table_region(
+    ctx: OdfCtx,
+    mut zip: docling.zip.Zip,
+    in_styles: bool,
+    mut doc: docling.doc.Doc,
+    rows: [ExpandedRow],
+    parent: u32,
+    layer: docling.doc.Layer,
+    min_row: u64,
+    max_row: u64,
+    min_col: u64,
+    max_col: u64,
+    has_prov: bool,
+    prov: docling.doc.Prov,
+    mut comments: OdfComments,
+    depth: u32,
+) {
+    let height = (max_row - min_row + 1).to_u32()
+    let width = (max_col - min_col + 1).to_u32()
+    if height == 0 || width == 0 { return }
+
+    let table_id = doc.open_table(parent)
+    let last_table = doc.nodes[table_id.to_u64()].ord.to_u64()
+    doc.set_layer(table_id, layer)
+    if has_prov { doc.add_prov(table_id, prov) }
+
+    let dom = dom_of(ctx, in_styles)
+    let cells: Vec<docling.doc.Cell> = []
+
+    // A sheet has a region for each table in it, so go straight to the rows of this one.
+    for ri in first_row(rows, min_row)..rows.len() {
+        let r_start = rows[ri].row_start
+        if r_start > max_row { break }
+        // A repeated row shows the same cells each time. Their text is stored once.
+        let shown: Vec<ShownCell> = []
+        for ci in first_cell(rows[ri].cells.view_of(), min_col)..rows[ri].cells.len() {
+            let ec = rows[ri].cells[ci]
+            if ec.col_start > max_col { break }
+            if ec.covered { continue }
+            let del = del_of(ctx, in_styles)
+            let txt = cell_text(dom, ctx.on, del, ec.node)
+            shown.push(ShownCell {
+                cell: ec
+                text: doc.put(txt.view_of())
+                rich: cell_is_rich(dom, ctx, del, ec.node)
+                rows: match dom.attr(ec.node, ctx.on.table_rows_spanned) {
+                    .Some(v) => parse_odf_span(v).to_u64(),
+                    .None => 1u64,
+                }
+                cols: match dom.attr(ec.node, ctx.on.table_cols_spanned) {
+                    .Some(v) => parse_odf_span(v).to_u64(),
+                    .None => 1u64,
+                }
+            })
+        }
+        for r_off in 0..rows[ri].repeat {
+            let row_idx = r_start + r_off
+            if row_idx < min_row || row_idx > max_row { continue }
+            for si in 0..shown.len() {
+                let ShownCell { cell: ec, text: tspan, rich: is_rich, rows: rs_raw, cols: cs_raw } = shown[si]
+                // odfdo gives copies of cells with a repeat count, even 1, and docling doesn't know their comments.
+                let copy = dom.attr(rows[ri].node, ctx.on.table_rows_repeated) is .Some(_)
+                    || dom.attr(ec.node, ctx.on.table_cols_repeated) is .Some(_)
+                if copy { comments.copies += 1 }
+                if !is_rich && comments.threads.len() > 0 {
+                    let pblocks: Vec<u32> = []
+                    let cc = dom.first(ec.node)
+                    while cc != docling.xml.NONE {
+                        let cnm = dom.name(cc)
+                        if cnm == ctx.on.text_p || cnm == ctx.on.text_h { pblocks.push(cc) }
+                        cc = dom.next(cc)
+                    }
+                    if pblocks.len() > 0 {
+                        comments.attach(mut doc, table_id, pblocks.view_of())
+                    }
+                }
+                for c_off in 0..ec.repeat {
+                    let col_idx = ec.col_start + c_off
+                    if col_idx < min_col || col_idx > max_col { continue }
+                    let rs = std.num.min(rs_raw, max_row - row_idx + 1).to_u32()
+                    let cs = std.num.min(cs_raw, max_col - col_idx + 1).to_u32()
+                    let adj_r = (row_idx - min_row).to_u32()
+                    let adj_c = (col_idx - min_col).to_u32()
+                    let rich_ref: u32 = docling.doc.NONE
+                    // Every repeat of a rich cell adds its content again. Over the limit `convert` fails.
+                    if is_rich && !full(doc) {
+                        // Upstream uses `len(doc.tables) - 1` at the moment each rich cell is created,
+                        // which increments if an earlier rich cell added a nested table.
+                        let gname = std.bytes.Bytes.new()
+                        gname.push_str("rich_cell_group_")
+                        gname.push_u64(last_table)
+                        gname.push_byte('_')
+                        gname.push_u64(adj_c.to_u64())
+                        gname.push_byte('_')
+                        gname.push_u64(adj_r.to_u64())
+                        let before = doc.nodes.len()
+                        let grp = doc.group(.Unspecified, gname.view_of(), table_id)
+                        doc.set_layer(grp, layer)
+                        let cc = dom.first(ec.node)
+                        while cc != docling.xml.NONE {
+                            if !dom.is_text(cc) && !is_deleted(del_of(ctx, in_styles), cc) {
+                                let _ = add_odf_child(ctx, mut zip, in_styles, mut doc, cc, grp, layer, mut comments, depth + 1)
+                            }
+                            cc = dom.next(cc)
+                        }
+                        last_table = latest_table_ord(doc, before) ?? last_table
+                        rich_ref = grp
+                    }
+                    cells.push(docling.doc.Cell {
+                        row: adj_r
+                        row_end: adj_r + rs
+                        col: adj_c
+                        col_end: adj_c + cs
+                        row_span: rs
+                        col_span: cs
+                        text: tspan
+                        flags: if adj_r == 0 { docling.doc.COL_HEADER } else { 0u8 }
+                        rich: rich_ref
+                    })
+                }
+                if copy { comments.copies -= 1 }
+            }
+        }
+    }
+    doc.fill_table(table_id, cells.view_of(), height, width)
+}
+
+priv fn add_odf_table(
+    ctx: OdfCtx,
+    mut zip: docling.zip.Zip,
+    in_styles: bool,
+    mut doc: docling.doc.Doc,
+    tbl: u32,
+    parent: u32,
+    layer: docling.doc.Layer,
+    mut comments: OdfComments,
+    depth: u32,
+) {
+    if depth >= docling.MAX_DEPTH { return }
+    let dom = dom_of(ctx, in_styles)
+    let del = del_of(ctx, in_styles)
+    let budget: u64 = DEFAULT_MAX_REPEATED_CELLS
+    let rows = expand_table(dom, ctx.on, del, tbl, false, mut budget, true)
+    let (_, min_r, max_r, min_c, max_c) = find_true_data_bounds(dom, ctx.on, del, rows.view_of())
+    let dummy_prov = docling.doc.Prov { page: 0, l: 0.0, t: 0.0, r: 0.0, b: 0.0 }
+    add_table_region(ctx, mut zip, in_styles, mut doc, rows.view_of(), parent, layer, min_r, max_r, min_c, max_c, false, dummy_prov, mut comments, depth)
+}
+
+priv fn add_odf_child(
+    ctx: OdfCtx,
+    mut zip: docling.zip.Zip,
+    in_styles: bool,
+    mut doc: docling.doc.Doc,
+    el: u32,
+    parent: u32,
+    layer: docling.doc.Layer,
+    mut comments: OdfComments,
+    depth: u32,
+) -> Option<OdfListState> {
+    if depth >= docling.MAX_DEPTH { return .None }
+    let dom = dom_of(ctx, in_styles)
+    if dom.is_text(el) || is_deleted(del_of(ctx, in_styles), el) { return .None }
+    let nm = dom.name(el)
+    if nm == ctx.on.text_h {
+        add_heading(ctx, in_styles, mut doc, el, parent, layer, mut comments)
+    } else if nm == ctx.on.text_p {
+        add_paragraph(ctx, mut zip, in_styles, mut doc, el, parent, layer, mut comments)
+    } else if nm == ctx.on.text_list {
+        return add_odf_list(ctx, in_styles, mut doc, el, parent, layer, false, 1, .None, false, mut comments, depth + 1)
+    } else if nm == ctx.on.table_table {
+        add_odf_table(ctx, mut zip, in_styles, mut doc, el, parent, layer, mut comments, depth + 1)
+    } else if nm == ctx.on.text_section {
+        let eff_layer = match dom.attr(el, ctx.on.text_display) {
+            .Some(v) if v == b"none" => docling.doc.Layer.Invisible,
+            _ => layer,
+        }
+        add_odf_children(ctx, mut zip, in_styles, mut doc, el, parent, eff_layer, mut comments, depth + 1)
+    } else if nm == ctx.on.draw_frame {
+        let chart_count = add_charts_in(ctx, mut zip, in_styles, mut doc, el, parent, layer)
+        let imgs = collect_descendant_images(dom, ctx.on, del_of(ctx, in_styles), el)
+        let _ = add_images_in(ctx, mut zip, in_styles, mut doc, imgs.view_of(), parent, layer, chart_count > 0)
+    } else {
+        let imgs = collect_descendant_images(dom, ctx.on, del_of(ctx, in_styles), el)
+        if imgs.len() > 0 {
+            let _ = add_images_in(ctx, mut zip, in_styles, mut doc, imgs.view_of(), parent, layer, false)
+        }
+    }
+    .None
+}
+
+priv fn add_odf_children(
+    ctx: OdfCtx,
+    mut zip: docling.zip.Zip,
+    in_styles: bool,
+    mut doc: docling.doc.Doc,
+    container: u32,
+    parent: u32,
+    layer: docling.doc.Layer,
+    mut comments: OdfComments,
+    depth: u32,
+) {
+    if depth >= docling.MAX_DEPTH { return }
+    let dom = dom_of(ctx, in_styles)
+    let prev_list: Option<OdfListState> = .None
+    let c = dom.first(container)
+    while c != docling.xml.NONE {
+        if !dom.is_text(c) && !is_deleted(del_of(ctx, in_styles), c) {
+            if dom.name(c) == ctx.on.text_list {
+                prev_list = add_odf_list(
+                    ctx, in_styles, mut doc, c, parent, layer,
+                    false, 1, prev_list, false, mut comments, depth + 1,
+                )
+            } else {
+                prev_list = .None
+                let _ = add_odf_child(ctx, mut zip, in_styles, mut doc, c, parent, layer, mut comments, depth + 1)
+            }
+        }
+        c = dom.next(c)
+    }
+}
+
+// =========================================================================
+// ODT: annotations, hidden text, footnotes, master-page headers/footers
+// =========================================================================
+
+priv fn set_deleted(mut ctx: OdfCtx, in_styles: bool, node: u32) {
+    if in_styles {
+        ctx.deleted_styles[node.to_u64()] = true
+    } else {
+        ctx.deleted_content[node.to_u64()] = true
+    }
+}
+
+priv fn detach_annotations(mut ctx: OdfCtx, in_styles: bool, root: u32) -> OdfComments {
+    let to_del_tracked: Vec<u32> = []
+    {
+        let dom = dom_of(ctx, in_styles)
+        let end = dom.end(root)
+        // 1. Delete `office:annotation` inside `text:tracked-changes`.
+        for i in root + 1..end {
+            if dom.name(i) == ctx.on.office_annotation && dom.inside(i, ctx.on.text_tracked_changes) {
+                to_del_tracked.push(i)
+            }
+        }
+    }
+    for k in 0..to_del_tracked.len() {
+        set_deleted(mut ctx, in_styles, to_del_tracked[k])
+    }
+
+    let c_names: Vec<std.bytes.Bytes> = []
+    let c_parents: Vec<std.bytes.Bytes> = []
+    let c_texts: Vec<std.bytes.Bytes> = []
+    let c_anchors: Vec<u32> = []
+    let to_del_ann: Vec<u32> = []
+
+    {
+        let dom = dom_of(ctx, in_styles)
+        let del = del_of(ctx, in_styles)
+        let end = dom.end(root)
+
+        for i in root + 1..end {
+            if dom.name(i) != ctx.on.office_annotation { continue }
+            if is_deleted(del, i) { continue }
+            // Find enclosing `text:p` or `text:h` anchor.
+            let anchor = dom.parent(i)
+            while anchor != docling.xml.NONE && dom.name(anchor) != ctx.on.text_p && dom.name(anchor) != ctx.on.text_h {
+                anchor = dom.parent(anchor)
+            }
+            let meta = std.bytes.Bytes.new()
+            let creator = dom.child(i, ctx.on.dc_creator)
+            if creator != docling.xml.NONE {
+                let ct = dom.head_text(creator)
+                if ct.len() > 0 {
+                    meta.push_str("author: ")
+                    meta.push_bytes(ct)
+                    // `meta:creator-initials | loext:sender-initials`
+                    let init_txt: [u8] = ""
+                    let ch = dom.first(i)
+                    while ch != docling.xml.NONE {
+                        if !dom.is_text(ch) {
+                            let cnm = dom.name(ch)
+                            if cnm == ctx.on.meta_creator_initials || cnm == ctx.on.loext_sender_initials {
+                                init_txt = dom.head_text(ch)
+                                break
+                            }
+                        }
+                        ch = dom.next(ch)
+                    }
+                    if init_txt.len() > 0 {
+                        meta.push_str(" (")
+                        meta.push_bytes(init_txt)
+                        meta.push_byte(')')
+                    }
+                }
+            }
+            let date = dom.child(i, ctx.on.dc_date)
+            if date != docling.xml.NONE {
+                let dt = dom.head_text(date)
+                if dt.len() > 0 {
+                    if meta.len() > 0 { meta.push_str(", ") }
+                    meta.push_str("time: ")
+                    meta.push_bytes(dt)
+                }
+            }
+            let tc = odf_text_content(dom, ctx.on, del, i)
+            let body_txt = docling.text.strip(tc.view_of())
+
+            let aname: [u8] = match dom.attr(i, ctx.on.office_name) {
+                .Some(v) => v,
+                .None => "",
+            }
+            let pname: [u8] = ""
+            for a in dom.attrs(i) {
+                if ctx.names.local(a.name) == b"parent-name" {
+                    pname = dom.value(a)
+                    break
+                }
+            }
+            to_del_ann.push(i)
+
+            let formatted = std.bytes.Bytes.new()
+            if meta.len() > 0 && body_txt.len() > 0 {
+                formatted.push_byte('[')
+                formatted.push_bytes(meta.view_of())
+                formatted.push_str("]: ")
+                formatted.push_bytes(body_txt)
+            } else if meta.len() > 0 {
+                formatted.push_byte('[')
+                formatted.push_bytes(meta.view_of())
+                formatted.push_byte(']')
+            } else if body_txt.len() > 0 {
+                formatted.push_bytes(body_txt)
+            } else {
+                continue
+            }
+            c_names.push(make_bytes(aname))
+            c_parents.push(make_bytes(pname))
+            c_texts.push(formatted)
+            c_anchors.push(anchor)
+        }
+    }
+    for k in 0..to_del_ann.len() {
+        set_deleted(mut ctx, in_styles, to_del_ann[k])
+    }
+
+    // Build reply threads.
+    let n = c_texts.len()
+    if n == 0 { return OdfComments.empty() }
+    let idx_by_name: std.SecureMap<str, u64> = std.SecureMap.with_key(ctx.idx.sip_key)
+    for i in 0..n {
+        if c_names[i].len() > 0 {
+            let ns = try { std.text.from_utf8_slice(c_names[i].view_of())? } catch { std.Malformed { .. } => "" }
+            if ns.len() > 0 && !idx_by_name.contains_str(ns) {
+                idx_by_name.insert(move ns, i)
+            }
+        }
+    }
+    let roots: Vec<u64> = []
+    let replies: Vec<Vec<u64>> = []
+    for _ in 0..n { replies.push([]) }
+    for i in 0..n {
+        let p_opt: Option<u64> = if c_parents[i].len() > 0 {
+            let ps = try { std.text.from_utf8_slice(c_parents[i].view_of())? } catch { std.Malformed { .. } => "" }
+            idx_by_name.get_cloned_str(ps)
+        } else {
+            .None
+        }
+        match p_opt {
+            .Some(pi) if pi != i => replies[pi].push(i),
+            _ => roots.push(i),
+        }
+    }
+
+    let visited: Vec<bool> = Vec.filled(n, false)
+    let threads: Vec<CommentThread> = []
+    let order: Vec<u64> = []
+    for i in 0..roots.len() { order.push(roots[i]) }
+    for i in 0..n { order.push(i) }
+
+    let thread_num: u64 = 1
+    for oi in 0..order.len() {
+        let start = order[oi]
+        if visited[start] { continue }
+        let t_comments: Vec<std.bytes.Bytes> = []
+        let stack: Vec<u64> = [start]
+        while (try stack.pop()).ok() is .Some(cur) {
+            if visited[cur] { continue }
+            visited[cur] = true
+            t_comments.push(make_bytes(c_texts[cur].view_of()))
+            let rlen = replies[cur].len()
+            while rlen > 0 {
+                rlen -= 1
+                stack.push(replies[cur][rlen])
+            }
+        }
+        threads.push(CommentThread {
+            index: thread_num
+            anchor: c_anchors[start]
+            comments: t_comments
+            attached: false
+        })
+        thread_num += 1
+    }
+    OdfComments.new(move threads)
+}
+
+priv fn detach_hidden_text(mut ctx: OdfCtx, in_styles: bool, root: u32) {
+    let to_del: Vec<u32> = []
+    {
+        let dom = dom_of(ctx, in_styles)
+        let end = dom.end(root)
+        // Hidden `text:p | text:h` inside `text:list-item | table:table-cell | text:note`
+        for i in root + 1..end {
+            let nm = dom.name(i)
+            if (nm == ctx.on.text_p || nm == ctx.on.text_h) && hides_text(dom, ctx.content, ctx.styles, ctx.idx, ctx.on, i) {
+                if dom.inside(i, ctx.on.text_list_item)
+                    || dom.inside(i, ctx.on.table_cell)
+                    || dom.inside(i, ctx.on.text_note) {
+                    to_del.push(i)
+                }
+            }
+        }
+        // Hidden `text:span | text:a` unless enclosed in a hidden `text:p | text:h`.
+        for i in root + 1..end {
+            let nm = dom.name(i)
+            if (nm == ctx.on.text_span || nm == ctx.on.text_a) && hides_text(dom, ctx.content, ctx.styles, ctx.idx, ctx.on, i) {
+                let p = dom.parent(i)
+                while p != docling.xml.NONE && dom.name(p) != ctx.on.text_p && dom.name(p) != ctx.on.text_h {
+                    p = dom.parent(p)
+                }
+                if p == docling.xml.NONE || !hides_text(dom, ctx.content, ctx.styles, ctx.idx, ctx.on, p) {
+                    to_del.push(i)
+                }
+            }
+        }
+    }
+    for k in 0..to_del.len() {
+        set_deleted(mut ctx, in_styles, to_del[k])
+    }
+}
+
+priv fn add_odt_footnotes(
+    ctx: OdfCtx,
+    mut doc: docling.doc.Doc,
+    root: u32,
+    mut comments: OdfComments,
+) {
+    let dom = dom_of(ctx, false)
+    let del = ctx.deleted_content.view_of()
+    let end = dom.end(root)
+    let i = root + 1
+    while i < end {
+        if is_deleted(del, i) {
+            i = dom.end(i)
+            continue
+        }
+        if dom.name(i) == ctx.on.text_note {
+            let nb = dom.child(i, ctx.on.text_note_body)
+            if nb != docling.xml.NONE {
+                let tc = odf_text_content(dom, ctx.on, del, nb)
+                let tr = docling.text.strip(tc.view_of())
+                if tr.len() > 0 {
+                    let fid = doc.text(.Footnote, tr, docling.doc.BODY)
+                    doc.set_layer(fid, .Furniture)
+                    let pblocks: Vec<u32> = []
+                    let nb_end = dom.end(nb)
+                    for k in nb + 1..nb_end {
+                        let knm = dom.name(k)
+                        if knm == ctx.on.text_p || knm == ctx.on.text_h { pblocks.push(k) }
+                    }
+                    comments.attach(mut doc, fid, pblocks.view_of())
+                }
+            }
+        }
+        i += 1
+    }
+}
+
+priv fn master_for_style(ctx: OdfCtx, family: [u8], sname: [u8]) -> Option<std.bytes.Bytes> {
+    if sname.len() == 0 { return .None }
+    let cur = make_bytes(sname)
+    let seen: Vec<std.bytes.Bytes> = []
+    let steps: u32 = 0
+    while steps < 64 {
+        steps += 1
+        let dup = false
+        for si in 0..seen.len() {
+            if seen[si].view_of() == cur.view_of() { dup = true; break }
+        }
+        if dup { break }
+        seen.push(make_bytes(cur.view_of()))
+        let sref = lookup_style(ctx.idx, family, cur.view_of()) ?? break
+        let sdom = pick_dom(sref.in_styles, ctx.content, ctx.styles)
+        if sdom.attr(sref.node, ctx.on.style_master_page_name) is .Some(mp) && mp.len() > 0 {
+            return .Some(make_bytes(mp))
+        }
+        match sdom.attr(sref.node, ctx.on.style_parent_style_name) {
+            .Some(pn) if pn.len() > 0 => { cur = make_bytes(pn) },
+            _ => break,
+        }
+    }
+    .None
+}
+
+priv fn add_odt_headers_footers(mut ctx: OdfCtx, mut zip: docling.zip.Zip, mut doc: docling.doc.Doc, body_root: u32) {
+    if !ctx.has_styles { return }
+    let ms = ctx.styles.find(docling.xml.ROOT, ctx.on.office_master_styles)
+    if ms == docling.xml.NONE { return }
+
+    let master_names: Vec<std.bytes.Bytes> = []
+    let master_nodes: Vec<u32> = []
+    let c = ctx.styles.first(ms)
+    while c != docling.xml.NONE {
+        if ctx.styles.name(c) == ctx.on.style_master_page {
+            if ctx.styles.attr(c, ctx.on.style_name) is .Some(mn) {
+                master_names.push(make_bytes(mn))
+                master_nodes.push(c)
+            }
+        }
+        c = ctx.styles.next(c)
+    }
+    if master_nodes.len() == 0 { return }
+
+    // Find master index by name, or `master_nodes.len()`.
+    let selected: Vec<u64> = []
+    let seen: Vec<bool> = Vec.filled(master_nodes.len(), false)
+
+    let default_idx: u64 = 0
+    for i in 0..master_names.len() {
+        if master_names[i].view_of() == b"Standard" { default_idx = i; break }
+    }
+
+    let first = true
+    let dom = dom_of(ctx, false)
+    let end = dom.end(body_root)
+    for i in body_root + 1..end {
+        let nm = dom.name(i)
+        if nm != ctx.on.text_p && nm != ctx.on.text_h && nm != ctx.on.table_table { continue }
+        // Check ancestors up to `body_root`.
+        let skip = false
+        let anc = dom.parent(i)
+        while anc != docling.xml.NONE && anc != body_root {
+            let anm = dom.name(anc)
+            if anm == ctx.on.table_table || anm == ctx.on.draw_frame || anm == ctx.on.text_note
+                || anm == ctx.on.office_annotation || anm == ctx.on.text_tracked_changes {
+                skip = true
+                break
+            }
+            if anm == ctx.on.text_section {
+                if dom.attr(anc, ctx.on.text_display) is .Some(d) && d == b"none" {
+                    skip = true
+                    break
+                }
+            }
+            anc = dom.parent(anc)
+        }
+        if skip { continue }
+
+        let fam: [u8] = if nm == ctx.on.table_table { "table" } else { "paragraph" }
+        let sname: [u8] = match dom.attr(i, if nm == ctx.on.table_table { ctx.on.table_style_name } else { ctx.on.text_style_name }) {
+            .Some(v) => v,
+            .None => "",
+        }
+        let m_opt = master_for_style(ctx, fam, sname)
+        if first && m_opt.is_none() {
+            if !seen[default_idx] {
+                seen[default_idx] = true
+                selected.push(default_idx)
+            }
+        }
+        first = false
+        if m_opt is .Some(mname) {
+            for mi in 0..master_names.len() {
+                if master_names[mi].view_of() == mname.view_of() {
+                    if !seen[mi] {
+                        seen[mi] = true
+                        selected.push(mi)
+                    }
+                    break
+                }
+            }
+        }
+    }
+    if first && !seen[default_idx] {
+        seen[default_idx] = true
+        selected.push(default_idx)
+    }
+
+    // Follow `style:next-style-name` transitively.
+    let si: u64 = 0
+    while si < selected.len() {
+        let mnode = master_nodes[selected[si]]
+        if ctx.styles.attr(mnode, ctx.on.style_next_style_name) is .Some(nxt) && nxt.len() > 0 {
+            for mi in 0..master_names.len() {
+                if master_names[mi].view_of() == nxt {
+                    if !seen[mi] {
+                        seen[mi] = true
+                        selected.push(mi)
+                    }
+                    break
+                }
+            }
+        }
+        si += 1
+    }
+
+    let part_tags: [u32; 6] = [
+        ctx.on.style_header, ctx.on.style_header_left, ctx.on.style_header_first,
+        ctx.on.style_footer, ctx.on.style_footer_left, ctx.on.style_footer_first,
+    ]
+    for k in 0..selected.len() {
+        let mnode = master_nodes[selected[k]]
+        for ti in 0..6 {
+            let part = ctx.styles.child(mnode, part_tags[ti])
+            if part == docling.xml.NONE { continue }
+            if ctx.styles.attr(part, ctx.on.style_display) is .Some(d) && (d == b"false" || d == b"0") {
+                continue
+            }
+            let p_comments = detach_annotations(mut ctx, true, part)
+            detach_hidden_text(mut ctx, true, part)
+            let tc = odf_text_content(ctx.styles, ctx.on, ctx.deleted_styles.view_of(), part)
+            let has_media = ctx.styles.find(part, ctx.on.table_table) != docling.xml.NONE
+                || ctx.styles.find(part, ctx.on.draw_image) != docling.xml.NONE
+                || ctx.styles.find(part, ctx.on.draw_object) != docling.xml.NONE
+            if docling.text.strip(tc.view_of()).len() == 0 && !has_media {
+                p_comments.attach_rest(mut doc)
+                continue
+            }
+            let gname: [u8] = if ti < 3 { "page header" } else { "page footer" }
+            let grp = doc.group(.Section, gname, docling.doc.BODY)
+            doc.set_layer(grp, .Furniture)
+            add_odf_children(ctx, mut zip, true, mut doc, part, grp, .Furniture, mut p_comments, 0)
+            p_comments.attach_rest(mut doc)
+        }
+    }
+}
+
+priv fn convert_odt(mut ctx: OdfCtx, mut zip: docling.zip.Zip, mut doc: docling.doc.Doc, root: u32) {
+    let comments = detach_annotations(mut ctx, false, root)
+    detach_hidden_text(mut ctx, false, root)
+    add_odf_children(ctx, mut zip, false, mut doc, root, docling.doc.BODY, .Body, mut comments, 0)
+    add_odt_footnotes(ctx, mut doc, root, mut comments)
+    comments.attach_rest(mut doc)
+    add_odt_headers_footers(mut ctx, mut zip, mut doc, root)
+}
+
+// =========================================================================
+// ODP (Presentation)
+// =========================================================================
+
+priv fn is_odp_notes_field_class(c: [u8]) -> bool {
+    c == b"page" || c == b"page-number" || c == b"date-time" || c == b"header" || c == b"footer"
+}
+
+priv fn is_slide_title_element(dom: docling.xml.Dom, on: OdfNames, el: u32, is_first_text: bool) -> bool {
+    if dom.attr(el, on.pres_class) is .Some(pc) && pc == b"title" { return true }
+    is_first_text && dom.name(el) == on.draw_custom_shape
+}
+
+priv fn slide_has_visible_title(dom: docling.xml.Dom, names: docling.xml.Names, on: OdfNames, del: [bool], page: u32) -> bool {
+    let seen_text = false
+    let c = dom.first(page)
+    while c != docling.xml.NONE {
+        if !dom.is_text(c) && !is_deleted(del, c) {
+            let nm = dom.name(c)
+            if nm != on.pres_notes && names.local(nm) != b"par" {
+                if is_slide_title_element(dom, on, c, !seen_text) { return true }
+                let rec = odf_text_recursive(dom, on, del, c, false)
+                if clean_text_lines(rec.view_of()).len() > 0 { seen_text = true }
+            }
+        }
+        c = dom.next(c)
+    }
+    false
+}
+
+priv fn is_slide_hidden(ctx: OdfCtx, page: u32) -> bool {
+    let sname = match ctx.content.attr(page, ctx.on.draw_style_name) {
+        .Some(v) => v,
+        .None => return false,
+    }
+    let sref = lookup_style(ctx.idx, "drawing-page", sname) ?? return false
+    let sdom = pick_dom(sref.in_styles, ctx.content, ctx.styles)
+    let props = sdom.child(sref.node, ctx.on.style_draw_page_props)
+    if props == docling.xml.NONE { return false }
+    match sdom.attr(props, ctx.on.pres_visibility) {
+        .Some(v) => v == b"hidden",
+        .None => false,
+    }
+}
+
+priv fn hide_subtree_body(mut doc: docling.doc.Doc, root: u32) {
+    let stack: Vec<u32> = [root]
+    while (try stack.pop()).ok() is .Some(id) {
+        if doc.nodes[id.to_u64()].layer == .Body {
+            doc.nodes[id.to_u64()].layer = .Invisible
+        }
+        let c = doc.nodes[id.to_u64()].first
+        while c != docling.doc.NONE {
+            stack.push(c)
+            c = doc.nodes[c.to_u64()].next
+        }
+    }
+}
+
+priv fn walk_textbox_children(
+    ctx: OdfCtx,
+    mut doc: docling.doc.Doc,
+    container: u32,
+    parent: u32,
+    is_title: bool,
+    layer: docling.doc.Layer,
+) {
+    let dom = dom_of(ctx, false)
+    let prev_list: Option<OdfListState> = .None
+    let dummy_comments = OdfComments.empty()
+    let c = dom.first(container)
+    while c != docling.xml.NONE {
+        if !dom.is_text(c) && !is_deleted(ctx.deleted_content.view_of(), c) {
+            let nm = dom.name(c)
+            if nm == ctx.on.text_h {
+                prev_list = .None
+                add_heading(ctx, false, mut doc, c, parent, layer, mut dummy_comments)
+            } else if nm == ctx.on.text_p {
+                prev_list = .None
+                let runs = odf_text_runs(dom, ctx, ctx.deleted_content.view_of(), c, 0, false, "", 0)
+                let lbl: docling.doc.Label = if is_title { .Title } else { .Text }
+                let _ = add_odf_text_runs(mut doc, move runs, lbl, parent, layer)
+            } else if nm == ctx.on.text_list {
+                prev_list = add_odf_list(
+                    ctx, false, mut doc, c, parent, layer,
+                    false, 1, prev_list, false, mut dummy_comments, 0,
+                )
+            }
+        }
+        c = dom.next(c)
+    }
+}
+
+priv fn walk_slide_frame(
+    ctx: OdfCtx,
+    mut zip: docling.zip.Zip,
+    mut doc: docling.doc.Doc,
+    frame: u32,
+    parent: u32,
+    is_title: bool,
+) {
+    let chart_count = add_charts_in(ctx, mut zip, false, mut doc, frame, parent, .Body)
+    let dummy_comments = OdfComments.empty()
+
+    let end = ctx.content.end(frame)
+    let t = ctx.content.find_from(frame + 1, end, ctx.on.table_table)
+    while t != docling.xml.NONE {
+        add_odf_table(ctx, mut zip, false, mut doc, t, parent, .Body, mut dummy_comments, 0)
+        t = ctx.content.find_from(t + 1, end, ctx.on.table_table)
+    }
+
+    let imgs = collect_descendant_images(ctx.content, ctx.on, ctx.deleted_content.view_of(), frame)
+    let before = doc.nodes.len()
+    let _ = add_odf_images(ctx.content, ctx.on, mut zip, mut doc, imgs.view_of(), parent, .Body, chart_count > 0)
+    add_track(ctx, mut doc, frame, parent, if doc.nodes.len() > before { before.to_u32() } else { docling.doc.NONE })
+
+    let tb = ctx.content.find_from(frame + 1, end, ctx.on.draw_text_box)
+    while tb != docling.xml.NONE {
+        walk_textbox_children(ctx, mut doc, tb, parent, is_title, .Body)
+        tb = ctx.content.find_from(tb + 1, end, ctx.on.draw_text_box)
+    }
+}
+
+priv fn walk_slide_element(
+    ctx: OdfCtx,
+    mut zip: docling.zip.Zip,
+    mut doc: docling.doc.Doc,
+    el: u32,
+    parent: u32,
+    is_title: bool,
+    depth: u32,
+) {
+    if depth >= docling.MAX_DEPTH { return }
+    let dom = dom_of(ctx, false)
+    let nm = dom.name(el)
+    if nm == ctx.on.draw_g {
+        let c = dom.first(el)
+        while c != docling.xml.NONE {
+            if !dom.is_text(c) { walk_slide_element(ctx, mut zip, mut doc, c, parent, false, depth + 1) }
+            c = dom.next(c)
+        }
+    } else if nm == ctx.on.draw_frame {
+        walk_slide_frame(ctx, mut zip, mut doc, el, parent, is_title)
+    } else {
+        walk_textbox_children(ctx, mut doc, el, parent, is_title, .Body)
+    }
+}
+
+priv fn walk_slide_notes(ctx: OdfCtx, mut doc: docling.doc.Doc, notes: u32, parent: u32) {
+    let dom = dom_of(ctx, false)
+    let c = dom.first(notes)
+    while c != docling.xml.NONE {
+        if !dom.is_text(c) {
+            if dom.attr(c, ctx.on.pres_class) is .Some(pc) && is_odp_notes_field_class(pc) {
+                c = dom.next(c)
+                continue
+            }
+            if dom.name(c) == ctx.on.draw_frame {
+                let end = dom.end(c)
+                let tb = dom.find_from(c + 1, end, ctx.on.draw_text_box)
+                while tb != docling.xml.NONE {
+                    walk_textbox_children(ctx, mut doc, tb, parent, false, .Notes)
+                    tb = dom.find_from(tb + 1, end, ctx.on.draw_text_box)
+                }
+            } else {
+                walk_textbox_children(ctx, mut doc, c, parent, false, .Notes)
+            }
+        }
+        c = dom.next(c)
+    }
+}
+
+priv fn convert_odp(ctx: OdfCtx, mut zip: docling.zip.Zip, mut doc: docling.doc.Doc, root: u32) {
+    let dom = dom_of(ctx, false)
+    let slide_idx: u64 = 0
+    let c = dom.first(root)
+    while c != docling.xml.NONE {
+        if dom.name(c) == ctx.on.draw_page {
+            let gname = std.bytes.Bytes.new()
+            gname.push_str("slide-")
+            gname.push_u64(slide_idx)
+            let slide_group = doc.group(.Chapter, gname.view_of(), docling.doc.BODY)
+
+            if !slide_has_visible_title(dom, ctx.names, ctx.on, ctx.deleted_content.view_of(), c) {
+                let sname = match dom.attr(c, ctx.on.draw_name) {
+                    .Some(v) if v.len() > 0 => make_bytes(v),
+                    _ => {
+                        let b = std.bytes.Bytes.new()
+                        b.push_str("slide-")
+                        b.push_u64(slide_idx + 1)
+                        b
+                    },
+                }
+                let _ = doc.text(.Title, sname.view_of(), slide_group)
+            }
+
+            let seen_text = false
+            let el = dom.first(c)
+            while el != docling.xml.NONE {
+                if !dom.is_text(el) {
+                    let enm = dom.name(el)
+                    if enm == ctx.on.pres_notes {
+                        walk_slide_notes(ctx, mut doc, el, slide_group)
+                    } else if ctx.names.local(enm) != b"par" {
+                        let rec = odf_text_recursive(dom, ctx.on, ctx.deleted_content.view_of(), el, false)
+                        let has_text = clean_text_lines(rec.view_of()).len() > 0
+                        let is_title = is_slide_title_element(dom, ctx.on, el, !seen_text)
+                        if has_text { seen_text = true }
+                        walk_slide_element(ctx, mut zip, mut doc, el, slide_group, is_title, 0)
+                    }
+                }
+                el = dom.next(el)
+            }
+
+            if is_slide_hidden(ctx, c) {
+                hide_subtree_body(mut doc, slide_group)
+            }
+            slide_idx += 1
+        }
+        c = dom.next(c)
+    }
+}
+
+// =========================================================================
+// ODS (Spreadsheet)
+// =========================================================================
+
+priv fn convert_ods(ctx: OdfCtx, mut zip: docling.zip.Zip, mut doc: docling.doc.Doc, root: u32) {
+    let dom = dom_of(ctx, false)
+    let budget: u64 = DEFAULT_MAX_REPEATED_CELLS
+    let page_no: u32 = 0
+    let dummy_comments = OdfComments.empty()
+
+    let c = dom.first(root)
+    while c != docling.xml.NONE {
+        if dom.name(c) == ctx.on.table_table {
+            page_no += 1
+            let rows = expand_table(dom, ctx.on, ctx.deleted_content.view_of(), c, true, mut budget, true)
+            // Upstream `OdsDocumentBackend._get_sheet_content_layer` checks
+            // `table.get_attribute("table:display") == "false"`, but `odfdo` decodes
+            // `table:display="false"` as Python `bool` `False` (`False == "false"` is False),
+            // so ODS sheets always stay on the Body layer in upstream 2.159.2.
+            let layer: docling.doc.Layer = .Body
+            let sname = std.bytes.Bytes.new()
+            sname.push_str("sheet: ")
+            sname.push_bytes(dom.attr(c, ctx.on.table_name) ?? "None")
+            let sheet_group = doc.group(.Section, sname.view_of(), docling.doc.BODY)
+            doc.set_layer(sheet_group, layer)
+
+            let regions = find_ods_table_regions(dom, ctx.on, ctx.deleted_content.view_of(), rows.view_of(), 0)
+            let page_w: f64 = 0.0
+            let page_h: f64 = 0.0
+            for ri in 0..regions.len() {
+                let (min_r, max_r, min_c, max_c) = regions[ri]
+                let r_edge = (max_c + 1).to_f64()
+                let b_edge = (max_r + 1).to_f64()
+                if r_edge > page_w { page_w = r_edge }
+                if b_edge > page_h { page_h = b_edge }
+                let prov = docling.doc.Prov {
+                    page: page_no
+                    l: min_c.to_f64()
+                    t: min_r.to_f64()
+                    r: r_edge
+                    b: b_edge
+                    bottom_left: false
+                    from: 0
+                    to: 0
+                }
+                add_table_region(
+                    ctx, mut zip, false, mut doc, rows.view_of(), sheet_group, layer,
+                    min_r, max_r, min_c, max_c, true, prov, mut dummy_comments, 0,
+                )
+            }
+
+            // Sheet-anchored images inside direct `<table:shapes>` children.
+            let sh = dom.first(c)
+            while sh != docling.xml.NONE {
+                if dom.name(sh) == ctx.on.table_shapes {
+                    let imgs = collect_descendant_images(dom, ctx.on, ctx.deleted_content.view_of(), sh)
+                    for ii in 0..imgs.len() {
+                        if load_odf_image_bytes(ctx.content, ctx.on, mut zip, imgs[ii]) is .Some(bytes) {
+                            if docling.image.size(bytes) is .Some(_) {
+                                let pid = doc.picture(sheet_group)
+                                doc.set_layer(pid, layer)
+                                let _ = docling.image.attach(mut doc, pid, move bytes, docling.image.DPI)
+                                doc.add_prov(pid, docling.doc.Prov {
+                                    page: page_no
+                                    l: 0.0
+                                    t: 0.0
+                                    r: 1.0
+                                    b: 1.0
+                                    bottom_left: false
+                                    from: 0
+                                    to: 0
+                                })
+                                if 1.0 > page_w { page_w = 1.0 }
+                                if 1.0 > page_h { page_h = 1.0 }
+                            }
+                        }
+                    }
+                }
+                sh = dom.next(sh)
+            }
+
+            doc.add_page(page_no, page_w, page_h)
+        }
+        c = dom.next(c)
+    }
+}

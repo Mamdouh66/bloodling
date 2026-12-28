@@ -1,0 +1,629 @@
+/// The document model: a flat node array over one text pool.
+///
+/// Every node (group, text, table, picture) is a `Node` in `Doc.nodes`, named by its index (a `u32`
+/// id). Parent, first child and next sibling are ids, so building a document appends to a few arrays
+/// and never allocates per node. All text lives in `Doc.pool`, and a `Span` names a piece of it.
+///
+/// Ids are not the JSON references. `#/texts/3` is the fourth node of kind `Text` in the order the
+/// nodes were added, and `Node.ord` holds that number.
+namespace docling.doc
+
+/// "No node", "no text", "no table".
+pub const NONE: u32 = 0xFFFF_FFFF
+/// Id of the body root. Pass it as the parent of top-level items.
+pub const BODY: u32 = 0
+/// Id of the furniture root (deprecated upstream, and always empty).
+pub const FURNITURE: u32 = 1
+
+/// A piece of `Doc.pool`.
+@derive(Copy, Eq)
+pub struct Span {
+    pub off: u32
+    pub len: u32
+}
+
+/// An absent string, which is not the same as an empty one.
+pub const NO_SPAN: Span = Span { off: NONE, len: 0 }
+/// An empty string.
+pub const EMPTY: Span = Span { off: 0, len: 0 }
+
+pub fn Span.is_some(s: Span) -> bool { s.off != NONE }
+
+/// Text formatting, as bits. `Fmt.NONE` (0) means "no formatting object" in JSON; `PLAIN` alone means
+/// a formatting object whose fields all have their default values.
+pub const PLAIN: u8 = 0x80
+pub const BOLD: u8 = 1
+pub const ITALIC: u8 = 2
+pub const UNDERLINE: u8 = 4
+pub const STRIKE: u8 = 8
+pub const SUB: u8 = 16
+pub const SUPER: u8 = 32
+
+@derive(Copy, Eq)
+pub struct Node {
+    pub kind: Kind
+    pub label: Label
+    pub layer: Layer
+    /// Formatting bits, or 0 for no formatting. Set `PLAIN` together with the others.
+    pub fmt: u8 = 0
+    /// List items only.
+    pub enumerated: bool = false
+    /// Unlinked by `remove`; not written, not counted.
+    pub dead: bool = false
+    /// Position among the nodes of the same kind.
+    pub ord: u32 = 0
+    pub parent: u32 = NONE
+    pub first: u32 = NONE
+    pub last: u32 = NONE
+    pub next: u32 = NONE
+    pub prev: u32 = NONE
+    /// Section headers only.
+    pub level: u32 = 1
+    /// The text of a text item, or the name of a group.
+    pub text: Span = EMPTY
+    /// The untreated text.
+    pub orig: Span = EMPTY
+    /// The link target, already normalized, or a track’s media URI.
+    pub href: Span = NO_SPAN
+    /// The marker of a list item.
+    pub marker: Span = EMPTY
+    /// The code language, field value kind, or track media MIME type.
+    pub lang: Span = NO_SPAN
+    /// Heads of linked lists in `Doc.links`.
+    pub captions: u32 = NONE
+    pub references: u32 = NONE
+    pub footnotes: u32 = NONE
+    pub comments: u32 = NONE
+    /// Head of a linked list in `Doc.provs`.
+    pub prov: u32 = NONE
+    /// Index into `Doc.sources`.
+    pub source: u32 = NONE
+    /// Index into `Doc.tables`: the data of a table item.
+    pub table: u32 = NONE
+    /// Index into `Doc.images`.
+    pub image: u32 = NONE
+    /// Index into `Doc.metas`.
+    pub meta: u32 = NONE
+    /// Index into `Doc.graphs` (KeyValue / Form items).
+    pub graph: u32 = NONE
+}
+
+/// Cell flags.
+pub const COL_HEADER: u8 = 1
+pub const ROW_HEADER: u8 = 2
+pub const ROW_SECTION: u8 = 4
+pub const FILLABLE: u8 = 8
+
+/// A bounding box on a page (`l`, `t`, `r`, `b`, `coord_origin`).
+@derive(Copy)
+pub struct BBox {
+    pub l: f64
+    pub t: f64
+    pub r: f64
+    pub b: f64
+    /// `BOTTOMLEFT` instead of `TOPLEFT`.
+    pub bottom_left: bool = false
+}
+
+/// A table cell. Rows and columns are half-open ranges.
+@derive(Copy, Eq)
+pub struct Cell {
+    pub row: u32
+    pub row_end: u32
+    pub col: u32
+    pub col_end: u32
+    pub row_span: u32 = 1
+    pub col_span: u32 = 1
+    pub text: Span
+    pub flags: u8 = 0
+    /// The node that holds the content of a rich cell, or `NONE` for a plain one.
+    pub rich: u32 = NONE
+    /// Index into `Doc.bboxes`, or `NONE` if absent.
+    pub bbox: u32 = NONE
+}
+
+/// A table: a run of `Doc.cells`.
+@derive(Copy, Eq)
+pub struct Table {
+    pub start: u32
+    pub count: u32
+    pub rows: u32
+    pub cols: u32
+    /// 0 = rot_0, 1 = rot_90, 2 = rot_180, 3 = rot_270.
+    pub orientation: u8 = 0
+}
+
+@derive(Copy, Eq)
+pub struct Link {
+    pub node: u32
+    pub next: u32 = NONE
+    /// Character range of a comment target; used only if `ranged`.
+    pub ranged: bool = false
+    pub from: u32 = 0
+    pub to: u32 = 0
+}
+
+/// Where an item sits on a page. The box is `[l, t, r, b]`.
+@derive(Copy)
+pub struct Prov {
+    pub page: u32
+    pub l: f64
+    pub t: f64
+    pub r: f64
+    pub b: f64
+    /// `BOTTOMLEFT` instead of `TOPLEFT`.
+    pub bottom_left: bool = false
+    /// Character range, in code points.
+    pub from: u32 = 0
+    pub to: u32 = 0
+    pub next: u32 = NONE
+}
+
+@derive(Copy)
+pub struct Page {
+    pub no: u32
+    pub width: f64
+    pub height: f64
+    /// Index into `Doc.images`, or `NONE` if absent.
+    pub image: u32 = NONE
+}
+
+/// A cell inside a `GraphData` (KeyValue / Form item).
+@derive(Copy, Eq)
+pub struct GraphCell {
+    /// 0 = key, 1 = value, 2 = checkbox, 3 = unspecified
+    pub label: u8
+    pub cell_id: u32
+    pub text: Span
+    pub orig: Span
+    /// Head of prov list in `Doc.provs`, or `NONE`.
+    pub prov: u32 = NONE
+    /// Referenced node id (`item_ref`), or `NONE`.
+    pub item_ref: u32 = NONE
+}
+
+/// A directed edge inside a `GraphData`.
+@derive(Copy, Eq)
+pub struct GraphLink {
+    /// 0 = to_value, 1 = to_key, 2 = to_parent, 3 = to_child, 4 = unspecified
+    pub label: u8
+    pub source: u32
+    pub target: u32
+}
+
+/// A graph of cells and links (`GraphData`).
+@derive(Copy, Eq)
+pub struct Graph {
+    pub cell_start: u32
+    pub cell_count: u32
+    pub link_start: u32
+    pub link_count: u32
+}
+
+/// The place of a media cue (WebVTT).
+@derive(Copy)
+pub struct Source {
+    pub start: f64
+    pub end: f64
+    pub identifier: Span = NO_SPAN
+    pub voice: Span = NO_SPAN
+}
+
+/// An image. `blob` names encoded bytes in `Doc.blobs`; without one, `uri` is written as it is.
+@derive(Copy)
+pub struct Image {
+    pub mime: Span
+    pub dpi: u32
+    pub width: f64
+    pub height: f64
+    pub blob: u32 = NONE
+    pub uri: Span = NO_SPAN
+}
+
+/// Item metadata. Upstream's schema has more fields; these are the ones the converters write.
+@derive(Copy, Eq)
+pub struct Meta {
+    /// Source code of a diagram when no renderer is selected.
+    pub code: Span = NO_SPAN
+    pub code_language: Span = NO_SPAN
+    pub description: Span = NO_SPAN
+    /// Primary classification followed by other plot types in a combination chart.
+    pub classification: Span = NO_SPAN
+    pub other_classes: [Span; 4] = [NO_SPAN; 4]
+    /// Index into `Doc.tables`: the data of a chart.
+    pub chart: u32 = NONE
+    pub chart_title: Span = NO_SPAN
+}
+
+pub struct Origin {
+    pub mime: str
+    pub hash: u64
+    pub filename: str
+    pub uri: str = ""
+}
+
+pub struct Doc {
+    pub name: str
+    pub origin: Option<Origin>
+    pub pool: std.bytes.Bytes
+    pub nodes: Vec<Node>
+    pub cells: Vec<Cell>
+    pub bboxes: Vec<BBox>
+    pub tables: Vec<Table>
+    pub links: Vec<Link>
+    pub provs: Vec<Prov>
+    pub pages: Vec<Page>
+    pub sources: Vec<Source>
+    pub images: Vec<Image>
+    pub blobs: Vec<Vec<u8>>
+    pub metas: Vec<Meta>
+    pub graph_cells: Vec<GraphCell>
+    pub graph_links: Vec<GraphLink>
+    pub graphs: Vec<Graph>
+    /// Next `ord` for each kind.
+    priv counts: [u32; 11]
+}
+
+pub fn Doc.new(name: str) -> Doc {
+    let d = Doc {
+        name: name.clone()
+        origin: .None
+        pool: std.bytes.Bytes.new()
+        nodes: []
+        cells: []
+        bboxes: []
+        tables: []
+        links: []
+        provs: []
+        pages: []
+        sources: []
+        images: []
+        blobs: []
+        metas: []
+        graph_cells: []
+        graph_links: []
+        graphs: []
+        counts: [0u32; 11]
+    }
+    let root = d.put("_root_")
+    d.nodes.push(Node { kind: .Body, label: .Unspecified, layer: .Body, text: root })
+    d.nodes.push(Node { kind: .Furniture, label: .Unspecified, layer: .Furniture, text: root })
+    d
+}
+
+/// Set the file hash, if the document says where it came from.
+pub fn Doc.set_hash(mut d: Doc, hash: u64) {
+    if d.origin is .Some(o) { d.origin = .Some(Origin { mime: o.mime.clone(), hash, filename: o.filename.clone(), uri: o.uri.clone() }) }
+}
+
+/// Append text to the pool. The bytes must be valid UTF-8.
+pub fn Doc.put(mut d: Doc, s: [u8]) -> Span {
+    if s.len() == 0 { return EMPTY }
+    let off = d.pool.len()
+    d.pool.push_bytes(s)
+    Span { off: off.to_u32(), len: s.len().to_u32() }
+}
+
+/// The text of a span. An absent span reads as empty.
+@inline
+pub fn Doc.get(d: Doc, s: Span) -> [u8] {
+    if s.len == 0 { return d.pool.view_range(0, 0) }
+    d.pool.view_range(s.off.to_u64(), s.off.to_u64() + s.len.to_u64())
+}
+
+priv fn kind_index(k: Kind) -> u64 {
+    match k {
+        .Body => 0,
+        .Furniture => 1,
+        .Group => 2,
+        .Text => 3,
+        .Picture => 4,
+        .Table => 5,
+        .KeyValue => 6,
+        .Form => 7,
+        .FieldRegion => 8,
+        .FieldItem => 9,
+        .Track => 10,
+    }
+}
+
+/// How many live nodes of a kind the document has.
+pub fn Doc.count(d: Doc, k: Kind) -> u32 { d.counts[kind_index(k)] }
+
+/// Add a node as the last child of `parent`.
+pub fn Doc.add(mut d: Doc, move n: Node, parent: u32) -> u32 {
+    let id = d.nodes.len().to_u32()
+    let k = kind_index(n.kind)
+    n.ord = d.counts[k]
+    d.counts[k] += 1
+    n.parent = parent
+    n.first = NONE
+    n.last = NONE
+    n.next = NONE
+    n.prev = NONE
+    d.nodes.push(n)
+    d.link_last(id, parent)
+    id
+}
+
+priv fn Doc.link_last(mut d: Doc, id: u32, parent: u32) {
+    let p = parent.to_u64()
+    let last = d.nodes[p].last
+    if last == NONE {
+        d.nodes[p].first = id
+    } else {
+        d.nodes[last.to_u64()].next = id
+    }
+    d.nodes[p].last = id
+    d.nodes[id.to_u64()].prev = last
+    d.nodes[id.to_u64()].parent = parent
+    d.nodes[id.to_u64()].next = NONE
+}
+
+/// Add a group. Upstream's default name is `group`.
+pub fn Doc.group(mut d: Doc, label: Label, name: [u8], parent: u32) -> u32 {
+    let text = d.put(name)
+    let layer: Layer = .Body
+    d.add(Node { kind: .Group, label, layer, text }, parent)
+}
+
+/// Add a text item with any label. `orig` equals `text`; use `set_orig` if it differs.
+pub fn Doc.text(mut d: Doc, label: Label, text: [u8], parent: u32) -> u32 {
+    let s = d.put(text)
+    d.add(Node { kind: .Text, label, layer: .Body, text: s, orig: s }, parent)
+}
+
+/// Add a section header. `level` starts at 1.
+pub fn Doc.heading(mut d: Doc, text: [u8], level: u32, parent: u32) -> u32 {
+    let id = d.text(.SectionHeader, text, parent)
+    d.nodes[id.to_u64()].level = level
+    id
+}
+
+/// Add a list item. The parent must be a group with the label `List`.
+pub fn Doc.list_item(mut d: Doc, text: [u8], enumerated: bool, marker: [u8], parent: u32) -> u32 {
+    let id = d.text(.ListItem, text, parent)
+    let m = d.put(marker)
+    d.nodes[id.to_u64()].enumerated = enumerated
+    d.nodes[id.to_u64()].marker = m
+    id
+}
+
+/// Add a code item. `lang` is the JSON value of the language, or empty for `unknown`.
+pub fn Doc.code(mut d: Doc, text: [u8], lang: [u8], parent: u32) -> u32 {
+    let id = d.text(.Code, text, parent)
+    if lang.len() > 0 {
+        let s = d.put(lang)
+        d.nodes[id.to_u64()].lang = s
+    }
+    id
+}
+
+pub fn Doc.set_text(mut d: Doc, id: u32, text: [u8]) {
+    let s = d.put(text)
+    d.nodes[id.to_u64()].text = s
+}
+
+/// Set the untreated text. Like upstream, an empty one falls back to `text`.
+pub fn Doc.set_orig(mut d: Doc, id: u32, orig: [u8]) {
+    let s = if orig.len() == 0 { d.nodes[id.to_u64()].text } else { d.put(orig) }
+    d.nodes[id.to_u64()].orig = s
+}
+
+/// Append line breaks and more text to an item whose `text` and `orig` are the same. Adding to the item
+/// that was made last costs nothing extra; otherwise the old text is copied.
+pub fn Doc.extend_text(mut d: Doc, id: u32, breaks: u64, more: [u8]) {
+    d.join_text(id, "\n", breaks, more)
+}
+
+/// Append `sep` a number of times and more text to an item whose `text` and `orig` are the same.
+pub fn Doc.join_text(mut d: Doc, id: u32, sep: [u8], times: u64, more: [u8]) {
+    let s = d.nodes[id.to_u64()].text
+    let from = s.off.to_u64()
+    if s.len == 0 || from + s.len.to_u64() != d.pool.len() {
+        let old = d.get(s).to_vec()
+        from = d.pool.len()
+        d.pool.push_bytes(old)
+    }
+    for _ in 0..times { d.pool.push_bytes(sep) }
+    d.pool.push_bytes(more)
+    let all = Span { off: from.to_u32(), len: (d.pool.len() - from).to_u32() }
+    d.nodes[id.to_u64()].text = all
+    d.nodes[id.to_u64()].orig = all
+}
+
+/// Set the formatting bits. This writes a formatting object even if no bit is set.
+pub fn Doc.set_fmt(mut d: Doc, id: u32, bits: u8) {
+    d.nodes[id.to_u64()].fmt = bits | PLAIN
+}
+
+/// Set a link target. Normalize it first (`docling.url.normalize`).
+pub fn Doc.set_href(mut d: Doc, id: u32, href: [u8]) {
+    let s = d.put(href)
+    d.nodes[id.to_u64()].href = s
+}
+
+pub fn Doc.set_layer(mut d: Doc, id: u32, layer: Layer) {
+    d.nodes[id.to_u64()].layer = layer
+}
+
+/// Store table data and return its index in `Doc.tables`.
+pub fn Doc.table_data(mut d: Doc, cells: [Cell], rows: u32, cols: u32) -> u32 {
+    let start = d.cells.len().to_u32()
+    for c in cells { d.cells.push(c) }
+    let at = d.tables.len().to_u32()
+    d.tables.push(Table { start, count: cells.len().to_u32(), rows, cols })
+    at
+}
+
+/// Add a table item.
+pub fn Doc.table(mut d: Doc, cells: [Cell], rows: u32, cols: u32, parent: u32) -> u32 {
+    let table = d.table_data(cells, rows, cols)
+    d.add(Node { kind: .Table, label: .Table, layer: .Body, table }, parent)
+}
+
+/// Add a table item before its cells are known, so that nested content can use it as the parent.
+/// Finish it with `fill_table`.
+pub fn Doc.open_table(mut d: Doc, parent: u32) -> u32 {
+    let table = d.table_data([], 0, 0)
+    d.add(Node { kind: .Table, label: .Table, layer: .Body, table }, parent)
+}
+
+pub fn Doc.fill_table(mut d: Doc, id: u32, cells: [Cell], rows: u32, cols: u32) {
+    let table = d.table_data(cells, rows, cols)
+    d.nodes[id.to_u64()].table = table
+}
+
+pub fn Doc.track(mut d: Doc, parent: u32, mime: [u8], uri: [u8]) -> u32 {
+    let lang = d.put(mime)
+    let href = d.put(uri)
+    d.add(Node { kind: .Track, label: .Track, layer: .Body, lang, href }, parent)
+}
+
+/// Make a track of one of the last pictures. It keeps its place and its image.
+pub fn Doc.to_track(mut d: Doc, id: u32, mime: [u8], uri: [u8]) {
+    let i = id.to_u64()
+    for n in i + 1..d.nodes.len() { if d.nodes[n].kind is .Picture { d.nodes[n].ord -= 1 } }
+    d.counts[kind_index(d.nodes[i].kind)] -= 1
+    d.nodes[i].kind = .Track
+    d.nodes[i].label = .Track
+    d.nodes[i].lang = d.put(mime)
+    d.nodes[i].href = d.put(uri)
+    let k = kind_index(.Track)
+    d.nodes[i].ord = d.counts[k]
+    d.counts[k] += 1
+}
+
+pub fn Doc.picture(mut d: Doc, parent: u32) -> u32 {
+    d.add(Node { kind: .Picture, label: .Picture, layer: .Body }, parent)
+}
+
+/// Attach encoded image bytes to a picture.
+pub fn Doc.set_image(mut d: Doc, id: u32, move bytes: Vec<u8>, mime: [u8], width: f64, height: f64, dpi: u32) {
+    let blob = d.blobs.len().to_u32()
+    d.blobs.push(bytes)
+    let m = d.put(mime)
+    let at = d.images.len().to_u32()
+    d.images.push(Image { mime: m, dpi, width, height, blob })
+    d.nodes[id.to_u64()].image = at
+}
+
+priv fn Doc.append_link(mut d: Doc, head: u32, link: Link) -> u32 {
+    let at = d.links.len().to_u32()
+    d.links.push(link)
+    if head == NONE { return at }
+    let i = head
+    while d.links[i.to_u64()].next != NONE { i = d.links[i.to_u64()].next }
+    d.links[i.to_u64()].next = at
+    head
+}
+
+pub fn Doc.add_caption(mut d: Doc, owner: u32, caption: u32) {
+    let h = d.nodes[owner.to_u64()].captions
+    let at = d.append_link(h, Link { node: caption })
+    d.nodes[owner.to_u64()].captions = at
+}
+
+pub fn Doc.add_footnote(mut d: Doc, owner: u32, note: u32) {
+    let h = d.nodes[owner.to_u64()].footnotes
+    let at = d.append_link(h, Link { node: note })
+    d.nodes[owner.to_u64()].footnotes = at
+}
+
+pub fn Doc.add_reference(mut d: Doc, owner: u32, target: u32) {
+    let h = d.nodes[owner.to_u64()].references
+    let at = d.append_link(h, Link { node: target })
+    d.nodes[owner.to_u64()].references = at
+}
+
+/// Record that `comment` annotates `target`, or only its characters `from..to` if `ranged`.
+pub fn Doc.add_comment_ref(mut d: Doc, target: u32, comment: u32, ranged: bool, from: u32, to: u32) {
+    let h = d.nodes[target.to_u64()].comments
+    let at = d.append_link(h, Link { node: comment, ranged, from, to })
+    d.nodes[target.to_u64()].comments = at
+}
+
+pub fn Doc.add_prov(mut d: Doc, id: u32, prov: Prov) {
+    let at = d.provs.len().to_u32()
+    d.provs.push(prov)
+    let h = d.nodes[id.to_u64()].prov
+    if h == NONE {
+        d.nodes[id.to_u64()].prov = at
+        return
+    }
+    let i = h
+    while d.provs[i.to_u64()].next != NONE { i = d.provs[i.to_u64()].next }
+    d.provs[i.to_u64()].next = at
+}
+
+pub fn Doc.add_page(mut d: Doc, no: u32, width: f64, height: f64) {
+    d.pages.push(Page { no, width, height })
+}
+
+pub fn Doc.set_source(mut d: Doc, id: u32, s: Source) {
+    let at = d.sources.len().to_u32()
+    d.sources.push(s)
+    d.nodes[id.to_u64()].source = at
+}
+
+/// The metadata index of a node, made on first use.
+pub fn Doc.meta(mut d: Doc, id: u32) -> u64 {
+    let at = d.nodes[id.to_u64()].meta
+    if at != NONE { return at.to_u64() }
+    let n = d.metas.len().to_u32()
+    d.metas.push(Meta {})
+    d.nodes[id.to_u64()].meta = n
+    n.to_u64()
+}
+
+/// Take a node out of its parent's children. The node keeps its own children and its place in the
+/// JSON lists.
+pub fn Doc.unlink(mut d: Doc, id: u32) {
+    let p = d.nodes[id.to_u64()].parent
+    if p == NONE { return }
+    let next = d.nodes[id.to_u64()].next
+    let prev = d.nodes[id.to_u64()].prev
+    if prev == NONE { d.nodes[p.to_u64()].first = next } else { d.nodes[prev.to_u64()].next = next }
+    if next == NONE { d.nodes[p.to_u64()].last = prev } else { d.nodes[next.to_u64()].prev = prev }
+    d.nodes[id.to_u64()].prev = NONE
+    d.nodes[id.to_u64()].next = NONE
+    d.nodes[id.to_u64()].parent = NONE
+}
+
+/// Move a node to the end of another parent's children.
+pub fn Doc.move_to(mut d: Doc, id: u32, parent: u32) {
+    d.unlink(id)
+    d.link_last(id, parent)
+}
+
+/// Delete a node and everything below it, and renumber the JSON references.
+pub fn Doc.remove(mut d: Doc, id: u32) { d.remove_all([id]) }
+
+/// Delete several nodes with everything below them, and renumber the JSON references once.
+pub fn Doc.remove_all(mut d: Doc, ids: [u32]) {
+    let stack: Vec<u32> = []
+    for id in ids {
+        d.unlink(id)
+        stack.push(id)
+        while (try stack.pop()).ok() is .Some(n) {
+            d.nodes[n.to_u64()].dead = true
+            let c = d.nodes[n.to_u64()].first
+            while c != NONE {
+                stack.push(c)
+                c = d.nodes[c.to_u64()].next
+            }
+        }
+    }
+    d.renumber()
+}
+
+/// Number the live nodes of each kind in order.
+pub fn Doc.renumber(mut d: Doc) {
+    d.counts = [0u32; 11]
+    for i in 0..d.nodes.len() {
+        if d.nodes[i].dead { continue }
+        let k = kind_index(d.nodes[i].kind)
+        d.nodes[i].ord = d.counts[k]
+        d.counts[k] += 1
+    }
+}

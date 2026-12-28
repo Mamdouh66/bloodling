@@ -1,0 +1,600 @@
+/// Builds the tree BeautifulSoup builds with Python's `html.parser`.
+///
+/// This is not the HTML5 algorithm: an unclosed tag stays open until an outer end tag closes it, and
+/// malformed markup follows the regular expressions of `html.parser`. Like that parser, this one runs
+/// over the input twice at most: the second run handles what the first left as incomplete.
+namespace docling.html
+
+/// Byte classes inside tags.
+priv const C_SPACE: u8 = 1
+priv const C_SLASH: u8 = 2
+priv const C_GT: u8 = 4
+priv const C_EQ: u8 = 8
+priv const C_QUOTE: u8 = 16
+
+priv fn build_classes() -> [u8; 256] {
+    let t: [u8; 256] = [0u8; 256]
+    t[9] = C_SPACE
+    t[10] = C_SPACE
+    t[12] = C_SPACE
+    t[13] = C_SPACE
+    t[32] = C_SPACE
+    t[47] = C_SLASH
+    t[62] = C_GT
+    t[61] = C_EQ
+    t[34] = C_QUOTE
+    t[39] = C_QUOTE
+    t
+}
+
+priv const CLASS: [u8; 256] = build_classes()
+
+@inline
+priv fn class_of(c: u8) -> u8 { CLASS[c.to_u64()] }
+
+/// Which items an open tag has around it that a new item would close, as bits.
+priv const NEAR_LI: u8 = 1
+priv const NEAR_DD: u8 = 2
+priv const NEAR_CELL: u8 = 4
+priv const NEAR_ROW: u8 = 8
+
+@derive(Copy)
+priv struct Open {
+    priv node: u32
+    /// The tag number, or 256 and up for names without one.
+    priv name: u32
+    priv near: u8
+}
+
+/// Result of scanning a tag: where it ends (0 if it never does), its name, and `/>`.
+@derive(Copy)
+priv struct Scanned {
+    priv end: u64
+    priv name_end: u64
+    priv closed: bool
+    /// The attributes, as in `Node.seen`.
+    priv seen: u32
+}
+
+priv struct Parser {
+    priv d: Dom
+    priv i: u64 = 0
+    priv stack: Vec<Open>
+    /// How many tags of each name are open.
+    priv open: Vec<u32>
+    /// End tags to ignore, because the tag never has content.
+    priv spent: Vec<u32>
+    /// Numbers of names that `tags.blood` does not list.
+    priv names: Option<std.SecureMap<Vec<u8>, u32>> = .None
+    /// The element whose raw content is being read, or 0.
+    priv raw: u8 = 0
+    /// Open `<pre>` and `<textarea>` elements.
+    priv keep: u32 = 0
+    /// Open elements whose text is not content.
+    priv special: u32 = 0
+    /// Text read so far for the next text node.
+    priv has_text: bool = false
+    priv text: Str = Str { off: 0, len: 0, aux: false }
+    /// No closing quote of this kind is left.
+    priv no_single: bool = false
+    priv no_double: bool = false
+}
+
+/// Parse valid UTF-8 text. The caller limits the length to 32 bits.
+priv fn parse(src: [u8]) -> Dom {
+    let p = Parser { d: new_dom(src), stack: [], open: Vec.filled<u32>(256, 0), spent: Vec.filled<u32>(256, 0) }
+    p.stack.push(Open { node: 0, name: 0, near: 0 })
+    run(mut p, src, false)
+    run(mut p, src, true)
+    end_text(mut p, K_TEXT)
+    let Parser { d, .. } = move p
+    d
+}
+
+/// One pass of `HTMLParser.goahead`. `end` says that nothing follows the input.
+priv fn run(mut p: Parser, s: [u8], end: bool) {
+    let n = s.len()
+    p.no_single = false
+    p.no_double = false
+    while p.i < n {
+        let j = if p.raw == 0 { s.find_byte2(p.i, n, '<', '&') } else { raw_end(s, p.i, p.raw) }
+        if j == NOT_FOUND { break }
+        if p.i < j { add_text(mut p, s, p.i, j) }
+        p.i = j
+        if j == n { break }
+        if s[j] == '<' {
+            let k = markup(mut p, s, j, end)
+            if k == 0 { break }
+            p.i = k
+        } else if !reference(mut p, s, end) {
+            break
+        }
+    }
+    if end && p.i < n {
+        add_text(mut p, s, p.i, n)
+        p.i = n
+    }
+}
+
+priv const NOT_FOUND: u64 = 0xFFFF_FFFF_FFFF_FFFF
+
+/// Where raw text stops: at its end tag, or also at `&` in `<title>` and `<textarea>`.
+priv fn raw_end(s: [u8], from: u64, tag: u8) -> u64 {
+    let n = s.len()
+    if tag == T_PLAINTEXT { return n }
+    let name = raw_name(tag)
+    let refs = (TAG_FLAGS[tag.to_u64()] & F_RCDATA) != 0
+    let i = from
+    while true {
+        i = if refs { s.find_byte2(i, n, '<', '&') } else { s.find_byte(i, n, '<') }
+        if i == n { return NOT_FOUND }
+        if s[i] == '&' { return i }
+        let to = i + 2 + name.len()
+        if to < n && s[i + 1] == '/' && s.eq_ignore_ascii_case(i + 2, to, name)
+            && (class_of(s[to]) & (C_SPACE | C_SLASH | C_GT)) != 0
+        {
+            return i
+        }
+        i += 1
+    }
+    n
+}
+
+priv fn raw_name(tag: u8) -> view str {
+    match tag {
+        T_SCRIPT => "script",
+        T_STYLE => "style",
+        T_XMP => "xmp",
+        T_IFRAME => "iframe",
+        T_NOEMBED => "noembed",
+        T_NOFRAMES => "noframes",
+        T_TEXTAREA => "textarea",
+        _ => "title",
+    }
+}
+
+/// Handle what starts with `<` at `i` and return where it ends, or 0 to stop this pass.
+priv fn markup(mut p: Parser, s: [u8], i: u64, end: bool) -> u64 {
+    let n = s.len()
+    if i + 1 == n {
+        if !end { return 0 }
+        add_text(mut p, s, i, n)
+        return n
+    }
+    let c = s[i + 1]
+    let k: u64 = 0
+    if std.text.is_ascii_alpha(c) {
+        k = start_tag(mut p, s, i)
+        if k == 0 && end { k = n }
+    } else if c == '/' {
+        k = end_tag(mut p, s, i)
+        if k == 0 && end {
+            if i + 2 == n {
+                add_text(mut p, s, i, n)
+            } else if !std.text.is_ascii_alpha(s[i + 2]) {
+                other(mut p, s, i + 2, n, K_COMMENT)
+            }
+            k = n
+        }
+    } else if c == '!' || c == '?' {
+        k = declaration(mut p, s, i)
+        if k == 0 && end {
+            open_declaration(mut p, s, i)
+            k = n
+        }
+    } else {
+        add_text(mut p, s, i, i + 1)
+        k = i + 1
+    }
+    k
+}
+
+/// Comments, doctypes, CDATA sections and processing instructions. Return 0 if it has no end.
+priv fn declaration(mut p: Parser, s: [u8], i: u64) -> u64 {
+    let n = s.len()
+    let rest = s[i..]
+    if rest.starts_with("<!--") {
+        let from = i + 4
+        let at = from
+        while true {
+            at = s.find(at, n, "--")
+            if at == n { break }
+            let gt = if at + 2 < n && s[at + 2] == '!' { at + 3 } else { at + 2 }
+            if gt < n && s[gt] == '>' {
+                other(mut p, s, from, at, K_COMMENT)
+                return gt + 1
+            }
+            at += 1
+        }
+        // `<!-->` and `<!--->` are whole comments only if nothing later ends the comment.
+        let gt = if from < n && s[from] == '-' { from + 1 } else { from }
+        if gt < n && s[gt] == '>' {
+            other(mut p, s, from, from, K_COMMENT)
+            return gt + 1
+        }
+        return 0
+    }
+    if rest.starts_with("<![CDATA[") {
+        let at = s.find(i + 9, n, "]]>")
+        if at == n { return 0 }
+        other(mut p, s, i + 9, at, K_CDATA)
+        return at + 3
+    }
+    let doctype = is_doctype(rest)
+    let gt = s.find_byte(if doctype { i + 9 } else { i + 2 }, n, '>')
+    if gt == n { return 0 }
+    if doctype {
+        other(mut p, s, after_doctype(s, i, gt), gt, K_COMMENT)
+    } else if rest.starts_with("<![") && gt > i + 3 && s[gt - 1] == ']' {
+        section(mut p, s, i + 3, gt - 1)
+    } else {
+        other(mut p, s, i + 2, gt, K_COMMENT)
+    }
+    gt + 1
+}
+
+priv fn is_doctype(rest: [u8]) -> bool { rest.len() >= 9 && rest.eq_ignore_ascii_case(0, 9, "<!doctype") }
+
+/// BeautifulSoup drops one character after `<!doctype`, whatever it is.
+priv fn after_doctype(s: [u8], i: u64, to: u64) -> u64 {
+    let k = i + 9
+    if k < to { k += 1 }
+    while k < to && (s[k] & 0xC0) == 0x80 { k += 1 }
+    k
+}
+
+/// The content of `<![...]`, which is a CDATA section if it says so.
+priv fn section(mut p: Parser, s: [u8], from: u64, to: u64) {
+    if to - from >= 6 && s.eq_ignore_ascii_case(from, from + 6, "cdata[") {
+        other(mut p, s, from + 6, to, K_CDATA)
+    } else {
+        other(mut p, s, from, to, K_COMMENT)
+    }
+}
+
+/// A declaration that the input ends in.
+priv fn open_declaration(mut p: Parser, s: [u8], i: u64) {
+    let n = s.len()
+    let rest = s[i..]
+    if rest.starts_with("<!--") {
+        let to = n
+        if n >= i + 7 && rest.ends_with("--!") {
+            to = n - 3
+        } else if n >= i + 6 && rest.ends_with("--") {
+            to = n - 2
+        } else if n >= i + 5 && rest.ends_with("-") {
+            to = n - 1
+        }
+        other(mut p, s, i + 4, to, K_COMMENT)
+    } else if rest.starts_with("<![CDATA[") {
+        section(mut p, s, i + 3, n)
+    } else {
+        other(mut p, s, if is_doctype(rest) { after_doctype(s, i, n) } else { i + 2 }, n, K_COMMENT)
+    }
+}
+
+/// Handle a reference that starts at `p.i`. Return false to stop this pass.
+priv fn reference(mut p: Parser, s: [u8], end: bool) -> bool {
+    let n = s.len()
+    let i = p.i
+    if i + 1 < n && s[i + 1] == '#' {
+        let hex = i + 2 < n && (s[i + 2] == 'x' || s[i + 2] == 'X')
+        let from = if hex { i + 3 } else { i + 2 }
+        let (code, to) = read_number(s, from, hex)
+        // Some character that is no hexadecimal digit must follow, even after a decimal number.
+        if to > from && to < n && std.enc.HEX_VALUES[s[to].to_u64()] > 15 {
+            own_text(mut p, s)
+            push_numeric(mut p.d.aux, code)
+            grow_text(mut p)
+            p.i = if s[to] == ';' { to + 1 } else { to }
+            return true
+        }
+        if s.find_byte(i, n, ';') < n {
+            add_text(mut p, s, i, i + 2)
+            p.i = i + 2
+        }
+        return false
+    }
+    if i + 1 < n && std.text.is_ascii_alpha(s[i + 1]) {
+        let to = i + 2
+        let mark: u64 = 0
+        while to < n {
+            let c = s[to]
+            if c == '-' || c == '.' { mark = to } else if !std.text.is_ascii_alnum(c) { break }
+            to += 1
+        }
+        if to == n {
+            if mark == 0 {
+                // The second pass drops the `&` of `&x` at the very end.
+                if end && n - i == 2 { p.i = i + 1 }
+                return false
+            }
+            to = mark
+        }
+        own_text(mut p, s)
+        if !push_named(mut p.d.aux, s[i + 1..to]) { p.d.aux.push_bytes(s[i..to]) }
+        grow_text(mut p)
+        p.i = if s[to] == ';' { to + 1 } else { to }
+        return true
+    }
+    if i + 1 == n { return false }
+    add_text(mut p, s, i, i + 1)
+    p.i = i + 1
+    true
+}
+
+/// Add a piece of the input to the current text.
+priv fn add_text(mut p: Parser, s: [u8], from: u64, to: u64) {
+    let len = (to - from).to_u32()
+    if !p.has_text {
+        p.has_text = true
+        p.text = Str { off: from.to_u32(), len, aux: false }
+        return
+    }
+    if !p.text.aux && p.text.off + p.text.len == from.to_u32() {
+        p.text.len += len
+        return
+    }
+    own_text(mut p, s)
+    p.d.aux.push_bytes(s[from..to])
+    grow_text(mut p)
+}
+
+/// Make the current text a piece of `aux` that ends where `aux` ends.
+priv fn own_text(mut p: Parser, s: [u8]) {
+    if p.has_text && p.text.aux { return }
+    let off = p.d.aux.len().to_u32()
+    if p.has_text {
+        let a = p.text.off.to_u64()
+        let b = a + p.text.len.to_u64()
+        p.d.aux.push_bytes(s[a..b])
+    }
+    p.has_text = true
+    p.text = Str { off, len: p.d.aux.len().to_u32() - off, aux: true }
+}
+
+@inline
+priv fn grow_text(mut p: Parser) { p.text.len = p.d.aux.len().to_u32() - p.text.off }
+
+@inline
+priv fn top(p: Parser) -> u32 { p.stack[p.stack.len() - 1].node }
+
+/// Add the current text to the tree. Text of only ASCII blanks becomes one newline or space.
+priv fn end_text(mut p: Parser, kind: u8) {
+    if !p.has_text { return }
+    p.has_text = false
+    let t = p.text
+    if p.keep == 0 {
+        let blank = true
+        let newline = false
+        for c in slice(p.d, t.off, t.len, t.aux) {
+            if class_of(c) != C_SPACE { blank = false; break }
+            if c == '\n' { newline = true }
+        }
+        if blank { t = Str { off: if newline { 0 } else { 1 }, len: 1, aux: true } }
+    }
+    let k = if kind == K_TEXT && p.special > 0 { K_SPECIAL } else { kind }
+    let parent = top(p)
+    let _ = append(mut p.d, Node { kind: k, off: t.off, len: t.len, aux: t.aux }, parent)
+}
+
+/// Add a comment or the like.
+priv fn other(mut p: Parser, s: [u8], from: u64, to: u64, kind: u8) {
+    end_text(mut p, K_TEXT)
+    add_text(mut p, s, from, to)
+    end_text(mut p, kind)
+}
+
+/// Scan a tag whose name starts at `i`. With `collect`, add its attributes to the tree.
+priv fn scan_tag(mut p: Parser, s: [u8], i: u64, collect: bool) -> Scanned {
+    let n = s.len()
+    let name_end = i + 1
+    while name_end < n && (class_of(s[name_end]) & (C_SPACE | C_SLASH | C_GT)) == 0 { name_end += 1 }
+    let k = name_end
+    let none = Scanned { end: 0, name_end, closed: false, seen: 0 }
+    let seen: u32 = 0
+    while true {
+        let closed = false
+        while k < n && (class_of(s[k]) & (C_SPACE | C_SLASH)) != 0 {
+            closed = s[k] == '/'
+            k += 1
+        }
+        if k == n { return none }
+        if s[k] == '>' { return Scanned { end: k + 1, name_end, closed, seen } }
+        if (class_of(s[k - 1]) & (C_SPACE | C_SLASH | C_QUOTE)) == 0 { return none }
+        let name = k
+        k += 1
+        while k < n && (class_of(s[k]) & (C_SPACE | C_SLASH | C_GT | C_EQ)) == 0 { k += 1 }
+        let to = k
+        let v = Str { off: 0, len: 0, aux: false }
+        let q = k
+        while q < n && class_of(s[q]) == C_SPACE { q += 1 }
+        if q < n && s[q] == '=' {
+            let from = q + 1
+            let r = from
+            while r < n && class_of(s[r]) == C_SPACE { r += 1 }
+            if r < n && class_of(s[r]) == C_QUOTE {
+                let close = closing_quote(mut p, s, r)
+                if close < n {
+                    v = Str { off: (r + 1).to_u32(), len: (close - r - 1).to_u32(), aux: false }
+                    k = close + 1
+                } else if r > from {
+                    // Without a closing quote the value is empty, and the quote starts a name.
+                    k = r
+                }
+            } else {
+                k = r
+                while k < n && (class_of(s[k]) & (C_SPACE | C_GT)) == 0 { k += 1 }
+                v = Str { off: r.to_u32(), len: (k - r).to_u32(), aux: false }
+            }
+        }
+        if collect { seen = seen | (1u32 << add_attr(mut p.d, s, name, to, v).to_u32()) }
+    }
+    none
+}
+
+/// Find the quote that closes the one at `at`, or `s.len()`. Remembers that none is left, so that
+/// many open quotes don't cost a scan each.
+priv fn closing_quote(mut p: Parser, s: [u8], at: u64) -> u64 {
+    let n = s.len()
+    let c = s[at]
+    if if c == '"' { p.no_double } else { p.no_single } { return n }
+    let end = s.find_byte(at + 1, n, c)
+    if end == n {
+        if c == '"' { p.no_double = true } else { p.no_single = true }
+    }
+    end
+}
+
+/// Store an attribute and return its number.
+priv fn add_attr(mut d: Dom, s: [u8], from: u64, to: u64, value: Str) -> u8 {
+    let v = value
+    let a = v.off.to_u64()
+    let b = a + v.len.to_u64()
+    if s.find_byte(a, b, '&') < b {
+        let off = d.aux.len()
+        unescape(mut d.aux, s[a..b])
+        v = Str { off: off.to_u32(), len: (d.aux.len() - off).to_u32(), aux: true }
+    }
+    let id = attr_id(name_key(s, from, to), s[from..to])
+    if id == A_DATA_DOCLING_ID { d.has_ids = true }
+    d.attrs.push(Attr { name_off: from.to_u32(), name_len: (to - from).to_u32(), off: v.off, len: v.len, id, aux: v.aux })
+    id
+}
+
+/// The first eight bytes of a name in lower case, as a number.
+@inline @overflow(wrap)
+priv fn name_key(s: [u8], from: u64, to: u64) -> u64 {
+    let len = to - from
+    let x: u64 = 0
+    if from + 8 <= s.len() {
+        x = std.bytes.load_u64_le(s, from)
+        if len < 8 { x = x & ((1u64 << (len * 8)) - 1) }
+    } else {
+        for i in 0..std.num.min(len, 8) { x = x | (s[from + i].to_u64() << (i * 8)) }
+    }
+    let low = x & 0x7F7F_7F7F_7F7F_7F7F
+    let from_a = low + 0x3F3F_3F3F_3F3F_3F3F
+    let past_z = low + 0x2525_2525_2525_2525
+    let upper = (from_a ^ past_z) & ~x & 0x8080_8080_8080_8080
+    x | (upper >> 2)
+}
+
+/// The number of a tag name that has none of its own.
+@cold
+priv fn other_name(mut p: Parser, name: [u8]) -> u32 {
+    let key: Vec<u8> = []
+    for c in name { key.push(lower(c)) }
+    // The key of the map depends on the whole input, so that names can't be chosen to collide.
+    let map = std.mem.take(mut p.names) ?? std.SecureMap.with_key<Vec<u8>, u32>(map_key(p.d.src))
+    let id = map.get_cloned(key) ?? 0
+    if id == 0 {
+        id = p.open.len().to_u32()
+        p.open.push(0)
+        map.insert(move key, id)
+    }
+    p.names = .Some(move map)
+    id
+}
+
+priv fn map_key(src: [u8]) -> std.crypto.SipKey {
+    let key: [u8; 16] = [0; 16]
+    std.bytes.store_u64_le_slice(mut key, 0, std.hash.wyhash(src, 1))
+    std.bytes.store_u64_le_slice(mut key, 8, std.hash.wyhash(src, 2))
+    std.crypto.SipKey.from_bytes(key)
+}
+
+/// Handle a start tag at `i`. Return its end, or 0 if it has none.
+priv fn start_tag(mut p: Parser, s: [u8], i: u64) -> u64 {
+    let attrs_from = p.d.attrs.len()
+    let aux_from = p.d.aux.len()
+    let t = scan_tag(mut p, s, i + 1, true)
+    if t.end == 0 {
+        p.d.attrs.truncate(attrs_from)
+        p.d.aux.truncate(aux_from)
+        return 0
+    }
+    end_text(mut p, K_TEXT)
+    let name = s[i + 1..t.name_end]
+    let tag = tag_id(name_key(s, i + 1, t.name_end), name)
+    let flags = TAG_FLAGS[tag.to_u64()]
+    let count = p.d.attrs.len() - attrs_from
+    let up = p.stack[p.stack.len() - 1].clone()
+    let id = append(mut p.d, Node { kind: K_TAG, tag, off: attrs_from.to_u32(), len: count.to_u32(), seen: t.seen }, up.node)
+    if (flags & F_IMPLIED) != 0 && (up.near & closed_by(tag)) != 0 { p.d.nested = true }
+    if (flags & F_BREAKER) != 0 && p.open[T_P.to_u64()] > 0 { p.d.broken = true }
+    if (flags & F_VOID) != 0 {
+        if !t.closed { p.spent[tag.to_u64()] += 1 }
+        return t.end
+    }
+    if t.closed { return t.end }
+    let number = if tag == T_OTHER { other_name(mut p, name) } else { tag.to_u32() }
+    p.open[number.to_u64()] += 1
+    p.stack.push(Open { node: id, name: number, near: near_inside(tag, up.near) })
+    if (flags & F_KEEP_SPACE) != 0 { p.keep += 1 }
+    if (flags & F_SPECIAL_TEXT) != 0 { p.special += 1 }
+    if (flags & (F_RAW | F_RCDATA)) != 0 { p.raw = tag }
+    t.end
+}
+
+/// The `NEAR_` bits of the open items that a new `tag` closes.
+priv fn closed_by(tag: u8) -> u8 {
+    match tag {
+        T_LI => NEAR_LI,
+        T_DT | T_DD => NEAR_DD,
+        T_TD | T_TH => NEAR_CELL,
+        T_TR => NEAR_ROW,
+        _ => 0,
+    }
+}
+
+priv fn near_inside(tag: u8, up: u8) -> u8 {
+    match tag {
+        T_LI => up | NEAR_LI,
+        T_UL | T_OL | T_MENU => up & ~NEAR_LI,
+        T_DT | T_DD => up | NEAR_DD,
+        T_DL => up & ~NEAR_DD,
+        T_TD | T_TH => up | NEAR_CELL | NEAR_ROW,
+        T_TR => (up | NEAR_ROW) & ~NEAR_CELL,
+        T_TABLE => up & ~(NEAR_CELL | NEAR_ROW),
+        T_THEAD | T_TBODY | T_TFOOT => up & ~NEAR_ROW,
+        _ => up,
+    }
+}
+
+/// Handle an end tag at `i`. Return its end, or 0 if it has none.
+priv fn end_tag(mut p: Parser, s: [u8], i: u64) -> u64 {
+    let n = s.len()
+    let from = i + 2
+    let gt = s.find_byte(from, n, '>')
+    if gt == n { return 0 }
+    if !std.text.is_ascii_alpha(s[from]) {
+        if gt > from { other(mut p, s, from, gt, K_COMMENT) }
+        return gt + 1
+    }
+    let t = scan_tag(mut p, s, from, false)
+    if t.end == 0 { return 0 }
+    p.raw = 0
+    let name = s[from..t.name_end]
+    let tag = tag_id(name_key(s, from, t.name_end), name)
+    if p.spent[tag.to_u64()] > 0 && tag != T_OTHER {
+        p.spent[tag.to_u64()] -= 1
+        return t.end
+    }
+    end_text(mut p, K_TEXT)
+    let number = if tag == T_OTHER { other_name(mut p, name) } else { tag.to_u32() }
+    if p.open[number.to_u64()] == 0 { return t.end }
+    while p.stack.len() > 1 {
+        let o = p.stack[p.stack.len() - 1].clone()
+        p.stack.truncate(p.stack.len() - 1)
+        p.open[o.name.to_u64()] -= 1
+        let flags = if o.name < 256 { TAG_FLAGS[o.name.to_u64()] } else { 0 }
+        if (flags & F_KEEP_SPACE) != 0 { p.keep -= 1 }
+        if (flags & F_SPECIAL_TEXT) != 0 { p.special -= 1 }
+        if o.name == number { break }
+    }
+    t.end
+}
+
+@inline
+priv fn lower(c: u8) -> u8 { if c >= 'A' && c <= 'Z' { c + 32 } else { c } }

@@ -1,0 +1,226 @@
+// SPDX-FileCopyrightText: The Docling Contributors
+// SPDX-License-Identifier: MIT
+namespace docling.xlsx
+
+priv struct Note {
+    priv point: Point
+    priv id: str = ""
+    priv parent: str = ""
+    priv author: str = ""
+    priv time: str = ""
+    priv stamp: i64 = std.i64.MAX
+    priv text: str = ""
+    priv seq: u32 = 0
+    priv threaded: bool = false
+}
+
+priv fn note_order(a: Note, b: Note) -> Ordering {
+    if before(a.point, b.point) { return .Less }
+    if before(b.point, a.point) { return .Greater }
+    if a.threaded != b.threaded { return if a.threaded { .Greater } else { .Less } }
+    if a.seq < b.seq { return .Less }
+    if a.seq > b.seq { return .Greater }
+    .Equal
+}
+
+priv fn timestamp(s: [u8]) -> (str, i64) {
+    if s.len() < 19 || s.len() > 64 { return ("", std.i64.MAX) }
+    let end: u64 = 19
+    let fraction = std.bytes.Bytes.new()
+    if s[end-1] >= 128 { return ("", std.i64.MAX) }
+    if end < s.len() && s[end] == '.' {
+        end += 1
+        while end < s.len() && digit(s[end]) {
+            if fraction.len() < 6 { fraction.push_byte(s[end]) }
+            end += 1
+        }
+    }
+    while fraction.len() < 6 { fraction.push_byte('0') }
+    let base = as_text(s[..19])
+    let zone = if std.bytes.eq(s[end..], "Z") { "+00:00" } else { as_text(s[end..]) }
+    let full = base.clone()
+    full.push(".")
+    full.push(as_text(fraction))
+    full.push(if zone.is_empty() { "Z" } else { zone.clone() })
+    let .Ok(t) = try std.time.parse_rfc3339(full) else { return ("", std.i64.MAX) }
+    base.push(".")
+    base.push(as_text(fraction.view_range(0, 3)))
+    base.push(zone)
+    (base, t.ns)
+}
+
+/// Visit parents before replies. Unknown parents start a new thread and
+/// cycles retain their input order. The work stack also bounds nesting.
+priv fn order(notes: [Note]) -> Vec<u32> {
+    let n = notes.len()
+    let sorted = Vec.with_capacity<u32>(n)
+    let parent = Vec.filled<u32>(n, NONE)
+    for i in 0..n {
+        sorted.push(i.to_u32())
+        if notes[i].parent.is_empty() { continue }
+        for j in 0..n {
+            if notes[i].parent == notes[j].id {
+                parent[i] = j.to_u32()
+                break
+            }
+        }
+    }
+    sorted.sort_by { a, b =>
+        let left = notes[a.to_u64()].stamp
+        let right = notes[b.to_u64()].stamp
+        if left > right || (left == right && a > b) { .Less }
+        else if left == right && a == b { .Equal } else { .Greater }
+    }
+    let result: Vec<u32> = []
+    let seen = Vec.filled<bool>(n, false)
+    let stack: Vec<u32> = []
+    for i in sorted { if parent[i.to_u64()] == NONE { stack.push(i) } }
+    while stack.try_pop() is .Some(i) {
+        if seen[i.to_u64()] { continue }
+        seen[i.to_u64()] = true
+        result.push(i)
+        for j in sorted { if parent[j.to_u64()] == i { stack.push(j) } }
+    }
+    for i in 0..n { if !seen[i] { result.push(i.to_u32()) } }
+    result
+}
+
+priv struct Person {
+    priv id: str
+    priv name: str
+}
+
+priv fn threaded(mut zip: docling.zip.Zip, path: str, mut notes: Vec<Note>) fails { docling.Error } {
+    if path.is_empty() { return }
+    let x = docling.office.read(mut zip, path)?
+    let people: Vec<Person> = []
+    if zip.find("xl/persons/person.xml").is_some() {
+        let persons = docling.office.read(mut zip, "xl/persons/person.xml")?
+        let person = persons.child(0, "x18tc:person")
+        while person != NONE {
+            let id = persons.string(person, "id")
+            let name = persons.string(person, "displayName")
+            if !id.is_empty() && !name.is_empty() {
+                people.push(Person { id, name })
+            }
+            person = persons.same(person)
+        }
+    }
+    people.sort_by { a, b => std.text.cmp(a.id, b.id) }
+    let i = x.child(0, "x18tc:threadedComment")
+    let amount: u64 = 0
+    while i != NONE {
+        let node = i
+        i = x.same(i)
+        let .Ok(point) = try coordinate(x.attr(node, "ref")) else { continue }
+        let text = x.child(node, "x18tc:text")
+        if text == NONE { continue }
+        let who = x.attr(node, "personId")
+        let lo: u64 = 0
+        let hi = people.len()
+        let author = "Unknown"
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            let p = people[mid]
+            match std.bytes.cmp(p.id, who) {
+                .Less => { lo = mid + 1 },
+                .Greater => { hi = mid },
+                .Equal => {
+                    author = p.name.clone()
+                    break
+                },
+            }
+        }
+        amount += author.len()
+        if amount > 16777216 || notes.len() > 50000 { fail .TooLarge { what: "XLSX comments" } }
+        let (time, stamp) = timestamp(x.attr(node, "dT"))
+        let seq = notes.len().to_u32()
+        notes.push(Note { point, id: x.string(node, "id"), parent: x.string(node, "parentId"),
+            author, time, stamp, text: as_text(x.text(text)), seq, threaded: true })
+    }
+}
+
+priv fn target_at(doc: docling.doc.Doc, page: Page, point: Point, mut work: u64) -> u32 fails { docling.Error } {
+    if page.layer != .Body { return NONE }
+    let id = doc.nodes[page.parent.to_u64()].first
+    while id != NONE {
+        if work == 0 { fail .TooLarge { what: "XLSX comment links" } }
+        work -= 1
+        let n = doc.nodes[id.to_u64()]
+        if n.prov != NONE {
+            let p = doc.provs[n.prov.to_u64()]
+            if p.l <= point.col.to_f64() && point.col.to_f64() < p.r &&
+                p.t <= point.row.to_f64() && point.row.to_f64() < p.b { return id }
+        }
+        id = n.next
+    }
+    NONE
+}
+
+priv fn comments(mut zip: docling.zip.Zip, links: docling.office.Rels, sheet: Sheet, mut doc: docling.doc.Doc,
+    page: Page) fails { docling.Error } {
+    let path = links.by_type("comments")
+    if path.is_empty() { return }
+    let x = docling.office.read(mut zip, path)?
+    let authors: Vec<str> = []
+    let author_id = x.child(x.child(0, "x:authors"), "x:author")
+    while author_id != NONE {
+        let author = as_text(x.text(author_id))
+        // openpyxl turns an empty name into Python's `None`, and upstream prints that.
+        authors.push(if author.is_empty() { "None" } else { author })
+        author_id = x.same(author_id)
+    }
+    let notes: Vec<Note> = []
+    let node = x.child(x.child(0, "x:commentList"), "x:comment")
+    let amount: u64 = 0
+    let limit = data_bounds(sheet.cells) ?? single(Point {})
+    while node != NONE {
+        let item = node
+        node = x.same(node)
+        let .Ok(point) = try coordinate(x.attr(item, "ref")) else { continue }
+        if point.row < limit.top || point.row > limit.bottom || point.col < limit.left || point.col > limit.right { continue }
+        let at = x.number(item, "authorId", NONE).to_u64()
+        let author = if at < authors.len() { authors[at].clone() } else { "" }
+        let buf = std.bytes.Bytes.new()
+        let text = x.child(item, "x:text")
+        if text != NONE {
+            for k in text.to_u64()+1..x.tree.end(text).to_u64() {
+                if std.bytes.eq(x.name(k.to_u32()), "x:t") { buf.push_bytes(x.text(k.to_u32())) }
+            }
+        }
+        let body = as_text(docling.text.strip(buf))
+        if author.starts_with("tc={") && body.contains("[Threaded comment]") {
+            if (try body.find("Comment:\n")) is .Ok(pos) { body = as_text(docling.text.strip(body[pos+9..])) }
+            author = "Threaded comment"
+        }
+        amount += author.len()
+        if notes.len() >= 50000 || amount > 16777216 { fail .TooLarge { what: "XLSX comments" } }
+        notes.push(Note { point, author, text: body, id: x.string(item, "ref") })
+    }
+    threaded(mut zip, links.by_type("threadedComment"), mut notes)?
+    notes.sort_by(note_order)
+    let i: u64 = 0
+    let work: u64 = 10000000
+    while i < notes.len() {
+        let first = i
+        let point = notes[i].point
+        while i < notes.len() && notes[i].point == point { i += 1 }
+        if notes[first].threaded { continue }
+        let begin = if i > first + 1 { first + 1 } else { first }
+        if i - begin > 1024 { fail .TooLarge { what: "XLSX comment thread" } }
+        let target = target_at(doc, page, point, mut work)?
+        let group = NONE
+        for j in order(notes.view_of()[begin..i]) {
+            let note = notes[begin+j.to_u64()]
+            if note.text.is_empty() { continue }
+            if group == NONE {
+                let name = "comment-"
+                name.push(sheet.name)
+                name.push("-")
+                name.push(notes[first].id)
+                group = docling.office.comment_group(mut doc, name)
+            }
+            docling.office.comment(mut doc, group, target, note.author, note.time, note.text)
+        }
+    }
+}

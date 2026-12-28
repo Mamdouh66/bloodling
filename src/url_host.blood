@@ -1,0 +1,88 @@
+/// Checks on host names that Blood's URL parser leaves out. They matter in Arabic and Hebrew text, where a
+/// word right after an address would otherwise become part of the host.
+namespace docling.url
+
+/// Whether the host of a normalized URL keeps to the rules for right-to-left names (RFC 5893) and for
+/// joiners (RFC 5892).
+priv fn has_valid_host(url: [u8]) -> bool {
+    if url.find(0, url.len(), "xn--") == url.len() { return true }
+    let from = url.find(0, url.len(), "://")
+    if from == url.len() || !is_web(url[0..from]) { return true }
+    from += 3
+    let end = from
+    while end < url.len() && url[end] != '/' && url[end] != '?' && url[end] != '#' {
+        end += 1
+        if url[end - 1] == '@' { from = end }
+    }
+    end = url.find_byte(from, end, ':')
+    // The code points of all labels, with 0 behind each one.
+    let all: Vec<u32> = []
+    let right = false
+    let at = from
+    while at <= end {
+        let stop = url.find_byte(at, end, '.')
+        let label = url[at..stop]
+        at = stop + 1
+        if label.starts_with("xn--") {
+            let plain = std.url.punycode_decode(label[4..].to_str() ?? "") ?? return false
+            let s: [u8] = plain
+            // Such a label must have had a reason to be encoded.
+            if std.bytes.is_ascii(s) { return false }
+            let i: u64 = 0
+            while i < s.len() {
+                let c = docling.text.char_at(s, i)
+                let d = docling.unicode.direction(c)
+                right = right || d == docling.unicode.BIDI_RIGHT || d == docling.unicode.BIDI_ARABIC_NUMBER
+                if (c == 0x200C || c == 0x200D) && !joins(s, i) { return false }
+                all.push(c)
+                i += docling.text.char_len(s, i)
+            }
+        } else {
+            for b in label { all.push(b.to_u32()) }
+        }
+        all.push(0)
+    }
+    if !right { return true }
+    let start: u64 = 0
+    for i in 0..all.len() {
+        if all[i] != 0 { continue }
+        if i > start && !is_valid_label(all[start..i]) { return false }
+        start = i + 1
+    }
+    true
+}
+
+priv fn is_web(scheme: [u8]) -> bool {
+    scheme == b"http" || scheme == b"https" || scheme == b"ftp" || scheme == b"ws" || scheme == b"wss"
+}
+
+/// Whether a joiner stands between two letters of a script that joins its letters, or after a virama, which
+/// the scripts of India use. All viramas but a few rare ones have these last hexadecimal digits.
+priv fn joins(s: [u8], at: u64) -> bool {
+    if at == 0 { return false }
+    let k = at - 1
+    while k > 0 && (s[k] & 0xC0) == 0x80 { k -= 1 }
+    let before = docling.text.char_at(s, k)
+    if before >= 0x900 && before < 0xD80 && (before & 0x7F) == 0x4D { return true }
+    at + 3 < s.len() && s[at + 2] == 0x8C && before >= 0x600 && docling.unicode.direction(before) == docling.unicode.BIDI_RIGHT
+        && docling.unicode.direction(docling.text.char_at(s, at + 3)) == docling.unicode.BIDI_RIGHT
+}
+
+/// RFC 5893, section 2, for one label of a host in which some label runs from right to left.
+priv fn is_valid_label(s: [u32]) -> bool {
+    let first = docling.unicode.direction(s[0])
+    if first != docling.unicode.BIDI_LEFT && first != docling.unicode.BIDI_RIGHT { return false }
+    let right = first == docling.unicode.BIDI_RIGHT
+    let (numbers, arabic) = (false, false)
+    let last = first
+    for c in s {
+        let d = docling.unicode.direction(c)
+        if d == docling.unicode.BIDI_OTHER { return false }
+        if right && d == docling.unicode.BIDI_LEFT { return false }
+        if !right && (d == docling.unicode.BIDI_RIGHT || d == docling.unicode.BIDI_ARABIC_NUMBER) { return false }
+        if d == docling.unicode.BIDI_NUMBER { numbers = true }
+        if d == docling.unicode.BIDI_ARABIC_NUMBER { arabic = true }
+        if d != docling.unicode.BIDI_MARK { last = d }
+    }
+    !(numbers && arabic) && last != docling.unicode.BIDI_NEUTRAL
+}

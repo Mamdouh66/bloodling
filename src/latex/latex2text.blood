@@ -1,0 +1,93 @@
+// SPDX-FileCopyrightText: The Docling Contributors
+// SPDX-FileCopyrightText: 2015-2019 Philippe Faist (pylatexenc)
+// SPDX-License-Identifier: MIT
+namespace docling.latex
+
+/// The backend delegates accent arguments to LatexNodes2Text. In this mode
+/// math loses its delimiters, fractions use a slash, and unknown macros vanish.
+priv fn render_arg(mut c: Conv, t: Walker, i: u64) -> str fails { docling.Error } {
+    if i == 0 { return "" }
+    let n = t.nodes[i]
+    if n.k == .Group { return render_nodes(mut c,t,n.body,n.end)? }
+    render_nodes(mut c,t,i,n.end)?
+}
+
+priv fn render_macro(mut c: Conv, t: Walker, i: u64) -> str fails { docling.Error } {
+    let key = name(t,i)
+    if is_macros_accents(key) { return accent(mut c,t,i)? }
+    if key == "%" { return "%" }
+    let pattern = if std.text.cmp(key,"m") == .Less { replacement_early(key) } else { replacement_late(key) }
+    if !pattern.contains("%") { return pattern }
+    let out = ""
+    let start: u64 = 0
+    let index: u64 = 0
+    let b: [u8] = pattern
+    while start < b.len() {
+        let p = b.find_byte(start,b.len(),'%')
+        out.push(pattern[start..p])
+        if p == b.len() { break }
+        if p+1 < b.len() && b[p+1] == 's' {
+            out.push(render_arg(mut c,t,arg(t,i,index))?)
+            index += 1
+            start = p+2
+        } else if p+4 < b.len() && b[p+1] == '(' && b[p+2] >= '1' && b[p+2] <= '9' && b[p+3] == ')' && b[p+4] == 's' {
+            out.push(render_arg(mut c,t,arg(t,i,(b[p+2]-'1').to_u64()))?)
+            start = p+5
+        } else {
+            out.push("%")
+            start = p+1
+        }
+    }
+    out
+}
+
+priv fn render_nodes(mut c: Conv, t: Walker, start: u64, end: u64) -> str fails { docling.Error } {
+    if c.depth >= 100 { fail limit() }
+    c.depth += 1
+    let i = start
+    let text = ""
+    while i < end {
+        let n = t.nodes[i]
+        if n.k == .Chars {
+            if c.text_math_depth == 0 || !raw(t,i).trim_view().is_empty() { text.push(raw(t,i)) }
+        } else if n.k == .Comment {
+            let b: [u8] = t.s
+            let newline = b.find_byte(n.start,n.stop,10)
+            if newline < n.stop { text.push(t.s[newline..n.stop]) }
+        } else if n.k == .Special {
+            let key = raw(t,i)
+            text.push(if key == "&" { "   " } else if key == "~" { "\u{a0}" } else { special_text(key) })
+        } else if n.k == .Macro { text.push(render_macro(mut c,t,i)?) }
+        else if n.k == .Group || n.k == .Environment || n.k == .Inline || n.k == .Display {
+            if n.k == .Inline || n.k == .Display {
+                c.text_math_depth += 1
+                let body = render_nodes(mut c,t,n.body,n.end)?
+                c.text_math_depth -= 1
+                text.push(body.trim_view())
+            } else { text.push(render_nodes(mut c,t,n.body,n.end)?) }
+        }
+        i = n.end
+    }
+    c.depth -= 1
+    charge(mut c,text.len())?
+    text
+}
+
+priv fn accent_base(mut c: Conv, t: Walker, id: u64) -> (str,bool) fails { docling.Error } {
+    if id == 0 { return (" ",true) }
+    if !c.defs.items.is_empty() {
+        for j in id..t.nodes[id].end {
+            if t.nodes[j].k == .Macro && custom(c,name(t,j)).is_some() {
+                let n = t.nodes[id]
+                let base = if n.k == .Macro { plain(mut c,t,id,n.end,false)? } else { argument(mut c,t,id)? }
+                if !base.contains("\\") { return (base,true) }
+                let expanded = parse(base.clone(),[])?
+                for k in 1..expanded.nodes.len() {
+                    if expanded.nodes[k].k == .Macro && custom(c,name(expanded,k)).is_some() { return (base,false) }
+                }
+                return (render_nodes(mut c,expanded,1,expanded.nodes.len())?.trim(),true)
+            }
+        }
+    }
+    (render_arg(mut c,t,id)?.trim(),true)
+}

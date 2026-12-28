@@ -1,0 +1,257 @@
+/// Inputs and checkboxes, and the labels that go with them.
+namespace docling.html
+
+/// Elements with some attribute, sorted by its value and then by their place.
+priv struct AttrIndex {
+    priv ids: Vec<u32>
+}
+
+priv fn index_by(d: Dom, name: u8, tag: u8) -> AttrIndex {
+    let ids: Vec<u32> = []
+    for i in 1..d.nodes.len() {
+        let n = d.nodes[i]
+        if n.kind == K_TAG && (tag == NO_TAG || n.tag == tag) && has_attr(d, i.to_u32(), name) { ids.push(i.to_u32()) }
+    }
+    ids.sort_by(|a, b| match attr_text(d, a, name).cmp(attr_text(d, b, name)) {
+        .Equal => a.cmp(b),
+        o => o,
+    })
+    AttrIndex { ids: move ids }
+}
+
+/// The position of the first element with a value.
+priv fn AttrIndex.lower(x: AttrIndex, d: Dom, name: u8, value: [u8]) -> u64 {
+    let lo: u64 = 0
+    let hi = x.ids.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if attr_text(d, x.ids[mid], name).cmp(value) is .Less { lo = mid + 1 } else { hi = mid }
+    }
+    lo
+}
+
+/// Add an `<input>` as an item: its text, or a checkbox with its label. Return `NONE` for a hidden one.
+priv fn input(mut c: Conv, d: Dom, id: u32) -> u32 {
+    if is_suppressed(c, d, id) { return NONE }
+    let kind = attr_text(d, id, A_TYPE)
+    if kind.len() == 6 && kind.eq_ignore_ascii_case(0, 6, "hidden") { return NONE }
+    if (d.nodes[id.to_u64()].bits & N_CHECK_ANY) != 0 {
+        let text = check_text(mut c, d, id, false)
+        let up = d.nodes[id.to_u64()].parent
+        if text.len == 0 && is_tag(d, up, T_LI) && (d.nodes[up.to_u64()].bits & S_BLOCK) == 0 {
+            // A task list: the text next to the checkbox.
+            clear_runs(mut c)
+            push_text_without(mut c, d, up, id, false)
+            text = check_words(mut c)
+        }
+        return add_control(mut c, check_label(mut c, d, id), text)
+    }
+    let s = docling.text.strip(attr_text(d, id, A_VALUE))
+    if s.len() == 0 { s = docling.text.strip(attr_text(d, id, A_PLACEHOLDER)) }
+    if s.len() == 0 { s = docling.text.strip(attr_text(d, id, A_NAME)) }
+    let raw = c.doc.put(s)
+    let text = clean_span(mut c, raw)
+    add_control(mut c, .Text, text)
+}
+
+priv fn custom_checkbox(mut c: Conv, d: Dom, id: u32) -> u32 {
+    if is_suppressed(c, d, id) { return NONE }
+    let label = check_label(mut c, d, id)
+    let text = check_text(mut c, d, id, false)
+    add_control(mut c, label, text)
+}
+
+priv fn add_control(mut c: Conv, label: docling.doc.Label, text: docling.doc.Span) -> u32 {
+    let under = parent(c)
+    let (layer, fmt, href) = (c.layer, fmt_bits(c.style.fmt), c.style.link)
+    c.doc.add(docling.doc.Node { kind: .Text, label, layer, fmt, text, orig: text, href }, under)
+}
+
+priv fn check_label(mut c: Conv, d: Dom, id: u32) -> docling.doc.Label {
+    if is_checked(mut c, d, id) { .CheckboxSelected } else { .CheckboxUnselected }
+}
+
+/// `_is_checkbox_checked`
+priv fn is_checked(mut c: Conv, d: Dom, id: u32) -> bool {
+    if (d.nodes[id.to_u64()].bits & N_CHECK_INPUT) != 0 {
+        return has_attr(d, id, A_CHECKED) || attr_is_yes(d, id, A_ARIA_CHECKED, true)
+    }
+    if has_class(d, id, "checked") || attr_is_yes(d, id, A_ARIA_CHECKED, true) || attr_is_yes(d, id, A_DATA_CHECKED, true) {
+        return true
+    }
+    clear_runs(mut c)
+    push_text(mut c.text, d, id)
+    // Spaces do not matter, so compare what is left without them.
+    let s = c.text.view_of()
+    let i: u64 = 0
+    let from = s.len()
+    let to = from
+    while i < s.len() {
+        let k = docling.text.space_len(s, i)
+        if k > 0 { i += k; continue }
+        if from == s.len() { from = i } else if i != to { return false }
+        i += 1
+        while i < s.len() && s[i] >= 0x80 && s[i] < 0xC0 { i += 1 }
+        to = i
+        if to - from > 4 { return false }
+    }
+    is_check_mark(s[from..to])
+}
+
+/// One of `_CHECKBOX_MARK_TEXTS`: x, ✓, ✔ or ☑.
+priv fn is_check_mark(s: [u8]) -> bool {
+    s.eq("x") || s.eq("X") || s.eq("\u{2713}") || s.eq("\u{2714}") || s.eq("\u{2611}")
+}
+
+priv fn has_class(d: Dom, id: u32, name: str) -> bool {
+    let classes = attr_text(d, id, A_CLASS)
+    let at: u64 = 0
+    while true {
+        let w = next_word(classes, mut at)
+        if w.len() == 0 { return false }
+        if w.eq(name) { return true }
+    }
+    false
+}
+
+/// Put the text in `Conv.text` on one line into the pool. A lone check mark is no text
+/// (`_normalize_checkbox_text`).
+priv fn check_words(mut c: Conv) -> docling.doc.Span {
+    let from = c.doc.pool.len()
+    docling.text.push_collapsed(mut c.doc.pool, c.text)
+    clear_runs(mut c)
+    let all = since(c, from)
+    let s = trim_span(c, all)
+    if s.len == 0 || is_check_mark(c.doc.get(s)) { return docling.doc.EMPTY }
+    clean_span(mut c, s)
+}
+
+/// Collects the label of a checkbox from several elements.
+priv struct Label {
+    priv tags: Vec<u32>
+    priv text: std.bytes.Bytes
+}
+
+/// Add the text of `id` to the label.
+priv fn Label.add(mut l: Label, mut c: Conv, d: Dom, id: u32) {
+    clear_runs(mut c)
+    push_text(mut c.text, d, id)
+    let s = check_words(mut c)
+    if s.len == 0 { return }
+    if l.text.len() > 0 { l.text.push_byte(' ') }
+    l.text.push_bytes(c.doc.get(s))
+}
+
+/// The label of a checkbox (`_extract_checkbox_text_and_consumed_label_obj_ids`). With `use_up`, mark
+/// the elements of the label so that the walk leaves them out.
+priv fn check_text(mut c: Conv, d: Dom, id: u32, use_up: bool) -> docling.doc.Span {
+    let l = Label { tags: [], text: std.bytes.Bytes.new() }
+    let text = find_label(mut c, d, id, mut l)
+    if use_up {
+        for t in l.tags { c.forms.labels.push(t) }
+    }
+    text
+}
+
+priv fn find_label(mut c: Conv, d: Dom, id: u32, mut l: Label) -> docling.doc.Span {
+    let n = d.nodes[id.to_u64()]
+    if n.tag == T_INPUT {
+        label_elements(mut c, d, id, mut l.tags)
+        for i in 0..l.tags.len() {
+            if is_over(c) { break }
+            let t = l.tags[i]
+            l.add(mut c, d, t)
+        }
+        if l.text.len() > 0 { return c.doc.put(l.text) }
+    }
+    let up = n.parent
+    let p = d.nodes[up.to_u64()]
+    if (p.bits & N_CHECK_BOX) != 0 {
+        if has_class(d, up, "checkbox-container") {
+            let k = p.first
+            while k != NONE {
+                let s = d.nodes[k.to_u64()]
+                if s.kind == K_TAG && k != id && (s.bits & N_CHECK_LABEL) != 0 {
+                    l.tags.push(k)
+                    l.add(mut c, d, k)
+                }
+                k = s.next
+            }
+            if l.text.len() > 0 { return c.doc.put(l.text) }
+        }
+        if has_class(d, up, "checkbox-item") || has_class(d, up, "checkbox-option") || has_class(d, up, "option") {
+            let own_text = false
+            let k = p.first
+            while k != NONE {
+                let s = d.nodes[k.to_u64()]
+                if s.kind != K_TAG {
+                    clear_runs(mut c)
+                    c.text.push_bytes(text_of(d, k))
+                    if check_words(mut c).len > 0 { own_text = true }
+                } else if k != id && (s.bits & N_CHECK_ANY) == 0 {
+                    l.tags.push(k)
+                }
+                k = s.next
+            }
+            clear_runs(mut c)
+            push_text_without(mut c, d, up, id, false)
+            let text = check_words(mut c)
+            if text.len > 0 {
+                if own_text { l.tags.push(up) }
+                return text
+            }
+        }
+    }
+    if n.tag == T_INPUT { return docling.doc.EMPTY }
+    clear_runs(mut c)
+    push_text(mut c.text, d, id)
+    check_words(mut c)
+}
+
+/// The elements that label an input: `<label for>`, a `<label>` around it, and `aria-labelledby`.
+priv fn label_elements(mut c: Conv, d: Dom, id: u32, mut out: Vec<u32>) {
+    let own = attr_text(d, id, A_ID)
+    if own.len() > 0 {
+        if c.labels is .None { c.labels = .Some(index_by(d, A_FOR, T_LABEL)) }
+        if c.labels is .Some(x) {
+            let i = x.lower(d, A_FOR, own)
+            while i < x.ids.len() && attr_text(d, x.ids[i], A_FOR).eq(own) {
+                out.push(x.ids[i])
+                i += 1
+            }
+        }
+    }
+    let around = find_parent(d, id, T_LABEL)
+    if around != NONE && !out.contains(around) { out.push(around) }
+    let names = attr_text(d, id, A_ARIA_LABELLEDBY)
+    if names.len() == 0 { return }
+    if c.ids is .None { c.ids = .Some(index_by(d, A_ID, NO_TAG)) }
+    let at: u64 = 0
+    while true {
+        let w = next_word(names, mut at)
+        c.left -= out.len().to_i64()
+        if w.len() == 0 || is_over(c) { break }
+        if c.ids is .Some(x) {
+            let i = x.lower(d, A_ID, w)
+            if i < x.ids.len() && attr_text(d, x.ids[i], A_ID).eq(w) && !out.contains(x.ids[i]) { out.push(x.ids[i]) }
+        }
+    }
+}
+
+/// Append all strings below `id`, comments too, to `Conv.text`. Leave out the element `without`, and with
+/// `marked` also the elements that belong to the field at hand
+/// (`_extract_text_excluding_tag_obj_ids`).
+priv fn push_text_without(mut c: Conv, d: Dom, id: u32, without: u32, marked: bool) {
+    if id == without || (marked && is_part(c.forms, id)) { return }
+    let n = d.nodes[id.to_u64()]
+    if n.kind != K_TAG { push_unmarked(mut c.text, text_of(d, id)); return }
+    let k = n.first
+    while k != NONE {
+        push_text_without(mut c, d, k, without, marked)
+        k = d.nodes[k.to_u64()].next
+    }
+    match n.tag {
+        T_P | T_LI | T_DIV | T_LABEL | T_SPAN | T_TD | T_TH => c.text.push_byte(' '),
+        _ => {},
+    }
+}

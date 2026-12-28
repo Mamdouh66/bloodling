@@ -1,0 +1,1100 @@
+{
+ "table": {
+  "docx": {
+   "equal": 1964,
+   "files": 2026,
+   "md": 1968,
+   "json": 1964,
+   "exact": 1767,
+   "bad": 0,
+   "both refuse": 12,
+   "different": 16,
+   "only ours": 31,
+   "only docling": 3,
+   "converted": 1983
+  },
+  "total": {
+   "equal": 3001,
+   "files": 3113,
+   "md": 3007,
+   "json": 3001,
+   "exact": 2742,
+   "bad": 0,
+   "both refuse": 36,
+   "only ours": 51,
+   "different": 20,
+   "only docling": 5,
+   "converted": 3026
+  },
+  "xlsx": {
+   "equal": 567,
+   "files": 604,
+   "md": 568,
+   "json": 567,
+   "exact": 550,
+   "bad": 0,
+   "both refuse": 22,
+   "only ours": 10,
+   "different": 3,
+   "only docling": 2,
+   "converted": 572
+  },
+  "pptx": {
+   "equal": 470,
+   "files": 483,
+   "md": 471,
+   "json": 470,
+   "exact": 425,
+   "bad": 0,
+   "both refuse": 2,
+   "only ours": 10,
+   "different": 1,
+   "converted": 471
+  }
+ },
+ "not_equal": [
+  {
+   "file": "poi/test-data/document/clusterfuzz-testcase-minimized-POIXWPFFuzzer-5569740188549120.docx",
+   "kind": "docx",
+   "seconds": 0.004,
+   "mb": 3.0,
+   "class": "both refuse",
+   "docling": "ValueError: ConversionStatus.FAILURE: MsWordDocumentBackend could not load document with hash 9c9d14a0ed831cc9adca4ca212a86ec19df760f54ce0c495996808fd9c015af7",
+   "ours": "poi/test-data/document/clusterfuzz-testcase-minimized-POIXWPFFuzzer-5569740188549120.docx: this file is damaged: not a readable ZIP archive"
+  },
+  {
+   "file": "poi/test-data/spreadsheet/clusterfuzz-testcase-minimized-POIXSSFFuzzer-6419366255919104.xlsx",
+   "kind": "xlsx",
+   "seconds": 0.005,
+   "mb": 3.0,
+   "class": "both refuse",
+   "docling": "ValueError: ConversionStatus.FAILURE: MsExcelDocumentBackend could not load document with hash 0a98e11497a7596b6b0d8e4dee5a537b7a02d3cc558d06ee05a6563399d14ffd",
+   "ours": "poi/test-data/spreadsheet/clusterfuzz-testcase-minimized-POIXSSFFuzzer-6419366255919104.xlsx: this file is damaged: not a readable ZIP archive"
+  },
+  {
+   "file": "poi/test-data/spreadsheet/poc-shared-strings.xlsx",
+   "kind": "xlsx",
+   "seconds": 0.005,
+   "mb": 6.9,
+   "class": "both refuse",
+   "docling": "ValueError: ConversionStatus.FAILURE: 1 validation error for DataRegion\n0\n  Input should be greater than 0 [type=greater_than, input_value=0, input_type=int]\n    For further information visit https://errors.pydantic.dev/2.14/v/greater_than",
+   "ours": "error: poi/test-data/spreadsheet/poc-shared-strings.xlsx: this file is damaged: invalid XLSX worksheet"
+  },
+  {
+   "file": "poi/test-data/spreadsheet/54764-2.xlsx",
+   "kind": "xlsx",
+   "seconds": 0.005,
+   "mb": 3.8,
+   "class": "both refuse",
+   "docling": "ValueError: ConversionStatus.FAILURE: MsExcelDocumentBackend could not load document with hash f5086915bf75301648346126b02c89ca18084d8b8ec8becbb47fcb276c806566",
+   "ours": "error: poi/test-data/spreadsheet/54764-2.xlsx: this file is damaged: invalid XLSX worksheet"
+  },
+  {
+   "file": "poi/test-data/spreadsheet/SimpleStrict.xlsx",
+   "kind": "xlsx",
+   "seconds": 0.004,
+   "mb": 4.3,
+   "class": "only ours",
+   "docling": "ValueError: ConversionStatus.FAILURE: MsExcelDocumentBackend could not load document with hash dd6d2142e4c440c5cfaa241aa48883bfc0a76742b4531102dd41aea2f7a4d2ad",
+   "ours": ""
+  },
+  {
+   "file": "poi/test-data/poifs/protected_sha512.xlsx",
+   "kind": "xlsx",
+   "seconds": 0.006,
+   "mb": 3.0,
+   "class": "both refuse",
+   "docling": "ValueError: ConversionStatus.FAILURE: An unexpected error occurred while opening the document protected_sha512.xlsx.",
+   "ours": "error: poi/test-data/poifs/protected_sha512.xlsx: this file is damaged: not a readable ZIP archive"
+  },
+  {
+   "file": "poi/test-data/spreadsheet/clusterfuzz-testcase-minimized-POIXSSFFuzzer-5185049589579776.xlsx",
+   "kind": "xlsx",
+   "seconds": 0.005,
+   "mb": 3.0,
+   "class": "both refuse",
+   "docling": "ValueError: ConversionStatus.FAILURE: MsExcelDocumentBackend could not load document with hash fe393e289221e5d0fc1611ec9a416a826bfa8cf4d4d3cc061a45b93ef447e378",
+   "ours": "poi/test-data/spreadsheet/clusterfuzz-testcase-minimized-POIXSSFFuzzer-5185049589579776.xlsx: this file is damaged: not a readable ZIP archive"
+  },
+  {
+   "file": "poi/test-data/poifs/60320-protected.xlsx",
+   "kind": "xlsx",
+   "seconds": 0.007,
+   "mb": 3.0,
+   "class": "both refuse",
+   "docling": "ValueError: ConversionStatus.FAILURE: An unexpected error occurred while opening the document 60320-protected.xlsx.",
+   "ours": "error: poi/test-data/poifs/60320-protected.xlsx: this file is damaged: not a readable ZIP archive"
+  },
+  {
+   "file": "poi/test-data/spreadsheet/clusterfuzz-testcase-minimized-POIXSSFFuzzer-5089447305609216.xlsx",
+   "kind": "xlsx",
+   "seconds": 0.003,
+   "mb": 3.0,
+   "class": "both refuse",
+   "docling": "ValueError: ConversionStatus.FAILURE: MsExcelDocumentBackend could not load document with hash 81b40a100a7521f5b560bc3d1d7128c54bf1a0711e3da8e72dad8b70ace2e255",
+   "ours": "poi/test-data/spreadsheet/clusterfuzz-testcase-minimized-POIXSSFFuzzer-5089447305609216.xlsx: this file is damaged: not a readable ZIP archive"
+  },
+  {
+   "file": "poi/test-data/spreadsheet/clusterfuzz-testcase-minimized-XLSX2CSVFuzzer-6504225896792064.xlsx",
+   "kind": "xlsx",
+   "seconds": 0.005,
+   "mb": 3.0,
+   "class": "both refuse",
+   "docling": "ValueError: ConversionStatus.FAILURE: MsExcelDocumentBackend could not load document with hash a4e85686a0c801774ca5fad9beac37073ffbc68772bb2937bf133bc34695d482",
+   "ours": "poi/test-data/spreadsheet/clusterfuzz-testcase-minimized-XLSX2CSVFuzzer-6504225896792064.xlsx: this file is damaged: not a readable ZIP archive"
+  },
+  {
+   "file": "poi/test-data/spreadsheet/clusterfuzz-testcase-minimized-POIFuzzer-5040805309710336.xlsx",
+   "kind": "xlsx",
+   "seconds": 0.008,
+   "mb": 3.1,
+   "class": "both refuse",
+   "docling": "ValueError: ConversionStatus.FAILURE: MsWordDocumentBackend could not load document with hash ab7e62cbb8990befd18ac61d9114af4bdeb8d4d8dcc9ed2b219b74244d19652d",
+   "ours": "poi/test-data/spreadsheet/clusterfuzz-testcase-minimized-POIFuzzer-5040805309710336.xlsx: this file is damaged: not a readable ZIP archive"
+  },
+  {
+   "file": "poi/test-data/spreadsheet/clusterfuzz-testcase-minimized-XLSX2CSVFuzzer-5542865479270400.xlsx",
+   "kind": "xlsx",
+   "seconds": 0.005,
+   "mb": 3.0,
+   "class": "both refuse",
+   "docling": "ValueError: ConversionStatus.FAILURE: MsExcelDocumentBackend could not load document with hash 11d74c8026c6635b4175d6250cae75d4cace74e1d92e71124a3863bc7bcb3274",
+   "ours": "poi/test-data/spreadsheet/clusterfuzz-testcase-minimized-XLSX2CSVFuzzer-5542865479270400.xlsx: this file is damaged: not a readable ZIP archive"
+  },
+  {
+   "file": "poi/test-data/spreadsheet/65016.xlsx",
+   "kind": "xlsx",
+   "seconds": 0.113,
+   "mb": 25.1,
+   "exact": false,
+   "md": false,
+   "first": "md: length",
+   "json": false,
+   "class": "different"
+  },
+  {
+   "file": "poi/test-data/spreadsheet/sample-beta.xlsx",
+   "kind": "xlsx",
+   "seconds": 0.006,
+   "mb": 3.5,
+   "class": "only docling",
+   "ours": "error: poi/test-data/spreadsheet/sample-beta.xlsx: this file is damaged: Excel workbook"
+  },
+  {
+   "file": "poi/test-data/spreadsheet/xlsx-corrupted.xlsx",
+   "kind": "xlsx",
+   "seconds": 0.006,
+   "mb": 3.1,
+   "class": "only docling",
+   "ours": "error: poi/test-data/spreadsheet/xlsx-corrupted.xlsx: this file is damaged: XML: no root element"
+  },
+  {
+   "file": "poi/test-data/spreadsheet/57914.xlsx",
+   "kind": "xlsx",
+   "seconds": 0.005,
+   "mb": 4.4,
+   "class": "only ours",
+   "docling": "ValueError: ConversionStatus.FAILURE: MsExcelDocumentBackend could not load document with hash 7b2c695d4fb3bec5d2f346cf3a07ae3804d6f51d0df282e5b88fd56ee9f5d072",
+   "ours": ""
+  },
+  {
+   "file": "poi/test-data/spreadsheet/49609.xlsx",
+   "kind": "xlsx",
+   "seconds": 0.013,
+   "mb": 3.2,
+   "class": "both refuse",
+   "docling": "ValueError: ConversionStatus.FAILURE: MsExcelDocumentBackend could not load document with hash 4237e7a06cfba518904fac9d2085bc38c4912290c9c698acd38234b86691c546",
+   "ours": "error: poi/test-data/spreadsheet/49609.xlsx: this file is damaged: missing Office part: xl/workbook.xml"
+  },
+  {
+   "file": "poi/test-data/spreadsheet/deep-data.xlsx",
+   "kind": "xlsx",
+   "seconds": 0.006,
+   "mb": 3.9,
+   "class": "both refuse",
+   "docling": "ValueError: ConversionStatus.FAILURE: MsExcelDocumentBackend could not load document with hash 382a42a0febe5e79a3053059c81bd8b15486e28e1ed9632b5675cb53980d0c96",
+   "ours": "error: poi/test-data/spreadsheet/deep-data.xlsx: this file is damaged: not a readable ZIP archive"
+  },
+  {
+   "file": "poi/test-data/spreadsheet/poc-xmlbomb-empty.xlsx",
+   "kind": "xlsx",
+   "seconds": 0.005,
+   "mb": 3.9,
+   "class": "both refuse",
+   "docling": "ValueError: ConversionStatus.FAILURE: MsExcelDocumentBackend could not load document with hash 4ba7b6c26d74df6da8b46fab945b09f96180a75aad88914cea7b98e787a5cb11",
+   "ours": "error: poi/test-data/spreadsheet/poc-xmlbomb-empty.xlsx: this file is damaged: invalid XLSX worksheet"
+  },
+  {
+   "file": "poi/test-data/spreadsheet/clusterfuzz-testcase-minimized-XLSX2CSVFuzzer-6594557414080512.xlsx",
+   "kind": "xlsx",
+   "seconds": 0.005,
+   "mb": 3.0,
+   "class": "both refuse",
+   "docling": "ValueError: ConversionStatus.FAILURE: MsExcelDocumentBackend could not load document with hash 9313f4e25f326db2bc1ef5d4087db9e94267184df76b1bd4b6aff1e4d7171f7b",
+   "ours": "poi/test-data/spreadsheet/clusterfuzz-testcase-minimized-XLSX2CSVFuzzer-6594557414080512.xlsx: this file is damaged: not a readable ZIP archive"
+  },
+  {
+   "file": "libreoffice/sw/qa/extras/ooxmlexport/data/fdo77476.docx",
+   "kind": "docx",
+   "seconds": 0.007,
+   "mb": 6.7,
+   "exact": false,
+   "md": false,
+   "first": "md:1: '![Image](data:image/png;base64,)' | '<!-- \ud83d\uddbc\ufe0f\u274c Image not available. Please use `PdfPipelineOptions(generate_picture_images=True)` -->'",
+   "json": false,
+   "class": "different"
+  },
+  {
+   "file": "libreoffice/sw/qa/extras/ooxmlimport/data/tdf115094v2.docx",
+   "kind": "docx",
+   "seconds": 0.007,
+   "mb": 4.4,
+   "exact": false,
+   "md": false,
+   "first": "md:1: '|||| ![Image](data:image/png;base64,)||' | '|    |                                                                                                                                 |    | <!-- \ud83d\uddbc\ufe0f\u274c Image not'",
+   "json": false,
+   "class": "different"
+  },
+  {
+   "file": "libreoffice/sw/qa/core/data/ooxml/fail/ofz4825-1.docx",
+   "kind": "docx",
+   "seconds": 0.005,
+   "mb": 3.3,
+   "class": "both refuse",
+   "docling": "ValueError: ConversionStatus.FAILURE: MsWordDocumentBackend could not load document with hash 2fcd5dc36c5b2c4dfcc615be1aaa33d1d3b2c245d7b5091add8ea7a696645c43",
+   "ours": "error: libreoffice/sw/qa/core/data/ooxml/fail/ofz4825-1.docx: this file is damaged: not a readable ZIP archive"
+  },
+  {
+   "file": "libreoffice/sw/qa/core/data/ooxml/fail/LIBREOFFICE-DBDAZAEC.docx",
+   "kind": "docx",
+   "seconds": 0.009,
+   "mb": 4.5,
+   "class": "both refuse",
+   "docling": "ValueError: ConversionStatus.FAILURE: MsWordDocumentBackend could not load document with hash a929eb310d55cab712057f0ae858792f8da5a1717cc9c1e2e7c2d338acc38307",
+   "ours": "error: libreoffice/sw/qa/core/data/ooxml/fail/LIBREOFFICE-DBDAZAEC.docx: this file is damaged: not a readable ZIP archive"
+  },
+  {
+   "file": "libreoffice/sw/qa/extras/uiwriter/data/tdf157131.docx",
+   "kind": "docx",
+   "seconds": 0.01,
+   "mb": 21.6,
+   "class": "only ours",
+   "docling": "ValueError: ConversionStatus.FAILURE: MsWordDocumentBackend could not load document with hash 71890ab32a9fc3aec74c40bbf059f2b09da6d11a443051489608d4ce83a8e2e4",
+   "ours": ""
+  },
+  {
+   "file": "libreoffice/oox/qa/unit/data/tif-crop.docx",
+   "kind": "docx",
+   "seconds": 0.008,
+   "mb": 4.7,
+   "exact": false,
+   "md": false,
+   "first": "md:3: '![Image](data:image/png;base64,)' | '<!-- \ud83d\uddbc\ufe0f\u274c Image not available. Please use `PdfPipelineOptions(generate_picture_images=True)` -->'",
+   "json": false,
+   "class": "different"
+  },
+  {
+   "file": "libreoffice/sw/qa/extras/ooxmlexport/data/Encrypted_MSO2007_abc.docx",
+   "kind": "docx",
+   "seconds": 0.007,
+   "mb": 3.0,
+   "class": "both refuse",
+   "docling": "ValueError: ConversionStatus.FAILURE: MsWordDocumentBackend could not load document with hash ea105a1eb01653c904320ef9ab426686cc468b09503f617725c41cee2f6f549f",
+   "ours": "error: libreoffice/sw/qa/extras/ooxmlexport/data/Encrypted_MSO2007_abc.docx: this file is damaged: not a readable ZIP archive"
+  },
+  {
+   "file": "libreoffice/xmlsecurity/qa/unit/signing/data/signature-forgery-cdh-lfh.docx",
+   "kind": "docx",
+   "seconds": 0.006,
+   "mb": 4.1,
+   "class": "only ours",
+   "docling": "ValueError: ConversionStatus.FAILURE: MsWordDocumentBackend could not load document with hash 1b2c307f164cc4775c5571826f4dd7830c29646efa5f9084fb4a2183c460b1db",
+   "ours": ""
+  },
+  {
+   "file": "libreoffice/sw/qa/core/layout/data/floattable-del-empty.docx",
+   "kind": "docx",
+   "seconds": 0.006,
+   "mb": 5.1,
+   "exact": false,
+   "md": false,
+   "first": "md:191: '| <!-- \ud83d\uddbc\ufe0f\u274c Image not available. Please use `PdfPipelineOptions(generate_picture_images=True)` -->   |' | '| ![Image](data:image/png;base64,)|'",
+   "json": false,
+   "class": "different"
+  },
+  {
+   "file": "libreoffice/sw/qa/extras/ooxmlexport/data/tdf115557.docx",
+   "kind": "docx",
+   "seconds": 0.007,
+   "mb": 4.2,
+   "class": "only ours",
+   "docling": "ValueError: ConversionStatus.FAILURE: MsWordDocumentBackend could not load document with hash 71ff07d7c589da6a648f5c7860a51c7509001094a03354f909b81f0e8d5dae36",
+   "ours": ""
+  },
+  {
+   "file": "libreoffice/sw/qa/extras/ooxmlexport/data/tdf164835_nonDummyLineHeight.docx",
+   "kind": "docx",
+   "seconds": 0.023,
+   "mb": 22.6,
+   "class": "only ours",
+   "docling": "ValueError: ConversionStatus.FAILURE: MsWordDocumentBackend could not load document with hash 75ae31e41e62e88ca53bcf57de721c8a537f091cf9f2eba5f0f86251646e02ba",
+   "ours": ""
+  },
+  {
+   "file": "libreoffice/sw/qa/extras/ooxmlexport/data/Encrypted_MSO2013_abc.docx",
+   "kind": "docx",
+   "seconds": 0.009,
+   "mb": 3.0,
+   "class": "both refuse",
+   "docling": "ValueError: ConversionStatus.FAILURE: An unexpected error occurred while opening the document Encrypted_MSO2013_abc.docx.",
+   "ours": "error: libreoffice/sw/qa/extras/ooxmlexport/data/Encrypted_MSO2013_abc.docx: this file is damaged: not a readable ZIP archive"
+  },
+  {
+   "file": "libreoffice/sw/qa/core/text/data/redline-image-anchored.docx",
+   "kind": "docx",
+   "seconds": 0.006,
+   "mb": 4.5,
+   "exact": false,
+   "md": false,
+   "first": "md:1: '<!-- \ud83d\uddbc\ufe0f\u274c Image not available. Please use `PdfPipelineOptions(generate_picture_images=True)` -->' | '![Image](data:image/png;base64,)'",
+   "json": false,
+   "class": "different"
+  },
+  {
+   "file": "libreoffice/sw/qa/extras/layout/data/tdf172156.docx",
+   "kind": "docx",
+   "seconds": 0.038,
+   "mb": 9.4,
+   "class": "only ours",
+   "docling": "ValueError: ConversionStatus.FAILURE: MsWordDocumentBackend could not load document with hash 47598455d65caba8c9ce6688d63e47168c5e7e29366b67bea24ecaa98b02c17f",
+   "ours": ""
+  },
+  {
+   "file": "libreoffice/sw/qa/extras/ooxmlexport/data/listWithLgl.docx",
+   "kind": "docx",
+   "seconds": 0.006,
+   "mb": 4.0,
+   "class": "only ours",
+   "docling": "ValueError: ConversionStatus.FAILURE: MsWordDocumentBackend could not load document with hash 13fd0f120e2c7ea578c098e03f2d5bf871d24f6494c7df73c0aaed3cf246f7b9",
+   "ours": ""
+  },
+  {
+   "file": "libreoffice/sw/qa/extras/ooxmlexport/data/tdf159158_zOrder_1and0equalA.docx",
+   "kind": "docx",
+   "seconds": 0.006,
+   "mb": 4.1,
+   "class": "only ours",
+   "docling": "ValueError: ConversionStatus.FAILURE: MsWordDocumentBackend could not load document with hash a269e6452b725d28218021c43b528116565d2f6d46fcde60f8058cb2273d8166",
+   "ours": ""
+  },
+  {
+   "file": "libreoffice/sw/qa/extras/ooxmlexport/data/tdf159158_zOrder_1and0max.docx",
+   "kind": "docx",
+   "seconds": 0.008,
+   "mb": 4.1,
+   "class": "only ours",
+   "docling": "ValueError: ConversionStatus.FAILURE: MsWordDocumentBackend could not load document with hash 429adb5ed5cdcabd1ba9d6a919f80d4f2bec189fd0dc68f22d9697c4dd66d10a",
+   "ours": ""
+  },
+  {
+   "file": "libreoffice/sw/qa/extras/ooxmlexport/data/testTdf130167_spilloverHeader.docx",
+   "kind": "docx",
+   "seconds": 0.012,
+   "mb": 4.6,
+   "class": "only ours",
+   "docling": "ValueError: ConversionStatus.FAILURE: MsWordDocumentBackend could not load document with hash d2c32b01c10bc9ce95f55089d4689038b746aa9dfd9ab7c86c0a0216e767ad80",
+   "ours": ""
+  },
+  {
+   "file": "libreoffice/sw/qa/core/data/ooxml/fail/EDB-36788-1.docx",
+   "kind": "docx",
+   "seconds": 0.007,
+   "mb": 3.0,
+   "class": "both refuse",
+   "docling": "ValueError: ConversionStatus.FAILURE: MsWordDocumentBackend could not load document with hash 7c3462eb56516b262b78e719678df8c4bcd0dcc0a513ddbccbd8c84422e06835",
+   "ours": "error: libreoffice/sw/qa/core/data/ooxml/fail/EDB-36788-1.docx: this file is damaged: not a readable ZIP archive"
+  },
+  {
+   "file": "libreoffice/sw/qa/writerfilter/dmapper/data/floattable-outer-nonsplit-inner.docx",
+   "kind": "docx",
+   "seconds": 0.007,
+   "mb": 4.5,
+   "exact": false,
+   "md": false,
+   "first": "md:17: '<!-- \ud83d\uddbc\ufe0f\u274c Image not available. Please use `PdfPipelineOptions(generate_picture_images=True)` -->' | '![Image](data:image/png;base64,)'",
+   "json": false,
+   "class": "different"
+  },
+  {
+   "file": "libreoffice/sw/qa/extras/ooxmlexport/data/tdf159158_zOrder_max.docx",
+   "kind": "docx",
+   "seconds": 0.006,
+   "mb": 4.1,
+   "class": "only ours",
+   "docling": "ValueError: ConversionStatus.FAILURE: MsWordDocumentBackend could not load document with hash 2fa109805e4d1edd4b84c79d2db736c02ecd45e16b91a0cd028b6bb2c60a4330",
+   "ours": ""
+  },
+  {
+   "file": "libreoffice/sw/qa/extras/ooxmlexport/data/footer-margin-lost.docx",
+   "kind": "docx",
+   "seconds": 0.007,
+   "mb": 4.3,
+   "class": "only ours",
+   "docling": "ValueError: ConversionStatus.FAILURE: MsWordDocumentBackend could not load document with hash 3477d04b1d2cdb18e289abc633eeff74314444e4a8e247b289c3dc76fd81a75b",
+   "ours": ""
+  },
+  {
+   "file": "libreoffice/sw/qa/extras/ooxmlexport/data/tdf171025_pageAfter.docx",
+   "kind": "docx",
+   "seconds": 0.005,
+   "mb": 3.1,
+   "class": "only docling",
+   "ours": "error: libreoffice/sw/qa/extras/ooxmlexport/data/tdf171025_pageAfter.docx: this file is damaged: the package has no main document"
+  },
+  {
+   "file": "libreoffice/sw/qa/extras/layout/data/tdf123163-1.docx",
+   "kind": "docx",
+   "seconds": 0.011,
+   "mb": 5.5,
+   "class": "only ours",
+   "docling": "ValueError: ConversionStatus.FAILURE: MsWordDocumentBackend could not load document with hash d88152cce1e2574cc2c6ff95bdfc3d2721a93b6e34519a4fcf1ff40696ba13d9",
+   "ours": ""
+  },
+  {
+   "file": "libreoffice/sw/qa/uitest/data/tdf168070_2.docx",
+   "kind": "docx",
+   "seconds": 0.009,
+   "mb": 4.3,
+   "class": "only ours",
+   "docling": "ValueError: ConversionStatus.FAILURE: MsWordDocumentBackend could not load document with hash 601325588513fd0555f9adec16de31eba21201e9074a45527c3bec1a8effbbc7",
+   "ours": ""
+  },
+  {
+   "file": "libreoffice/sw/qa/core/header_footer/data/bnc875718.docx",
+   "kind": "docx",
+   "seconds": 0.008,
+   "mb": 4.1,
+   "class": "only ours",
+   "docling": "ValueError: ConversionStatus.FAILURE: MsWordDocumentBackend could not load document with hash 6886db4a2c87ad418145174026a4cdb9be17e9aa4424eb578901871cd9afed98",
+   "ours": ""
+  },
+  {
+   "file": "libreoffice/sw/qa/extras/ooxmlexport/data/tdf148361.docx",
+   "kind": "docx",
+   "seconds": 0.007,
+   "mb": 3.9,
+   "class": "only ours",
+   "docling": "ValueError: ConversionStatus.FAILURE: MsWordDocumentBackend could not load document with hash dec163f6fd004a12f8fefc59639804175c877747a4ccec33445490f58a9a15e7",
+   "ours": ""
+  },
+  {
+   "file": "libreoffice/sw/qa/core/header_footer/data/TestFirstFooterDisabled.docx",
+   "kind": "docx",
+   "seconds": 0.012,
+   "mb": 4.4,
+   "class": "only ours",
+   "docling": "ValueError: ConversionStatus.FAILURE: MsWordDocumentBackend could not load document with hash 0b4c5e4d5539e0d83c3c2f7db5cdbf41a32d55c3816f5a736c619f258fba0e31",
+   "ours": ""
+  },
+  {
+   "file": "libreoffice/sw/qa/extras/ooxmlexport/data/Encrypted_LO_Standard_abc.docx",
+   "kind": "docx",
+   "seconds": 0.004,
+   "mb": 3.0,
+   "class": "both refuse",
+   "docling": "ValueError: ConversionStatus.FAILURE: An unexpected error occurred while opening the document Encrypted_LO_Standard_abc.docx.",
+   "ours": "error: libreoffice/sw/qa/extras/ooxmlexport/data/Encrypted_LO_Standard_abc.docx: this file is damaged: not a readable ZIP archive"
+  },
+  {
+   "file": "libreoffice/sw/qa/extras/uiwriter/data/ofz18563.docx",
+   "kind": "docx",
+   "seconds": 0.009,
+   "mb": 3.4,
+   "class": "both refuse",
+   "docling": "ValueError: ConversionStatus.FAILURE: MsWordDocumentBackend could not load document with hash 2438620a3cb0481b3fe4b6500daf2305d9e75ebd92903195117b0e82b4adbbc7",
+   "ours": "error: libreoffice/sw/qa/extras/uiwriter/data/ofz18563.docx: this file is damaged: not a readable ZIP archive"
+  },
+  {
+   "file": "libreoffice/sw/qa/extras/ooxmlexport/data/tdf95777.docx",
+   "kind": "docx",
+   "seconds": 0.009,
+   "mb": 4.4,
+   "exact": false,
+   "md": true,
+   "json": false,
+   "first": "json:45: '      \"orig\": \"Comment begin - to make it to FastSaxParserImpl::parse()\\\\n0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF\\\\n0123456789ABCDEF01234' | '      \"orig\": \"Comment begin - to make it to FastSaxParserImpl::parse()\\\\r\\\\n0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF\\\\r\\\\n0123456789ABCDEF0'",
+   "class": "different"
+  },
+  {
+   "file": "libreoffice/sw/qa/extras/ooxmlexport/data/tdf171038_pageAfter.docx",
+   "kind": "docx",
+   "seconds": 0.011,
+   "mb": 3.1,
+   "class": "only docling",
+   "ours": "error: libreoffice/sw/qa/extras/ooxmlexport/data/tdf171038_pageAfter.docx: this file is damaged: the package has no main document"
+  },
+  {
+   "file": "libreoffice/sw/qa/extras/ooxmlimport/data/tdf115094.docx",
+   "kind": "docx",
+   "seconds": 0.007,
+   "mb": 4.3,
+   "exact": false,
+   "md": false,
+   "first": "md:1: '![Image](data:image/png;base64,)' | '<!-- \ud83d\uddbc\ufe0f\u274c Image not available. Please use `PdfPipelineOptions(generate_picture_images=True)` -->'",
+   "json": false,
+   "class": "different"
+  },
+  {
+   "file": "libreoffice/sw/qa/core/data/ooxml/pass/tdf92157-1-minimized.docx",
+   "kind": "docx",
+   "seconds": 0.007,
+   "mb": 5.3,
+   "class": "only ours",
+   "docling": "ValueError: ConversionStatus.FAILURE: MsWordDocumentBackend could not load document with hash a49ff75a19df298cdba61fa2c73be5199270d4af275b9253beac41d558ba4b01",
+   "ours": ""
+  },
+  {
+   "file": "libreoffice/sw/qa/extras/ooxmlexport/data/tdf159158_zOrder_maxLessOne.docx",
+   "kind": "docx",
+   "seconds": 0.005,
+   "mb": 4.1,
+   "class": "only ours",
+   "docling": "ValueError: ConversionStatus.FAILURE: MsWordDocumentBackend could not load document with hash 7f7a706f7fba265d13ad780acaab1ad01275772c44f89b8a30a4a3b7ea5682e5",
+   "ours": ""
+  },
+  {
+   "file": "libreoffice/sw/qa/extras/ooxmlexport/data/tdf159158_zOrder_headerBehind2.docx",
+   "kind": "docx",
+   "seconds": 0.033,
+   "mb": 27.1,
+   "class": "only ours",
+   "docling": "ValueError: ConversionStatus.FAILURE: MsWordDocumentBackend could not load document with hash 61d0a00dcc29ca85d938a9804fbe867b1e0d0dd2cd73627c31d71b1e60f61cf8",
+   "ours": ""
+  },
+  {
+   "file": "libreoffice/sw/qa/extras/uiwriter/data/tdf132596.docx",
+   "kind": "docx",
+   "seconds": 0.005,
+   "mb": 3.1,
+   "class": "only docling",
+   "ours": "error: libreoffice/sw/qa/extras/uiwriter/data/tdf132596.docx: this file is damaged: the package has no main document"
+  },
+  {
+   "file": "libreoffice/sw/qa/extras/ooxmlexport/data/Encrypted_MSO2010_abc.docx",
+   "kind": "docx",
+   "seconds": 0.004,
+   "mb": 3.0,
+   "class": "both refuse",
+   "docling": "ValueError: ConversionStatus.FAILURE: An unexpected error occurred while opening the document Encrypted_MSO2010_abc.docx.",
+   "ours": "error: libreoffice/sw/qa/extras/ooxmlexport/data/Encrypted_MSO2010_abc.docx: this file is damaged: not a readable ZIP archive"
+  },
+  {
+   "file": "libreoffice/sw/qa/extras/ooxmlimport/data/n764745-alignment.docx",
+   "kind": "docx",
+   "seconds": 0.008,
+   "mb": 4.6,
+   "class": "only ours",
+   "docling": "ValueError: ConversionStatus.FAILURE: MsWordDocumentBackend could not load document with hash 228177606455053e67c638c6411157544738602cc8a44d94968e6e13054dae53",
+   "ours": ""
+  },
+  {
+   "file": "libreoffice/sw/qa/extras/ooxmlexport/data/tdf159158_zOrder_1and0equalB.docx",
+   "kind": "docx",
+   "seconds": 0.007,
+   "mb": 4.1,
+   "class": "only ours",
+   "docling": "ValueError: ConversionStatus.FAILURE: MsWordDocumentBackend could not load document with hash 963d9e62e758b59733c0b4231624e702d94bd83820999098854a90cb89c4b017",
+   "ours": ""
+  },
+  {
+   "file": "libreoffice/sw/qa/extras/ooxmlexport/data/tdf159158_zOrder_zIndexWins.docx",
+   "kind": "docx",
+   "seconds": 0.007,
+   "mb": 4.3,
+   "class": "only ours",
+   "docling": "ValueError: ConversionStatus.FAILURE: MsWordDocumentBackend could not load document with hash 3ddfefd5a08fec063d74acb03cda6c828631a4417dab0972c592620b1fe89799",
+   "ours": ""
+  },
+  {
+   "file": "libreoffice/sw/qa/extras/ww8export/data/tdf118133.docx",
+   "kind": "docx",
+   "seconds": 0.009,
+   "mb": 4.4,
+   "exact": false,
+   "md": false,
+   "first": "md:3: '![Image](data:image/png;base64,)' | '<!-- \ud83d\uddbc\ufe0f\u274c Image not available. Please use `PdfPipelineOptions(generate_picture_images=True)` -->'",
+   "json": false,
+   "class": "different"
+  },
+  {
+   "file": "libreoffice/sw/qa/core/text/data/redline-image-inline.docx",
+   "kind": "docx",
+   "seconds": 0.01,
+   "mb": 4.5,
+   "exact": false,
+   "md": false,
+   "first": "md:1: '<!-- \ud83d\uddbc\ufe0f\u274c Image not available. Please use `PdfPipelineOptions(generate_picture_images=True)` -->' | '![Image](data:image/png;base64,)'",
+   "json": false,
+   "class": "different"
+  },
+  {
+   "file": "libreoffice/sw/qa/writerfilter/dmapper/data/alt-chunk.docx",
+   "kind": "docx",
+   "seconds": 0.01,
+   "mb": 4.1,
+   "class": "only ours",
+   "docling": "ValueError: ConversionStatus.FAILURE: MsWordDocumentBackend could not load document with hash d5dbaac56f6b41108c473d725065490fa84419ecc7f997cd19e7b8d158784379",
+   "ours": ""
+  },
+  {
+   "file": "libreoffice/sw/qa/extras/ooxmlexport/data/tdf165642_glossaryFootnote.docx",
+   "kind": "docx",
+   "seconds": 0.006,
+   "mb": 3.8,
+   "class": "only ours",
+   "docling": "ValueError: ConversionStatus.FAILURE: MsWordDocumentBackend could not load document with hash 91e935de3d1c7facad92b4ab65b42b9b1ae33e2aad436cf8ae6d56d3674ef78d",
+   "ours": ""
+  },
+  {
+   "file": "libreoffice/sw/qa/extras/ooxmlimport/data/tdf129659.docx",
+   "kind": "docx",
+   "seconds": 0.007,
+   "mb": 4.4,
+   "class": "only ours",
+   "docling": "ValueError: ConversionStatus.FAILURE: MsWordDocumentBackend could not load document with hash ccca8bf3eae9ede4c48bfadaf530e04db0b4738dae58b178c0e4cabb9912d313",
+   "ours": ""
+  },
+  {
+   "file": "libreoffice/sw/qa/core/data/ooxml/pass/tdf96749.docx",
+   "kind": "docx",
+   "seconds": 0.007,
+   "mb": 5.7,
+   "class": "only ours",
+   "docling": "ValueError: ConversionStatus.FAILURE: MsWordDocumentBackend could not load document with hash 7c394e05fb4573618a7a19de0028fdb656321d9096740038e1c7f7ca03d927a0",
+   "ours": ""
+  },
+  {
+   "file": "libreoffice/sw/qa/extras/layout/data/tdf164499.docx",
+   "kind": "docx",
+   "seconds": 0.006,
+   "mb": 5.1,
+   "exact": false,
+   "md": false,
+   "first": "md:3: 'I.\\tAbk\u00fcrzungsverzeichnis\\tIII' | '[I.\\tAbk\u00fcrzungsverzeichnis\\tIII](#_Toc458504737)'",
+   "json": false,
+   "class": "different"
+  },
+  {
+   "file": "libreoffice/sw/qa/core/layout/data/sorted-objs-insert.docx",
+   "kind": "docx",
+   "seconds": 0.008,
+   "mb": 4.5,
+   "exact": false,
+   "md": true,
+   "json": false,
+   "first": "json:463: '      \"annotations\": []' | '      \"image\": {'",
+   "class": "different"
+  },
+  {
+   "file": "libreoffice/sw/qa/extras/layout/data/tdf115094.docx",
+   "kind": "docx",
+   "seconds": 0.007,
+   "mb": 4.4,
+   "exact": false,
+   "md": false,
+   "first": "md:1: '|||| ![Image](data:image/png;base64,)||' | '|    |                                                                                                                                 |    | <!-- \ud83d\uddbc\ufe0f\u274c Image not'",
+   "json": false,
+   "class": "different"
+  },
+  {
+   "file": "libreoffice/sw/qa/writerfilter/dmapper/data/alt-chunk-header.docx",
+   "kind": "docx",
+   "seconds": 0.012,
+   "mb": 4.6,
+   "class": "only ours",
+   "docling": "ValueError: ConversionStatus.FAILURE: MsWordDocumentBackend could not load document with hash ee33b932a6c31f430bc8a6e450592970419b0bcc155e5c9884065602b9c733b8",
+   "ours": ""
+  },
+  {
+   "file": "libreoffice/sw/qa/extras/ooxmlimport/data/tdf115883.docx",
+   "kind": "docx",
+   "seconds": 0.009,
+   "mb": 4.8,
+   "class": "only ours",
+   "docling": "ValueError: ConversionStatus.FAILURE: MsWordDocumentBackend could not load document with hash cc084a84105fba99404a69bd0bd766987c5c9b62419603e1eb97946022acfcec",
+   "ours": ""
+  },
+  {
+   "file": "libreoffice/sw/qa/core/doc/data/copy-bookmarks.docx",
+   "kind": "docx",
+   "seconds": 0.007,
+   "mb": 4.5,
+   "exact": false,
+   "md": true,
+   "json": false,
+   "first": "json:103: '      \"annotations\": []' | '      \"image\": {'",
+   "class": "different"
+  },
+  {
+   "file": "libreoffice/sw/qa/core/data/ooxml/fail/ofz9934-1.docx",
+   "kind": "docx",
+   "seconds": 0.009,
+   "mb": 3.0,
+   "class": "both refuse",
+   "docling": "ValueError: ConversionStatus.FAILURE: MsWordDocumentBackend could not load document with hash bf94c1b9b8ca3f52f268d8ec954b77a861e7411416ec074c4e1e9191f90a933d",
+   "ours": "error: libreoffice/sw/qa/core/data/ooxml/fail/ofz9934-1.docx: this file is damaged: not a readable ZIP archive"
+  },
+  {
+   "file": "libreoffice/sw/qa/extras/ooxmlexport/data/multi-page-toc.docx",
+   "kind": "docx",
+   "seconds": 0.006,
+   "mb": 4.3,
+   "exact": false,
+   "md": true,
+   "json": false,
+   "first": "json:22: '      },' | '      }'",
+   "class": "different"
+  },
+  {
+   "file": "libreoffice/sw/qa/extras/ooxmlimport/data/tdf165348_broken_package.docx",
+   "kind": "docx",
+   "seconds": 0.009,
+   "mb": 3.3,
+   "class": "both refuse",
+   "docling": "ValueError: ConversionStatus.FAILURE: MsWordDocumentBackend could not load document with hash 83b81194fee809de43bacf8c54c33bdc1b2bd43fe3261b8c2fc763ed1be55263",
+   "ours": "r: libreoffice/sw/qa/extras/ooxmlimport/data/tdf165348_broken_package.docx: this file is damaged: XML: an attribute that occurs twice"
+  },
+  {
+   "file": "libreoffice/sw/qa/extras/ooxmlexport/data/tdf164901.docx",
+   "kind": "docx",
+   "seconds": 0.006,
+   "mb": 4.4,
+   "exact": false,
+   "md": false,
+   "first": "md:1: '| ![Image](data:image/png;base64,)|' | '| <!-- \ud83d\uddbc\ufe0f\u274c Image not available. Please use `PdfPipelineOptions(generate_picture_images=True)` -->   |'",
+   "json": false,
+   "class": "different"
+  },
+  {
+   "file": "libreoffice/sw/qa/extras/ooxmlimport/data/math-malformed_xml.docx",
+   "kind": "docx",
+   "seconds": 0.015,
+   "mb": 3.4,
+   "class": "both refuse",
+   "docling": "ValueError: ConversionStatus.FAILURE: MsWordDocumentBackend could not load document with hash 30c88782e665853021b628403cebd395634b2f774c9e59a3089eb7971490aa1d",
+   "ours": "libreoffice/sw/qa/extras/ooxmlimport/data/math-malformed_xml.docx: this file is damaged: XML: the end tag does not match the start tag"
+  },
+  {
+   "file": "libreoffice/sw/qa/extras/ooxmlexport/data/bnc780044_spacing.docx",
+   "kind": "docx",
+   "seconds": 0.008,
+   "mb": 4.3,
+   "class": "only ours",
+   "docling": "ValueError: ConversionStatus.FAILURE: MsWordDocumentBackend could not load document with hash e0936c44ac0bd283279cfe3c61f022acf26835afd8347e2a3ce1db54f22b38eb",
+   "ours": ""
+  },
+  {
+   "file": "libreoffice/sw/qa/extras/ooxmlexport/data/tdf159158_zOrder_duplicate_compat15.docx",
+   "kind": "docx",
+   "seconds": 0.011,
+   "mb": 4.1,
+   "class": "only ours",
+   "docling": "ValueError: ConversionStatus.FAILURE: MsWordDocumentBackend could not load document with hash f3cb584795530d15e7e95436763025d88bc2fe0c47944b7d8d7e260a369aa610",
+   "ours": ""
+  },
+  {
+   "file": "libreoffice/sw/qa/extras/ooxmlexport/data/bnc891663.docx",
+   "kind": "docx",
+   "seconds": 0.009,
+   "mb": 4.7,
+   "class": "only ours",
+   "docling": "ValueError: ConversionStatus.FAILURE: MsWordDocumentBackend could not load document with hash 8bf43d4b2ff3bb817049590a5819c17aee113c38163d4586094d6831b2e977b2",
+   "ours": ""
+  },
+  {
+   "file": "libreoffice/sc/qa/unit/data/xlsx/tdf66668.xlsx",
+   "kind": "xlsx",
+   "seconds": 0.012,
+   "mb": 5.2,
+   "exact": false,
+   "md": true,
+   "json": false,
+   "first": "json:208: '      \"orig\": \"[author: None]: \\\\u05e9\\\\u05d9\\\\u05e7\\\\u05d5\\\\u05dd \\\\u05de\\\\u05e2\\\\u05dc \\\\u05e6\\\\u05d5\\\\u05d1\\\\u05e8 \\\\u05d4\\\\u05d2\\\\u05d6\",' | '      \"orig\": \"\\\\u05e9\\\\u05d9\\\\u05e7\\\\u05d5\\\\u05dd \\\\u05de\\\\u05e2\\\\u05dc \\\\u05e6\\\\u05d5\\\\u05d1\\\\u05e8 \\\\u05d4\\\\u05d2\\\\u05d6\",'",
+   "class": "different"
+  },
+  {
+   "file": "libreoffice/sc/qa/unit/data/xlsx/user_defined_function.xlsx",
+   "kind": "xlsx",
+   "seconds": 0.008,
+   "mb": 4.3,
+   "class": "only ours",
+   "docling": "ValueError: ConversionStatus.FAILURE: MsExcelDocumentBackend could not load document with hash 7928d1238542614efdceeeb369cd4b8f5f7af3e391f7c250be7e7edd0eaf1648",
+   "ours": ""
+  },
+  {
+   "file": "libreoffice/sc/qa/unit/data/xlsx/cool14390_chart_external_ref.xlsx",
+   "kind": "xlsx",
+   "seconds": 0.01,
+   "mb": 5.3,
+   "exact": false,
+   "md": false,
+   "first": "md:1: '| \u603b\u8ba1   |' | 'aaaaa'",
+   "json": false,
+   "class": "different"
+  },
+  {
+   "file": "libreoffice/sc/qa/unit/data/xlsx/tdf118668.xlsx",
+   "kind": "xlsx",
+   "seconds": 0.014,
+   "mb": 6.9,
+   "class": "only ours",
+   "docling": "ValueError: ConversionStatus.FAILURE: MsExcelDocumentBackend could not load document with hash fa968f9b8a2f80254699ebde87f59b61c3fa746834e711570f233d43952dc163",
+   "ours": ""
+  },
+  {
+   "file": "libreoffice/sc/qa/unit/data/xlsx/XlStartupExternal.xlsx",
+   "kind": "xlsx",
+   "seconds": 0.007,
+   "mb": 4.3,
+   "class": "only ours",
+   "docling": "ValueError: ConversionStatus.FAILURE: MsExcelDocumentBackend could not load document with hash e06155747da482bfb7c1ac5f0ab3a80cbe5b510e664926709c356ba6b59e9bc4",
+   "ours": ""
+  },
+  {
+   "file": "libreoffice/sc/qa/unit/data/xlsx/formats.xlsx",
+   "kind": "xlsx",
+   "seconds": 0.008,
+   "mb": 4.5,
+   "class": "only ours",
+   "docling": "ValueError: ConversionStatus.FAILURE: MsExcelDocumentBackend could not load document with hash 7bc3a117aa8f74fa1093376581fec69a0128415f60474455ae27c5ad2440f3f3",
+   "ours": ""
+  },
+  {
+   "file": "libreoffice/sc/qa/unit/data/xlsx/pass/CVE-2017-0199-1.xlsx",
+   "kind": "xlsx",
+   "seconds": 0.007,
+   "mb": 3.0,
+   "class": "both refuse",
+   "docling": "ValueError: ConversionStatus.FAILURE: MsExcelDocumentBackend could not load document with hash abc4d76e715b64256a38c439b9bd43d0ece2e82d049121a05b357d07c28f6d47",
+   "ours": "error: libreoffice/sc/qa/unit/data/xlsx/pass/CVE-2017-0199-1.xlsx: this file is damaged: not a readable ZIP archive"
+  },
+  {
+   "file": "libreoffice/sc/qa/unit/data/xlsx/tdf76115.xlsx",
+   "kind": "xlsx",
+   "seconds": 0.006,
+   "mb": 3.1,
+   "class": "both refuse",
+   "docling": "ValueError: ConversionStatus.FAILURE: MsExcelDocumentBackend could not load document with hash 1428f774dd01d4c5489de8be56c81fe61bf5fffb5e082956763d32d272bba20f",
+   "ours": "error: libreoffice/sc/qa/unit/data/xlsx/tdf76115.xlsx: this file is damaged: missing Office part: xl/workbook.xml"
+  },
+  {
+   "file": "libreoffice/sc/qa/unit/data/xlsx/universal-content-strict.xlsx",
+   "kind": "xlsx",
+   "seconds": 0.007,
+   "mb": 4.4,
+   "class": "only ours",
+   "docling": "ValueError: ConversionStatus.FAILURE: MsExcelDocumentBackend could not load document with hash fbd7591328bdb1b4d3341efcc692d42669b2e6f754babdc2b7b654fe050e2fc5",
+   "ours": ""
+  },
+  {
+   "file": "libreoffice/sc/qa/unit/data/xlsx/forcepoint107.xlsx",
+   "kind": "xlsx",
+   "seconds": 0.011,
+   "mb": 4.7,
+   "class": "both refuse",
+   "docling": "ValueError: ConversionStatus.FAILURE: MsExcelDocumentBackend could not load document with hash d8d18753dead72c625d6369fb10d15aa820a7d69f453d811da9e3afb43f43708",
+   "ours": "error: libreoffice/sc/qa/unit/data/xlsx/forcepoint107.xlsx: this file is damaged: not a readable ZIP archive"
+  },
+  {
+   "file": "libreoffice/sc/qa/unit/data/xlsx/tdf122336.xlsx",
+   "kind": "xlsx",
+   "seconds": 0.009,
+   "mb": 3.9,
+   "class": "both refuse",
+   "docling": "ValueError: ConversionStatus.FAILURE: MsExcelDocumentBackend could not load document with hash d0d409d88cb22f11fcc17a8e494d747d8826e25d0931e9109d0db12c7ea234be",
+   "ours": "error: libreoffice/sc/qa/unit/data/xlsx/tdf122336.xlsx: this file is damaged: invalid XLSX worksheet"
+  },
+  {
+   "file": "libreoffice/sc/qa/unit/data/xlsx/tdf155046.xlsx",
+   "kind": "xlsx",
+   "seconds": 0.01,
+   "mb": 3.9,
+   "class": "both refuse",
+   "docling": "ValueError: ConversionStatus.FAILURE: MsExcelDocumentBackend could not load document with hash 9fb68e12a0407b313ef03f75f0742cd021f8c5e07420c632a726062a06b444ae",
+   "ours": "error: libreoffice/sc/qa/unit/data/xlsx/tdf155046.xlsx: this file is damaged: invalid XLSX worksheet"
+  },
+  {
+   "file": "libreoffice/sc/qa/unit/data/xlsm/pass/CVE-2016-0122-1.xlsm",
+   "kind": "xlsx",
+   "seconds": 0.014,
+   "mb": 4.7,
+   "class": "both refuse",
+   "docling": "ValueError: ConversionStatus.FAILURE: MsExcelDocumentBackend could not load document with hash 952da4d7d843ea1b82197ede3fc6157ce29c44e4d41bd5cabed3fc71dbe4912d",
+   "ours": "error: libreoffice/sc/qa/unit/data/xlsm/pass/CVE-2016-0122-1.xlsm: this file is damaged: not a readable ZIP archive"
+  },
+  {
+   "file": "libreoffice/sc/qa/unit/data/xlsx/column-style-autofilter.xlsx",
+   "kind": "xlsx",
+   "seconds": 0.053,
+   "mb": 23.9,
+   "class": "only ours",
+   "docling": "ValueError: ConversionStatus.FAILURE: MsExcelDocumentBackend could not load document with hash 0c5c8dd675e69465e590b343089481030288fb1965d79cae19ce57a2ea238956",
+   "ours": ""
+  },
+  {
+   "file": "libreoffice/sc/qa/unit/data/xlsx/tdf138741_externalLinkSkipUnusedsCrash.xlsx",
+   "kind": "xlsx",
+   "seconds": 0.007,
+   "mb": 4.4,
+   "class": "only ours",
+   "docling": "ValueError: ConversionStatus.FAILURE: MsExcelDocumentBackend could not load document with hash 2af7cb9865b355c8dc2a35748591aa33d12673cd5c0a3f8c9f86f3dbf503d511",
+   "ours": ""
+  },
+  {
+   "file": "libreoffice/sc/qa/unit/data/xlsx/pivot-table/groupwithcalcfields.xlsx",
+   "kind": "xlsx",
+   "seconds": 0.006,
+   "mb": 4.7,
+   "class": "only ours",
+   "docling": "ValueError: ConversionStatus.FAILURE: MsExcelDocumentBackend could not load document with hash dc237c3c717d2af7eec7a15da8eddd1b0b155ae476519557e68061a87f5a1d1e",
+   "ours": ""
+  },
+  {
+   "file": "libreoffice/sc/qa/unit/data/xlsx/pass/CVE-2017-0199-2.xlsx",
+   "kind": "xlsx",
+   "seconds": 0.008,
+   "mb": 3.0,
+   "class": "both refuse",
+   "docling": "ValueError: ConversionStatus.FAILURE: MsExcelDocumentBackend could not load document with hash 251289f2ae750925428923226f6f44b5215b4467acce17e761dc89c9b369f936",
+   "ours": "error: libreoffice/sc/qa/unit/data/xlsx/pass/CVE-2017-0199-2.xlsx: this file is damaged: not a readable ZIP archive"
+  },
+  {
+   "file": "libreoffice/sc/qa/unit/data/xlsx/tdf100709.xlsx",
+   "kind": "xlsx",
+   "seconds": 0.007,
+   "mb": 4.0,
+   "class": "both refuse",
+   "docling": "ValueError: ConversionStatus.FAILURE: MsExcelDocumentBackend could not load document with hash 3d6d1b9591b73dad0a277f495c69c44fb3ed808b9e5c6e4e50f5e1822f664770",
+   "ours": "error: libreoffice/sc/qa/unit/data/xlsx/tdf100709.xlsx: this file is damaged: invalid XLSX worksheet"
+  },
+  {
+   "file": "libreoffice/sd/qa/unit/data/pptx/fail/ofz46160-1.pptx",
+   "kind": "pptx",
+   "seconds": 0.006,
+   "mb": 3.6,
+   "class": "both refuse",
+   "docling": "ValueError: ConversionStatus.FAILURE: MsPowerpointDocumentBackend could not load document with hash 7504f39613f7c876932fd74d06ffa53739425fc52d588e87c7e57712a2977b91",
+   "ours": "error: libreoffice/sd/qa/unit/data/pptx/fail/ofz46160-1.pptx: this file is damaged: not a readable ZIP archive"
+  },
+  {
+   "file": "libreoffice/sd/qa/unit/data/pptx/tdf148478_transitionMusic.pptx",
+   "kind": "pptx",
+   "seconds": 0.096,
+   "mb": 23.7,
+   "class": "only ours",
+   "docling": "ValueError: ConversionStatus.FAILURE: MsPowerpointDocumentBackend could not load document with hash 5809f88f8e4500f42582dd8a61ac9fb3dadb61b5cfc13ae854dd3eb69a6ee878",
+   "ours": ""
+  },
+  {
+   "file": "libreoffice/oox/qa/unit/data/tdf165180_standardConnectorsISO29500.potx",
+   "kind": "pptx",
+   "seconds": 0.008,
+   "mb": 4.4,
+   "class": "only ours",
+   "docling": "ValueError: ConversionStatus.FAILURE: MsPowerpointDocumentBackend could not load document with hash f73f1ee8995200169b0173af3d90a31359a44a38cac1c906d4ffcacc766be688",
+   "ours": ""
+  },
+  {
+   "file": "libreoffice/sd/qa/unit/data/potx/tdf96389_deftabstopISO29500.potx",
+   "kind": "pptx",
+   "seconds": 0.009,
+   "mb": 4.3,
+   "class": "only ours",
+   "docling": "ValueError: ConversionStatus.FAILURE: MsPowerpointDocumentBackend could not load document with hash b748144823612312abb20d42a27961285f052f80335d3a518a07e07a2da4d67f",
+   "ours": ""
+  },
+  {
+   "file": "libreoffice/sd/qa/unit/data/pptx/fail/CVE-2014-6352-1.ppsx",
+   "kind": "pptx",
+   "seconds": 0.007,
+   "mb": 3.0,
+   "class": "both refuse",
+   "docling": "ValueError: ConversionStatus.FAILURE: MsPowerpointDocumentBackend could not load document with hash ed30146d0a754f4adafd7cee741613f9c6d2aced5c10d012863239bdda2685fb",
+   "ours": "error: libreoffice/sd/qa/unit/data/pptx/fail/CVE-2014-6352-1.ppsx: this file is damaged: not a readable ZIP archive"
+  },
+  {
+   "file": "libreoffice/sd/qa/unit/tiledrendering/data/test.ppsx",
+   "kind": "pptx",
+   "seconds": 0.006,
+   "mb": 4.2,
+   "class": "only ours",
+   "docling": "ValueError: ConversionStatus.FAILURE: MsPowerpointDocumentBackend could not load document with hash ec55f2b41da35c64c1397a74e4f5534afc4c1cf405e60a0d442f858a9dd529bc",
+   "ours": ""
+  },
+  {
+   "file": "libreoffice/sd/qa/unit/data/strict_ooxml.pptx",
+   "kind": "pptx",
+   "seconds": 0.014,
+   "mb": 4.2,
+   "class": "only ours",
+   "docling": "ValueError: ConversionStatus.FAILURE: MsPowerpointDocumentBackend could not load document with hash 72fe4f91e03e3901421b22ab1785a49bd772ea89d67149c04b80657cb68770ce",
+   "ours": ""
+  },
+  {
+   "file": "libreoffice/sd/qa/unit/data/pptx/tdf119087.pptx",
+   "kind": "pptx",
+   "seconds": 0.008,
+   "mb": 4.2,
+   "class": "only ours",
+   "docling": "ValueError: ConversionStatus.FAILURE: MsPowerpointDocumentBackend could not load document with hash 62c715d2f3bf91aa1839edb04e76129100b19b0fe15a47b81cb6748bb37af90d",
+   "ours": ""
+  },
+  {
+   "file": "libreoffice/oox/qa/unit/data/tdf165180_standardConnectorsECMA.potx",
+   "kind": "pptx",
+   "seconds": 0.008,
+   "mb": 4.5,
+   "class": "only ours",
+   "docling": "ValueError: ConversionStatus.FAILURE: MsPowerpointDocumentBackend could not load document with hash b925ae380304392cd2990543829991ca11f71acb4c6c256565577038e6823d8f",
+   "ours": ""
+  },
+  {
+   "file": "libreoffice/sd/qa/unit/data/pptx/narration-non-media-shape.pptx",
+   "kind": "pptx",
+   "seconds": 0.007,
+   "mb": 4.6,
+   "exact": false,
+   "md": true,
+   "json": false,
+   "first": "json:88: '        \"uri\": \"file:///C:/Documents%20and%20Settings/sravi/Desktop/wmv_file.wmv\"' | '        \"uri\": \"file:///C:\\\\\\\\Documents%20and%20Settings\\\\\\\\sravi\\\\\\\\Desktop\\\\\\\\wmv_file.wmv\"'",
+   "class": "different"
+  },
+  {
+   "file": "libreoffice/sd/qa/unit/data/potx/tdf96389_deftabstopECMA.potx",
+   "kind": "pptx",
+   "seconds": 0.005,
+   "mb": 4.3,
+   "class": "only ours",
+   "docling": "ValueError: ConversionStatus.FAILURE: MsPowerpointDocumentBackend could not load document with hash a024e3957a890f569796ca1a6f208972f796940c32b33520d18631ce9893aa64",
+   "ours": ""
+  },
+  {
+   "file": "libreoffice/sd/qa/unit/data/pptx/bnc591147.pptx",
+   "kind": "pptx",
+   "seconds": 0.006,
+   "mb": 8.1,
+   "class": "only ours",
+   "docling": "ValueError: ConversionStatus.FAILURE: MsPowerpointDocumentBackend could not load document with hash 3724fa0ecbf42e7380ee8528fe0f784b23247a69d897c434c5cc7643822ad0e2",
+   "ours": ""
+  },
+  {
+   "file": "libreoffice/sd/qa/unit/data/ppsx/tdf114443-6.ppsx",
+   "kind": "pptx",
+   "seconds": 0.009,
+   "mb": 4.1,
+   "class": "only ours",
+   "docling": "ValueError: ConversionStatus.FAILURE: MsPowerpointDocumentBackend could not load document with hash 3c56c3885548d3b04db4798d84c5624c2ed09014811dce03c1bf0d0a9eb96410",
+   "ours": ""
+  }
+ ]
+}

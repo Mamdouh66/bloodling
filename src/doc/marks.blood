@@ -1,0 +1,63 @@
+/// Notes about nodes that the exporters share: who writes a node, and which nodes the options leave out.
+namespace docling.doc
+
+/// Written already.
+pub const VISITED: u8 = 1
+/// A caption of some item, which that item writes.
+pub const CAPTION: u8 = 2
+/// A footnote of some item.
+pub const FOOTNOTE: u8 = 4
+pub const EXCLUDED: u8 = 8
+/// Below a caption: written with the caption, not by the walk around it.
+pub const SATELLITE: u8 = 16
+
+/// One byte of flags for each node. `layers` are the content layers to write.
+pub fn marks(d: Doc, layers: u8) -> Vec<u8> {
+    let flags: Vec<u8> = Vec.filled(d.nodes.len(), 0u8)
+    for i in 0..d.nodes.len() {
+        let n = d.nodes[i]
+        if n.dead { continue }
+        if !n.label.exported() { flags[i] = flags[i] | EXCLUDED }
+        mark_links(mut flags, d, n.captions, CAPTION)
+        mark_links(mut flags, d, n.footnotes, FOOTNOTE)
+        if n.kind is .Table && layers & n.layer.bit() == 0 {
+            let t = d.tables[n.table.to_u64()]
+            for c in t.start..t.start + t.count {
+                let rich = d.cells[c.to_u64()].rich
+                if rich != NONE { mark_below(mut flags, d, rich, EXCLUDED, true) }
+            }
+        }
+    }
+    flags
+}
+
+priv fn mark_links(mut flags: Vec<u8>, d: Doc, head: u32, bit: u8) {
+    let i = head
+    while i != NONE {
+        let l = d.links[i.to_u64()]
+        flags[l.node.to_u64()] = flags[l.node.to_u64()] | bit
+        if bit == CAPTION && d.nodes[l.node.to_u64()].first != NONE { mark_below(mut flags, d, l.node, SATELLITE, false) }
+        i = l.next
+    }
+}
+
+/// Set a flag on everything below a node, and on the node itself if `itself`.
+pub fn mark_below(mut flags: Vec<u8>, d: Doc, root: u32, bit: u8, itself: bool) {
+    let walk = Walk.new(root, ALL_LAYERS, true)
+    while walk.next(d) is .Some(s) {
+        if s.node != root || itself { flags[s.node.to_u64()] = flags[s.node.to_u64()] | bit }
+    }
+}
+
+/// Append the name of a picture class for people: `bar_chart` becomes `Bar chart`.
+pub fn push_class_name(mut out: std.bytes.Bytes, s: [u8]) {
+    for i in 0..s.len() {
+        let c = s[i]
+        if c == '_' {
+            if i > 0 && s[i - 1] == '_' { continue }
+            out.push_byte(' ')
+        } else {
+            out.push_byte(if i == 0 { std.text.ascii_upper(c) } else { std.text.ascii_lower(c) })
+        }
+    }
+}

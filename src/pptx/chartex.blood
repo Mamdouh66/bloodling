@@ -1,0 +1,202 @@
+// SPDX-FileCopyrightText: The Docling Contributors
+// SPDX-License-Identifier: MIT
+namespace docling.pptx
+
+/// Office 2016 charts carry their own data sets, shared by one or more series.
+priv fn chart_class(layout: [u8]) -> view str {
+    if std.bytes.eq(layout, "clusteredColumn") || std.bytes.eq(layout, "waterfall") || std.bytes.eq(layout, "funnel") { return "bar_chart" }
+    if std.bytes.eq(layout, "paretoLine") { return "line_chart" }
+    if std.bytes.eq(layout, "boxWhisker") { return "box_plot" }
+    if std.bytes.eq(layout, "sunburst") { return "pie_chart" }
+    if std.bytes.eq(layout, "regionMap") { return "geographical_map" }
+    "other_chart"
+}
+
+priv fn cx_text(mut out: std.bytes.Bytes, x: docling.office.Part, id: u32) {
+    out.clear()
+    let tx = x.child(id, "cx:tx")
+    let value = x.child(x.child(tx, "cx:txData"), "cx:v")
+    if value != NONE {
+        out.push_bytes(x.text(value))
+        return
+    }
+    let p = x.find(tx, "a:p")
+    while p != NONE {
+        for i in (p+1).to_u64()..x.tree.end(p).to_u64() {
+            let n = i.to_u32()
+            if std.bytes.eq(x.name(n), "a:t") { out.push_bytes(x.text(n)) }
+        }
+        p = x.same(p)
+        if p != NONE { out.push_byte(10) }
+    }
+}
+
+priv fn cx_title(mut d: docling.doc.Doc, x: docling.office.Part, parent: u32) -> docling.doc.Span {
+    let buf = std.bytes.Bytes.new()
+    cx_text(mut buf, x, x.child(parent, "cx:title"))
+    d.put(docling.text.strip(buf))
+}
+
+priv fn cx_values(mut d: docling.doc.Doc, x: docling.office.Part, level: u32, numeric: bool, mut budget: u64) -> docling.office.Column fails { docling.Error } {
+    let column = docling.office.Column {}
+    let pt = x.child(level, "cx:pt")
+    let buf = std.bytes.Bytes.new()
+    while pt != NONE {
+        let index = x.number(pt, "idx", NONE).to_u64()
+        if index < docling.office.MAX_CELLS {
+            if index >= column.values.len() {
+                budget += index + 1 - column.values.len()
+                if budget > 2000000 { fail .TooLarge { what: "Office chart dimensions" } }
+                column.pad(index + 1, docling.doc.EMPTY)
+            }
+            let text = x.text(pt)
+            column.values[index] = if numeric { value_text(mut d, mut buf, text, false, false) } else { d.put(text) }
+        }
+        pt = x.same(pt)
+    }
+    column
+}
+
+priv fn cx_categories(mut d: docling.doc.Doc, x: docling.office.Part, data: u32, area: u32,
+    mut columns: Vec<docling.office.Column>, mut budget: u64) fails { docling.Error } {
+    let dimension = x.first(data)
+    while dimension != NONE {
+        let numeric = std.bytes.eq(x.name(dimension), "cx:numDim")
+        if (numeric || std.bytes.eq(x.name(dimension), "cx:strDim")) && std.bytes.eq(x.attr(dimension, "type"), "cat") {
+            let levels: Vec<u32> = []
+            let level = x.child(dimension, "cx:lvl")
+            while level != NONE && levels.len() < docling.office.MAX_LEVELS {
+                levels.push(level)
+                level = x.same(level)
+            }
+            while levels.try_pop() is .Some(node) {
+                let c = cx_values(mut d, x, node, numeric, mut budget)?
+                columns.push(c)
+            }
+            docling.office.fill_levels(mut columns)
+            let axis = x.child(area, "cx:axis")
+            while axis != NONE && columns.len() > 0 {
+                if x.child(axis, "cx:catScaling") != NONE {
+                    columns[0].name = cx_title(mut d, x, axis)
+                    break
+                }
+                axis = x.same(axis)
+            }
+            break
+        }
+        dimension = x.next(dimension)
+    }
+}
+
+priv fn cx_lookup(x: docling.office.Part, ids: [u32], key: [u8]) -> u32 {
+    let lo: u64 = 0
+    let hi = ids.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        match std.bytes.cmp(x.attr(ids[mid], "id"), key) {
+            .Less => { lo = mid + 1 },
+            .Greater => { hi = mid },
+            .Equal => { return ids[mid] },
+        }
+    }
+    NONE
+}
+
+priv fn cx_table(mut d: docling.doc.Doc, x: docling.office.Part, area: u32, first: u32) -> u32 fails { docling.Error } {
+    let ids: Vec<u32> = []
+    let dataset = x.child(x.child(0, "cx:chartData"), "cx:data")
+    while dataset != NONE {
+        ids.push(dataset)
+        dataset = x.same(dataset)
+    }
+    ids.sort_by { a,b => std.bytes.cmp(x.attr(a, "id"), x.attr(b, "id")) }
+    let columns: Vec<docling.office.Column> = []
+    let categories: u64 = 0
+    let started = false
+    let series = first
+    let budget: u64 = 0
+    let work: u64 = 0
+    let buf = std.bytes.Bytes.new()
+    while series != NONE {
+        let ser = series
+        series = x.same(series)
+        let key = x.child(ser, "cx:dataId")
+        if key == NONE { continue }
+        let data = cx_lookup(x, ids, x.attr(key, "val"))
+        if data == NONE { continue }
+        work += (x.tree.end(data)-data).to_u64()
+        if work > 5000000 { fail .TooLarge { what: "repeated chart data" } }
+        if !started {
+            cx_categories(mut d, x, data, area, mut columns, mut budget)?
+            categories = columns.len()
+            started = true
+        }
+        let dim = x.child(data, "cx:numDim")
+        let dims: Vec<u32> = []
+        while dim != NONE {
+            if !std.bytes.eq(x.attr(dim, "type"), "cat") { dims.push(dim) }
+            dim = x.same(dim)
+        }
+        cx_text(mut buf, x, ser)
+        let name = docling.text.strip(buf)
+        for i in 0..dims.len() {
+            let id = dims[i]
+            let column = cx_values(mut d, x, x.child(id, "cx:lvl"), true, mut budget)?
+            if dims.len() == 1 {
+                column.name = d.put(name)
+            } else {
+                let header = std.bytes.Bytes.new()
+                header.push_bytes(name)
+                header.push_str(" (")
+                header.push_bytes(x.attr(id, "type"))
+                header.push_byte(')')
+                column.name = d.put(header)
+            }
+            columns.push(column)
+            if d.pool.len() > 268435456 || columns.len() > 50000 { fail .TooLarge { what: "Office chart data" } }
+        }
+    }
+    docling.office.chart_table(mut d, columns, categories)?
+}
+
+priv fn cx_picture(mut d: docling.doc.Doc, x: docling.office.Part, parent: u32, box: docling.doc.Prov) -> u32 fails { docling.Error } {
+    let root = x.child(0, "cx:chart")
+    let area = x.child(root, "cx:plotArea")
+    let series = x.child(x.child(area, "cx:plotAreaRegion"), "cx:series")
+    let title = cx_title(mut d, x, root)
+    let data = cx_table(mut d, x, area, series)?
+    let pic = chart_picture(mut d, parent, box, title, data)
+    if series == NONE { docling.office.classify(mut d, pic, "") }
+    while series != NONE {
+        docling.office.add_class(mut d, pic, chart_class(x.attr(series, "layoutId")))
+        series = x.same(series)
+    }
+    pic
+}
+
+priv fn extended_chart(mut zip: docling.zip.Zip, mut d: docling.doc.Doc, x: docling.office.Part, rels: docling.office.Rels,
+    id: u32, parent: u32, box: docling.doc.Prov) fails { docling.Error } {
+    let path = rels.target(x.attr(chartex(x, id), "r:id")).to_owned()
+    let pic = NONE
+    if !path.is_empty() {
+        if zip.read(path)? is .Some(bytes) {
+            let parsed = try docling.office.parse(bytes)
+            if parsed is .Ok(part) { pic = cx_picture(mut d, part, parent, box)? }
+        }
+    }
+    if pic == NONE {
+        pic = chart_picture(mut d, parent, box, docling.doc.EMPTY, NONE)
+        docling.office.classify(mut d, pic, "")
+    }
+    let choice = x.tree.parent(id)
+    if choice == NONE || !std.bytes.eq(x.name(choice), "mc:Choice") { return }
+    let fallback = x.child(x.tree.parent(choice), "mc:Fallback")
+    let fill = x.child(x.child(fallback, "p:pic"), "p:blipFill")
+    let rid = x.attr(x.child(fill, "a:blip"), "r:embed")
+    let target = rels.target(rid).to_owned()
+    if target.is_empty() { return }
+    if zip.read(target)? is .Some(data) {
+        let resolution = dpi(data)
+        let _ = docling.image.attach(mut d, pic, move data, resolution)
+    }
+}

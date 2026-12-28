@@ -1,0 +1,338 @@
+/// Writes a document as a web page, the way docling-core's HTML serializer does.
+///
+/// Like the Markdown exporter, this writes every part straight into one buffer and takes a separator
+/// back if nothing followed it.
+namespace docling.webpage
+
+@derive(Copy)
+pub struct Options {
+    /// Put images into the page as `data:` URIs. Without it, pictures have no `<img>`.
+    pub embed_images: bool = false
+    /// Which content layers to write (`docling.doc.Layer.bit`).
+    pub layers: u8 = 1
+    /// A longer page is an error.
+    pub max_bytes: u64 = docling.MAX_OUTPUT
+}
+
+const NONE: u32 = docling.doc.NONE
+
+struct Page {
+    out: std.bytes.Bytes
+    opts: Options
+    /// One byte of flags for each node (`docling.doc.marks`).
+    flags: Vec<u8>
+    /// Nesting of `node` calls, bounded by `docling.MAX_DEPTH`.
+    depth: u32
+    /// If this is not empty, every picture gets an image with this and its own path as the address.
+    pictures: std.bytes.Bytes
+    /// The page went over the limit. Nothing more is written.
+    over: bool
+}
+
+/// A code item that is written as it is, because it is HTML.
+const RAW: u8 = 32
+
+/// The document as a complete HTML page.
+pub fn write(d: docling.doc.Doc, opts: Options) -> std.bytes.Bytes fails { docling.Error } {
+    write_page(d, new_page(d, opts))?
+}
+
+/// The page that Markdown with HTML in it is converted from. `raw` has the code items that are HTML.
+pub fn write_raw(d: docling.doc.Doc, raw: [u32], pictures: [u8]) -> std.bytes.Bytes fails { docling.Error } {
+    let p = new_page(d, Options {})
+    p.pictures.push_bytes(pictures)
+    for id in raw { p.flags[id.to_u64()] = p.flags[id.to_u64()] | RAW }
+    write_page(d, move p)?
+}
+
+priv fn new_page(d: docling.doc.Doc, opts: Options) -> Page {
+    Page {
+        out: std.bytes.Bytes.with_capacity(d.pool.len() * 2 + 8192)
+        opts
+        flags: docling.doc.marks(d, opts.layers)
+        depth: 0
+        pictures: std.bytes.Bytes.new()
+        over: false
+    }
+}
+
+priv fn write_page(d: docling.doc.Doc, move p: Page) -> std.bytes.Bytes fails { docling.Error } {
+    p.out.push_str("<!DOCTYPE html>\n<html>\n<head>\n<meta charset=\"UTF-8\"/>\n<title>")
+    if d.name.len() > 0 { push_escaped(mut p.out, d.name, true) } else { p.out.push_str("Docling Document") }
+    p.out.push_str("</title>\n<meta name=\"generator\" content=\"Docling HTML Serializer\"/>\n")
+    for line in STYLE {
+        p.out.push_str(line)
+        p.out.push_byte('\n')
+    }
+    p.out.push_str("</head>\n<body>\n<div class='page'>\n")
+    p.flags[0] = docling.doc.VISITED
+    p.parts(d, docling.doc.BODY, false, "\n")
+    p.out.push_str("\n</div>\n</body>\n</html>")
+    if p.full() { fail docling.too_long() }
+    let Page { out, .. } = move p
+    out
+}
+
+/// Append text with `&`, `<` and `>` as entities, and the quotes too if `quotes`.
+fn push_escaped(mut out: std.bytes.Bytes, s: [u8], quotes: bool) {
+    let from: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s[i]
+        let to: view str = if c == '&' { "&amp;" } else if c == '<' { "&lt;" } else if c == '>' { "&gt;" }
+            else if quotes && c == '"' { "&quot;" } else if quotes && c == '\'' { "&#x27;" } else { "" }
+        i += 1
+        if to.len() == 0 { continue }
+        out.push_bytes(s[from..i - 1])
+        out.push_str(to)
+        from = i
+    }
+    out.push_bytes(s[from..])
+}
+
+/// Like `push_escaped`, with `<br>` for each newline.
+fn push_lines(mut out: std.bytes.Bytes, s: [u8], quotes: bool) {
+    let from: u64 = 0
+    while true {
+        let end = std.bytes.find_byte(s, from, s.len(), '\n')
+        push_escaped(mut out, s[from..end], quotes)
+        if end >= s.len() { return }
+        out.push_str("<br>")
+        from = end + 1
+    }
+}
+
+/// Whether the page is over the limit.
+@inline
+fn Page.full(mut p: Page) -> bool {
+    if p.out.len() > docling.markdown.LARGE { docling.markdown.grow_once(mut p.out, p.opts.max_bytes) }
+    if p.out.len() > p.opts.max_bytes { p.over = true }
+    p.over
+}
+
+@inline
+fn Page.has(p: Page, id: u32, bits: u8) -> bool { p.flags[id.to_u64()] & bits != 0 }
+
+/// Start a new part if something was written after `start`. Returns the length to go back to if the part
+/// turns out empty.
+@inline
+fn Page.sep(mut p: Page, start: u64, sep: [u8]) -> u64 {
+    let before = p.out.len()
+    if before > start { p.out.push_bytes(sep) }
+    before
+}
+
+/// Write every part below `root` that nobody has written yet, with `sep` between them.
+fn Page.parts(mut p: Page, d: docling.doc.Doc, root: u32, inline: bool, sep: [u8]) {
+    let start = p.out.len()
+    let in_satellite = p.has(root, docling.doc.SATELLITE | docling.doc.CAPTION)
+    let walk = docling.doc.Walk.new(root, p.opts.layers, false)
+    while walk.next(d) is .Some(s) {
+        if p.has(s.node, docling.doc.VISITED) || (p.has(s.node, docling.doc.SATELLITE) && !in_satellite) { continue }
+        let before = p.sep(start, sep)
+        let at = p.out.len()
+        p.node(d, s.node, inline)
+        if p.out.len() == at { p.out.truncate(before) }
+    }
+}
+
+const SKIPPED: u8 = docling.doc.CAPTION | docling.doc.FOOTNOTE | docling.doc.EXCLUDED
+
+fn Page.node(mut p: Page, d: docling.doc.Doc, id: u32, inline: bool) {
+    let i = id.to_u64()
+    p.flags[i] = p.flags[i] | docling.doc.VISITED
+    if p.depth >= docling.MAX_DEPTH || p.full() { return }
+    p.depth += 1
+    let n = d.nodes[i]
+    let start = p.out.len()
+    match n.kind {
+        .Group => match n.label {
+            .List | .OrderedList => p.list(d, id, inline),
+            .Inline => p.wrapped(d, id, true, "", "<span class='inline-group'>", "</span>"),
+            _ => p.parts(d, id, false, "\n"),
+        },
+        .Text => if !p.has(id, SKIPPED) { p.text(d, id, inline) },
+        .Table => p.table(d, id),
+        .Picture => p.picture(d, id),
+        .KeyValue => p.out.push_str("<div class=\"key-value-region\">\n<dl class=\"key-value-region\">\n</dl>\n</div>"),
+        .Form => p.out.push_str("<div class=\"form-container\">\n<dl class=\"form-container\">\n</dl>\n</div>"),
+        .Track => p.track(d, id),
+        .FieldRegion => p.out.push_str("<!-- Unhandled item type: FieldRegionItem -->"),
+        .FieldItem => p.out.push_str("<!-- Unhandled item type: FieldItem -->"),
+        .Body | .Furniture => {},
+    }
+    if n.meta != NONE && !(n.kind is .Picture) && !p.has(id, SKIPPED) {
+        let before = p.sep(start, "\n")
+        let at = p.out.len()
+        p.meta(d, d.metas[n.meta.to_u64()])
+        if p.out.len() == at { p.out.truncate(before) }
+    }
+    p.depth -= 1
+}
+
+/// The parts below a node between `open` and `close`, or nothing if there are none.
+fn Page.wrapped(mut p: Page, d: docling.doc.Doc, id: u32, inline: bool, sep: [u8], open: str, close: str) {
+    let before = p.out.len()
+    p.out.push_str(open)
+    let at = p.out.len()
+    p.parts(d, id, inline, sep)
+    if p.out.len() == at { p.out.truncate(before) } else { p.out.push_str(close) }
+}
+
+fn Page.list(mut p: Page, d: docling.doc.Doc, id: u32, inline: bool) {
+    let c = d.nodes[id.to_u64()].first
+    let numbered = c != NONE && d.nodes[c.to_u64()].label is .ListItem && d.nodes[c.to_u64()].enumerated
+    if numbered { p.wrapped(d, id, inline, "\n", "<ol>\n", "\n</ol>") } else { p.wrapped(d, id, inline, "\n", "<ul>\n", "\n</ul>") }
+}
+
+fn Page.track(mut p: Page, d: docling.doc.Doc, id: u32) {
+    let start = p.out.len()
+    p.out.push_str("<figure>\n")
+    let at = p.out.len()
+    p.captions(d, id, "figcaption")
+    if p.opts.embed_images && !p.has(id, docling.doc.EXCLUDED) {
+        let before = p.sep(at, "\n")
+        let here = p.out.len()
+        p.image(d, d.nodes[id.to_u64()].image)
+        if p.out.len() == here { p.out.truncate(before) }
+    }
+    if p.out.len() == at {
+        p.out.truncate(start)
+        p.parts(d, id, false, "\n")
+        return
+    }
+    p.out.push_byte('\n')
+    p.parts(d, id, false, "\n")
+    p.out.push_str("\n</figure>")
+}
+
+fn Page.image(mut p: Page, d: docling.doc.Doc, image: u32) {
+    if image == NONE { return }
+    let im = d.images[image.to_u64()]
+    if im.blob == NONE && (!im.uri.is_some() || is_remote_image_uri(d.get(im.uri))) { return }
+    p.out.push_str("<img src=\"")
+    if im.blob != NONE { docling.image.push_data_uri(mut p.out, d.blobs[im.blob.to_u64()]) } else { push_escaped(mut p.out, d.get(im.uri), true) }
+    p.out.push_str("\">")
+}
+
+fn Page.picture(mut p: Page, d: docling.doc.Doc, id: u32) {
+    let n = d.nodes[id.to_u64()]
+    let start = p.out.len()
+    p.out.push_str("<figure>")
+    let at = p.out.len()
+    p.captions(d, id, "figcaption")
+    if p.pictures.len() > 0 {
+        p.out.push_str("<img src=\"")
+        push_escaped(mut p.out, p.pictures.view_of(), true)
+        p.out.push_str("#/pictures/")
+        p.out.push_u64(n.ord.to_u64())
+        p.out.push_str("\">")
+    }
+    if p.opts.embed_images && !p.has(id, docling.doc.EXCLUDED) { p.image(d, n.image) }
+    if n.meta != NONE && !p.has(id, docling.doc.EXCLUDED) { p.meta(d, d.metas[n.meta.to_u64()]) }
+    p.footnotes(d, id)
+    if p.out.len() == at { p.out.truncate(start) } else { p.out.push_str("</figure>") }
+}
+
+fn Page.captions(mut p: Page, d: docling.doc.Doc, id: u32, tag: str) {
+    let start = p.out.len()
+    p.out.push_byte('<')
+    p.out.push_str(tag)
+    p.out.push_byte('>')
+    let from = p.out.len()
+    let i = d.nodes[id.to_u64()].captions
+    while i != NONE {
+        let l = d.links[i.to_u64()]
+        i = l.next
+        let c = d.nodes[l.node.to_u64()]
+        if !(c.kind is .Text) || p.opts.layers & c.layer.bit() == 0 || p.has(l.node, docling.doc.EXCLUDED) { continue }
+        let _ = p.sep(from, " ")
+        p.out.push_str("<div class=\"caption\"")
+        if p.reads_rtl(d, l.node) { p.out.push_str(" dir=\"rtl\"") }
+        p.out.push_byte('>')
+        let at = p.out.len()
+        push_escaped(mut p.out, d.get(c.text), true)
+        if c.first != NONE {
+            p.flags[l.node.to_u64()] = p.flags[l.node.to_u64()] | docling.doc.VISITED
+            let before = p.sep(at, " ")
+            let here = p.out.len()
+            p.parts(d, l.node, true, " ")
+            if p.out.len() == here { p.out.truncate(before) }
+        }
+        p.out.push_str("</div>")
+    }
+    if p.out.len() == from { p.out.truncate(start); return }
+    p.out.push_str("</")
+    p.out.push_str(tag)
+    p.out.push_byte('>')
+}
+
+/// Whether the text of a caption, with the text of its children, runs from right to left.
+fn Page.reads_rtl(p: Page, d: docling.doc.Doc, id: u32) -> bool {
+    let n = d.nodes[id.to_u64()]
+    if n.first == NONE { return is_rtl(d.get(n.text)) }
+    let all = std.bytes.Bytes.new()
+    let walk = docling.doc.Walk.new(id, docling.doc.ALL_LAYERS, true)
+    while walk.next(d) is .Some(s) {
+        let c = d.nodes[s.node.to_u64()]
+        if c.kind is .Text { all.push_bytes(d.get(c.text)) }
+    }
+    is_rtl(all)
+}
+
+fn Page.footnotes(mut p: Page, d: docling.doc.Doc, id: u32) {
+    let i = d.nodes[id.to_u64()].footnotes
+    while i != NONE {
+        let l = d.links[i.to_u64()]
+        i = l.next
+        let c = d.nodes[l.node.to_u64()]
+        if !(c.kind is .Text) || p.has(l.node, docling.doc.EXCLUDED) { continue }
+        let s = d.get(c.text)
+        p.out.push_str("<div class=\"footnote\"")
+        if is_rtl(s) { p.out.push_str(" dir=\"rtl\"") }
+        p.out.push_byte('>')
+        push_escaped(mut p.out, s, true)
+        p.out.push_str("</div>")
+    }
+}
+
+priv fn Page.meta_field(mut p: Page, name: str) {
+    p.out.push_str("<div class=\"docling-meta-field\" data-meta-name=\"")
+    p.out.push_str(name)
+    p.out.push_str("\"><span class=\"docling-meta-field-label\">")
+    p.out.push_str(name)
+    p.out.push_str(":</span> <span class=\"docling-meta-field-value\">")
+}
+
+fn Page.meta(mut p: Page, d: docling.doc.Doc, x: docling.doc.Meta) {
+    let start = p.out.len()
+    p.out.push_str("<details class=\"docling-meta\"><summary>Meta</summary>")
+    let at = p.out.len()
+    if x.description.len > 0 {
+        p.meta_field("description")
+        push_escaped(mut p.out, d.get(x.description), false)
+        p.out.push_str("</span></div>")
+    }
+    if x.classification.len > 0 {
+        p.meta_field("classification")
+        let s = std.bytes.Bytes.new()
+        docling.doc.push_class_name(mut s, d.get(x.classification))
+        push_escaped(mut p.out, s, false)
+        p.out.push_str("</span></div>")
+    }
+    if x.chart != NONE {
+        let before = p.out.len()
+        p.meta_field("tabular_chart")
+        let here = p.out.len()
+        p.out.push_str("<table>")
+        let open = p.out.len()
+        p.rows(d, x.chart)
+        if p.out.len() == open { p.out.truncate(before) } else { p.out.push_str("</table></span></div>") }
+    }
+    if p.out.len() == at { p.out.truncate(start) } else { p.out.push_str("</details>") }
+}
+
+priv fn is_remote_image_uri(u: [u8]) -> bool {
+    (u.len() >= 5 && u.eq_ignore_ascii_case(0, 5, "http:"))
+        || (u.len() >= 6 && u.eq_ignore_ascii_case(0, 6, "https:"))
+}

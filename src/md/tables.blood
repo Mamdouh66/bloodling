@@ -1,0 +1,102 @@
+/// Tables. A cell with more than plain text keeps its content as items of its own.
+namespace docling.md
+
+priv fn convert_table(mut c: Conv, t: Source, b: Block, parent: u32) fails { docling.Error } {
+    let table = c.doc.open_table(parent)
+    let ord = c.doc.count(.Table) - 1
+    let cells: Vec<docling.doc.Cell> = Vec.with_capacity<docling.doc.Cell>(b.rows.to_u64() * b.cols.to_u64())
+    for row in 0..b.rows {
+        for col in 0..b.cols {
+            let source = slice(t.text, t.cells[cells.len() + b.start.to_u64()])
+            let kids = parse_inline(mut c.inl, mut c.defs, source, t.buf)?
+            let from = c.doc.pool.len()
+            push_plain(mut c, kids.first)
+            let all = c.doc.pool.view_range(from, c.doc.pool.len())
+            let rest = docling.text.trim_start(all)
+            let text = docling.doc.Span {
+                off: (c.doc.pool.len() - rest.len()).to_u32()
+                len: docling.text.trim_end(rest).len().to_u32()
+            }
+            let rich = NONE
+            if has_format(c.inl, kids.first) && makes_items(c.inl, kids.first) {
+                rich = c.doc.group(.Unspecified, "rich_cell_group_${ord}_${col}_${row}", table)
+                let line = c.doc.group(.Inline, "group", rich)
+                cell_items(mut c, kids.first, line, PLAIN_STYLE)
+            }
+            cells.push(docling.doc.Cell {
+                row, row_end: row + 1, col, col_end: col + 1, text, rich
+                flags: if row == 0 { docling.doc.COL_HEADER } else { 0 }
+            })
+        }
+    }
+    c.doc.fill_table(table, cells, b.rows, b.cols)
+}
+
+/// Append the text of nodes to the pool.
+priv fn push_plain(mut c: Conv, first: u32) {
+    let k = first
+    while k != NONE {
+        let n = c.inl.nodes[k.to_u64()]
+        c.doc.pool.push_bytes(c.inl.out.view_range(n.text.a.to_u64(), n.text.b.to_u64()))
+        push_plain(mut c, n.first)
+        k = n.next
+    }
+}
+
+/// Whether some node is more than text.
+priv fn has_format(w: Inline, first: u32) -> bool {
+    let k = first
+    while k != NONE {
+        let n = w.nodes[k.to_u64()]
+        match n.kind {
+            .Text | .Html | .SoftBreak | .HardBreak => {},
+            _ => return true,
+        }
+        k = n.next
+    }
+    false
+}
+
+/// Whether `cell_items` would add anything.
+priv fn makes_items(w: Inline, first: u32) -> bool {
+    let k = first
+    while k != NONE {
+        let n = w.nodes[k.to_u64()]
+        let some = match n.kind {
+            .Image => true,
+            .Text => n.text.b > n.text.a,
+            .Code => n.core.b > n.core.a,
+            _ => makes_items(w, n.first),
+        }
+        if some { return true }
+        k = n.next
+    }
+    false
+}
+
+/// Add the content of a cell (`_iterate_cell_inline`).
+priv fn cell_items(mut c: Conv, first: u32, parent: u32, st: Style) {
+    let k = first
+    while k != NONE {
+        let n = c.inl.nodes[k.to_u64()]
+        match n.kind {
+            .Emphasis => cell_items(mut c, n.first, parent, with_format(st, docling.doc.ITALIC)),
+            .Strong => cell_items(mut c, n.first, parent, with_format(st, docling.doc.BOLD)),
+            .Strike => cell_items(mut c, n.first, parent, with_format(st, docling.doc.STRIKE)),
+            .Link => {
+                let href = link_target(mut c, n.dest)
+                cell_items(mut c, n.first, parent, Style { fmt: st.fmt, href })
+            },
+            .Image => { let _ = picture(mut c, n, parent, PLAIN_STYLE) },
+            .Code | .Text => {
+                let p = if n.kind == .Code { n.core } else { n.text }
+                if p.b > p.a {
+                    let text = keep(mut c, p)
+                    let _ = add_text(mut c, if n.kind == .Code { .Code } else { .Text }, text, parent, st)
+                }
+            },
+            .Html | .SoftBreak | .HardBreak => {},
+        }
+        k = n.next
+    }
+}

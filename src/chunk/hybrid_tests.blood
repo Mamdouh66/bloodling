@@ -1,0 +1,92 @@
+namespace docling.chunk
+
+priv fn model(limit: u64) -> Tokenizer fails { docling.Error } {
+    tokenizer("[UNK]\ncat\n##s\na\n##a\n[MASK]\n", true, "", "", limit)?
+}
+
+test "Hybrid attaches headings, merges peers and preserves every item occurrence" {
+    let t = model(5)?
+    let d = docling.doc.Doc.new("example")
+    let _ = d.heading("Heading", 1, docling.doc.BODY)
+    let _ = d.text(.Text, "Cat", docling.doc.BODY)
+    let _ = d.text(.Text, "Cats.", docling.doc.BODY)
+    let _ = d.text(.Text, "Cat", docling.doc.BODY)
+    let _ = d.heading("Heading", 1, docling.doc.BODY)
+    let _ = d.text(.Text, "Cats", docling.doc.BODY)
+    let result = hybrid(d, t)?
+    assert result.list.len() == 2
+    assert std.bytes.eq(result.context(0), "Heading\nCat\nCats.")
+    assert std.bytes.eq(result.context(1), "Heading\nCat\nCats")
+    assert result.list[0].items == 2
+    assert result.list[0].num_tokens is .Some(n) && n == 5
+    assert result.list[1].num_tokens is .Some(n) && n == 4
+    assert split(d)?.list[0].num_tokens is .None
+}
+
+test "A heading filling the budget is removed before splitting oversized text" {
+    let t = model(3)?
+    let d = docling.doc.Doc.new("example")
+    let _ = d.heading("One two three", 1, docling.doc.BODY)
+    let _ = d.text(.Text, "Cat dog. Cat dog. Cat", docling.doc.BODY)
+    let parts = hybrid(d, t)?
+    assert parts.list.len() == 3
+    assert std.bytes.eq(parts.context(0), "Cat dog.")
+    assert std.bytes.eq(parts.context(2), "Cat")
+    assert parts.list[0].headings == 0
+    assert parts.items[0] == parts.items[1]
+}
+
+test "Semantic splits prefer sentences, retain punctuation and use scalar boundaries" {
+    let t = model(4)?
+    let s = "Cat. Cat dog. Cats."
+    let p = semantic(t, s, 4)?
+    assert p.len() == 3
+    assert std.bytes.eq(s[p[0].start..p[0].end], "Cat.")
+    let mixed = "猫猫猫猫猫"
+    let q = semantic(t, mixed, 2)?
+    assert q.len() == 3 && q[2].start == 12 && q[2].end == 15
+    let marks = semantic(t, ".......", 3)?
+    assert marks.len() == 3 && marks[2].end == 7
+}
+
+test "Triplet tables use a separator row and repeat it on overflow" {
+    let t = model(8)?
+    let parts = table_segments(t, "one two three four five six seven eight nine", 8)?
+    assert parts.segments.len() == 3
+    for p in parts.segments {
+        let s = parts.pool.view_range(p.start, p.end)
+        assert std.bytes.starts_with(s, "| - |\n")
+        assert t.count_tokens(s) <= 8
+    }
+}
+
+test "An oversized line splits with a budget smaller than the separator" {
+    let t = model(2)?
+    let parts = table_segments(t, "a | b | c | d", 2)?
+    assert parts.segments.len() > 1
+    for p in parts.segments { assert t.count_tokens(parts.pool.view_range(p.start, p.end)) <= 2 }
+}
+
+test "The first heading after an unheaded paragraph changes the cached budget" {
+    let t = model(3)?
+    let d = docling.doc.Doc.new("intro")
+    let _ = d.text(.Text, "Intro", docling.doc.BODY)
+    let _ = d.heading("One two", 1, docling.doc.BODY)
+    let _ = d.text(.Text, "A B", docling.doc.BODY)
+    let parts = hybrid(d, t)?
+    assert parts.list.len() == 3
+    assert parts.list[1].num_tokens is .Some(n) && n == 3
+    assert std.bytes.eq(parts.context(2), "One two\nB")
+}
+
+test "Dropping the metadata of a table uses the plain item splitter" {
+    let t = model(3)?
+    let d = docling.doc.Doc.new("table")
+    let _ = d.heading("One two three", 1, docling.doc.BODY)
+    let cell = docling.doc.Cell { row: 0, row_end: 1, col: 0, col_end: 1, text: d.put("One two. Three four.") }
+    let _ = d.table([cell], 1, 1, docling.doc.BODY)
+    let parts = hybrid(d, t)?
+    assert parts.list.len() == 2
+    assert std.bytes.eq(parts.context(0), "One two.")
+    assert std.bytes.eq(parts.context(1), "Three four.")
+}

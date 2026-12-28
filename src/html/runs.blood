@@ -1,0 +1,356 @@
+/// Inline text: runs of characters with one formatting and one link.
+///
+/// A block is read in two steps. `read_runs` collects its text into `Conv.text` with whitespace
+/// collapsed. `Conv.kept` then holds the same runs with the space between them settled, and their text
+/// is in the pool of the document, one after the other.
+namespace docling.html
+
+@derive(Copy)
+priv struct Run {
+    /// A piece of `Conv.text`, or of the document's pool for the runs in `Conv.kept`.
+    priv off: u32
+    priv len: u32
+    priv link: docling.doc.Span = docling.doc.NO_SPAN
+    priv fmt: u8 = 0
+    priv code: bool = false
+    priv formula: bool = false
+    /// The element with the `data-docling-id` of the text.
+    priv src: u32 = NONE
+}
+
+/// The formatting and the link that apply to the text being read.
+@derive(Copy)
+priv struct Style {
+    priv fmt: u8 = 0
+    priv code: bool = false
+    priv link: docling.doc.Span = docling.doc.NO_SPAN
+}
+
+/// How to read text.
+@derive(Copy)
+priv struct Reading {
+    /// Leave out lists and tables.
+    priv no_lists: bool = false
+    /// Keep whitespace, as in `<pre>`.
+    priv verbatim: bool = false
+}
+
+priv fn push_format(mut s: Style, tag: u8) {
+    let bit = format_bit(tag)
+    if bit == FA_CODE { s.code = true; return }
+    if (bit & (docling.doc.SUB | docling.doc.SUPER)) != 0 { s.fmt = s.fmt & ~(docling.doc.SUB | docling.doc.SUPER) }
+    s.fmt = s.fmt | bit
+}
+
+/// Add all the formatting of `Node.above`. `<sup>` wins over `<sub>`.
+priv fn push_above(mut s: Style, above: u8) {
+    let script = docling.doc.SUB | docling.doc.SUPER
+    if (above & FA_CODE) != 0 { s.code = true }
+    if (above & script) != 0 {
+        s.fmt = (s.fmt & ~script) | (if (above & docling.doc.SUPER) != 0 { docling.doc.SUPER } else { docling.doc.SUB })
+    }
+    s.fmt = s.fmt | (above & ~(script | FA_CODE))
+}
+
+/// Use the target of `a` for the text inside it, unless it has none.
+priv fn push_link(mut c: Conv, d: Dom, a: u32) {
+    if attr_text(d, a, A_HREF).len() == 0 { return }
+    c.style.link = link_target(mut c, d, a)
+}
+
+/// The normalized target of an `<a>`. The last one is remembered, because one link can hold many blocks.
+priv fn link_target(mut c: Conv, d: Dom, a: u32) -> docling.doc.Span {
+    if c.last_a == a { return c.last_target }
+    let loc = docling.text.strip(attr_text(d, a, A_HREF))
+    if starts_with_any_case(loc, "file://") { loc = loc[7..] }
+    let from = c.doc.pool.len()
+    let ok = docling.url.hyperlink(mut c.doc.pool, loc)
+    c.last_a = a
+    c.last_target = if ok { since(c, from) } else { docling.doc.NO_SPAN }
+    c.last_target
+}
+
+/// The span from `from` to the end of the pool.
+@inline
+priv fn since(c: Conv, from: u64) -> docling.doc.Span {
+    docling.doc.Span { off: from.to_u32(), len: (c.doc.pool.len() - from).to_u32() }
+}
+
+/// Read the text of a node into `Conv.runs`. If the node is inside a link, the formatting around it
+/// counts too, as upstream has it.
+priv fn read_runs(mut c: Conv, d: Dom, id: u32, how: Reading) {
+    c.edge = NONE
+    let link = d.nodes[id.to_u64()].link
+    if link == NONE { add_runs(mut c, d, id, how); return }
+    let old = c.style
+    push_above(mut c.style, d.nodes[id.to_u64()].above)
+    push_link(mut c, d, link)
+    add_runs(mut c, d, id, Reading { no_lists: how.no_lists })
+    c.style = old
+}
+
+priv fn add_runs(mut c: Conv, d: Dom, id: u32, how: Reading) {
+    let n = d.nodes[id.to_u64()]
+    if n.kind != K_TAG {
+        if n.kind == K_TEXT || n.kind == K_SPECIAL { add_text_run(mut c, d, id, how.verbatim) }
+        return
+    }
+    if is_suppressed(c, d, id) || (n.bits & N_CHECK_ANY) != 0 || is_check_label(d, id) { return }
+    let flags = TAG_FLAGS[n.tag.to_u64()]
+    if how.no_lists {
+        if (flags & F_LIST) != 0 || n.tag == T_TABLE { return }
+        // The picture gets its own caption.
+        if n.tag == T_FIGCAPTION && is_tag(d, n.parent, T_FIGURE) && (d.nodes[n.parent.to_u64()].bits & S_IMG) != 0 { return }
+    }
+    if n.tag == T_SPAN && has_attr(d, id, A_DATA_MATH_TEX) {
+        let tex = docling.text.strip(attr_text(d, id, A_DATA_MATH_TEX))
+        if tex.len() > 0 {
+            let from = start_run(mut c, tex)
+            c.text.push_bytes(tex)
+            let len = c.text.len().to_u32() - from
+            c.runs.push(Run { off: from, len, link: c.style.link, fmt: c.style.fmt, formula: true, src: source_of(d, id) })
+            return
+        }
+    }
+    let base = c.runs.len().to_u32()
+    let outer_edge = c.edge
+    let old = c.style
+    let k = n.first
+    while k != NONE {
+        let child = d.nodes[k.to_u64()]
+        if child.kind != K_TAG {
+            add_runs(mut c, d, k, how)
+        } else {
+            let f = TAG_FLAGS[child.tag.to_u64()]
+            if (f & F_FORMAT) != 0 {
+                push_format(mut c.style, child.tag)
+                add_runs(mut c, d, k, how)
+                c.style = old
+            } else if child.tag == T_A {
+                push_link(mut c, d, k)
+                add_runs(mut c, d, k, how)
+                c.style = old
+            } else if (f & F_BREAKER) != 0 && !how.verbatim {
+                // A block child starts and ends a word.
+                mark_edge(mut c, base)
+                add_runs(mut c, d, k, how)
+                mark_edge(mut c, base)
+            } else {
+                add_runs(mut c, d, k, how)
+            }
+        }
+        k = child.next
+    }
+    // An edge at the end of this element is none, but one around it stays.
+    c.edge = if outer_edge == c.runs.len().to_u32() { outer_edge } else { NONE }
+}
+
+/// Note a word boundary before the next run, if a run since `base` comes before it.
+@inline
+priv fn mark_edge(mut c: Conv, base: u32) {
+    let n = c.runs.len().to_u32()
+    if n > base { c.edge = n }
+}
+
+/// Settle the word boundary before a run that starts with `text`, and return where the run starts.
+@inline
+priv fn start_run(mut c: Conv, text: [u8]) -> u32 {
+    let n = c.runs.len()
+    if c.edge == n.to_u32() && n > 0 && docling.text.space_len(text, 0) == 0
+        && docling.text.space_len_end(c.text) == 0
+    {
+        c.text.push_byte(' ')
+        c.runs[n - 1].len += 1
+    }
+    c.text.len().to_u32()
+}
+
+priv fn add_text_run(mut c: Conv, d: Dom, id: u32, verbatim: bool) {
+    let parent = d.nodes[id.to_u64()].parent
+    if is_suppressed(c, d, parent) || is_check_container(d, parent) { return }
+    let t = text_of(d, id)
+    if t.len() == 0 && !verbatim { return }
+    let from = start_run(mut c, t)
+    if !verbatim { docling.text.push_collapsed(mut c.text, t) } else if t.len() == 0 { c.text.push_byte('\n') } else { c.text.push_bytes(t) }
+    let len = c.text.len().to_u32() - from
+    let src = source_of(d, parent)
+    c.runs.push(Run { off: from, len, link: c.style.link, fmt: c.style.fmt, code: c.style.code, src })
+}
+
+/// `id` if it has a `data-docling-id`, else `NONE`.
+@inline
+priv fn source_of(d: Dom, id: u32) -> u32 {
+    if d.has_ids && attr_text(d, id, A_DATA_DOCLING_ID).len() > 0 { id } else { NONE }
+}
+
+priv fn same_source(d: Dom, a: u32, b: u32) -> bool {
+    if a == b { return true }
+    if a == NONE || b == NONE { return false }
+    attr_text(d, a, A_DATA_DOCLING_ID).eq(attr_text(d, b, A_DATA_DOCLING_ID))
+}
+
+priv fn same_link(c: Conv, a: docling.doc.Span, b: docling.doc.Span) -> bool {
+    if a == b { return true }
+    if a.len != b.len || !a.is_some() || !b.is_some() { return false }
+    c.doc.get(a).eq(c.doc.get(b))
+}
+
+/// Join neighbors with equal formatting and link.
+priv fn merge_runs(mut c: Conv, d: Dom) {
+    if c.runs.len() < 2 { return }
+    let w: u64 = 0
+    for i in 1..c.runs.len() {
+        let r = c.runs[i].clone()
+        let q = c.runs[w].clone()
+        if !q.formula && !r.formula && q.fmt == r.fmt && q.code == r.code && same_link(c, q.link, r.link)
+            && same_source(d, q.src, r.src)
+        {
+            c.runs[w].len += r.len
+        } else {
+            w += 1
+            c.runs[w] = r
+        }
+    }
+    c.runs.truncate(w + 1)
+}
+
+@inline
+priv fn is_plain(r: Run) -> bool { !r.code && !r.formula }
+
+/// Add a run with the text `c.text[from..to]` to `Conv.kept`. Whitespace between two runs becomes one
+/// space, which goes to the left one unless that is code or a formula.
+priv fn keep_run(mut c: Conv, r: Run, from: u64, to: u64) {
+    if from == to { return }
+    let text = c.text.view_range(from, to)
+    let lead = docling.text.space_len(text, 0) > 0
+    let core = docling.text.trim_start(text)
+    if core.len() == 0 { c.gap = true; return }
+    let tail = docling.text.space_len_end(core) > 0
+    core = docling.text.trim_end(core)
+    let n = c.kept.len()
+    let at = c.doc.pool.len()
+    if (c.gap || lead) && n > 0 {
+        let q = c.kept[n - 1].clone()
+        c.doc.pool.push_byte(' ')
+        if is_plain(q) {
+            c.kept[n - 1].len += 1
+            at += 1
+        } else if !is_plain(r) {
+            c.kept.push(Run { off: at.to_u32(), len: 1, src: r.src })
+            at += 1
+        }
+    }
+    c.gap = tail
+    c.doc.pool.push_bytes(core)
+    c.kept.push(Run { off: at.to_u32(), len: (c.doc.pool.len() - at).to_u32(), ..r })
+}
+
+/// Move all runs to `Conv.kept`.
+priv fn keep_all(mut c: Conv) {
+    c.kept.clear()
+    c.gap = false
+    for i in 0..c.runs.len() {
+        let r = c.runs[i].clone()
+        keep_run(mut c, r, r.off.to_u64(), r.off.to_u64() + r.len.to_u64())
+    }
+    clear_runs(mut c)
+}
+
+priv fn clear_runs(mut c: Conv) {
+    c.runs.clear()
+    c.text.clear()
+}
+
+/// How many runs `keep_all` would leave, and the only one if that is one.
+priv fn count_kept(c: Conv) -> (u64, Option<Run>) {
+    let n: u64 = 0
+    let one: Option<Run> = .None
+    for r in c.runs {
+        if docling.text.is_blank(c.text.view_range(r.off.to_u64(), r.off.to_u64() + r.len.to_u64())) { continue }
+        n += 1
+        one = .Some(r)
+    }
+    (n, one)
+}
+
+/// The span of all kept runs, whose text is in one piece.
+priv fn kept_span(c: Conv) -> docling.doc.Span {
+    let n = c.kept.len()
+    if n == 0 { return docling.doc.EMPTY }
+    let a = c.kept[0].off
+    let z = c.kept[n - 1]
+    docling.doc.Span { off: a, len: z.off + z.len - a }
+}
+
+/// Replace each run of line breaks and the spaces around it with one newline (`_resolve_line_breaks`).
+priv fn resolve_breaks(mut c: Conv, s: docling.doc.Span) -> docling.doc.Span {
+    let n = s.len.to_u64()
+    if c.doc.get(s).find(0, n, BR_MARK) == n { return s }
+    let t = c.doc.get(s).to_vec()
+    let from = c.doc.pool.len()
+    let i: u64 = 0
+    while true {
+        let k = t.view_of().find(i, n, BR_MARK)
+        let to = k
+        if k < n { while to > i && t[to - 1] == ' ' { to -= 1 } }
+        c.doc.pool.push_bytes(t[i..to])
+        if k == n { break }
+        c.doc.pool.push_byte('\n')
+        i = k
+        while i < n {
+            if t[i] == ' ' { i += 1 } else if n - i >= 3 && t[i..i + 3].eq(BR_MARK) { i += 3 } else { break }
+        }
+    }
+    since(c, from)
+}
+
+/// `strip()` on a span of the pool.
+priv fn trim_span(c: Conv, s: docling.doc.Span) -> docling.doc.Span {
+    if s.len == 0 { return s }
+    let t = c.doc.get(s)
+    let a = t.len() - docling.text.trim_start(t).len()
+    let len = docling.text.strip(t).len()
+    if len == 0 { return docling.doc.EMPTY }
+    docling.doc.Span { off: s.off + a.to_u32(), len: len.to_u32() }
+}
+
+/// The text with typographic characters made plain (`_clean_unicode`). Mostly that is the same span.
+priv fn clean_span(mut c: Conv, s: docling.doc.Span) -> docling.doc.Span {
+    if s.len == 0 { return s }
+    let t = c.doc.get(s)
+    if docling.text.find_unclean(t) == t.len() { return s }
+    let copy = t.to_vec()
+    let from = c.doc.pool.len()
+    docling.text.push_clean(mut c.doc.pool, copy)
+    since(c, from)
+}
+
+/// All kept runs as one text, with the formatting and the link that all of it has.
+priv fn single(mut c: Conv) -> Run {
+    let r = Run { off: 0, len: 0 }
+    let first = true
+    let same_fmt = true
+    let same_target = true
+    for i in 0..c.kept.len() {
+        let k = c.kept[i].clone()
+        if k.len == 1 && docling.text.is_blank(c.doc.get(docling.doc.Span { off: k.off, len: k.len })) { continue }
+        if first {
+            r.fmt = k.fmt
+            r.link = k.link
+            first = false
+        } else {
+            if k.fmt != r.fmt { same_fmt = false }
+            if !same_link(c, k.link, r.link) { same_target = false }
+        }
+    }
+    if !same_fmt { r.fmt = 0 }
+    if !same_target { r.link = docling.doc.NO_SPAN }
+    let all = resolve_breaks(mut c, kept_span(c))
+    let s = trim_span(c, all)
+    r.off = s.off
+    r.len = s.len
+    r
+}
+
+@inline
+priv fn span_of(r: Run) -> docling.doc.Span { docling.doc.Span { off: r.off, len: r.len } }

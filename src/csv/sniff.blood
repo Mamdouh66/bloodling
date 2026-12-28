@@ -1,0 +1,191 @@
+// SPDX-FileCopyrightText: The Docling Contributors
+// SPDX-License-Identifier: MIT
+/// Python csv.Sniffer restricted to Docling's five candidate delimiters.
+namespace docling.csv
+
+priv const PREF: [u8; 5] = b",\t;:|"
+
+priv fn punctuation(b: u8) -> bool {
+    b < 128 && b != '\n' && b != '"' && b != '\'' && b != '_' &&
+        !(b >= '0' && b <= '9') && !((b | 32) >= 'a' && (b | 32) <= 'z')
+}
+
+/// Try the four quote contexts in order, taking non-overlapping matches.
+/// Cache failed suffix searches so repeated unmatched openers stay linear.
+priv fn quotes(s: [u8], mode: u64) -> Option<Dialect> {
+    let left = mode == 0 || mode == 2
+    let right = mode < 2
+    let failed = [false; 256]
+    let counts = [0u64; 128]
+    let first = [0u64; 128]
+    let spaces: u64 = 0
+    let i: u64 = 0
+    let best: u8 = 0
+    while i < s.len() {
+        let delim = if left { s[i] } else { 0 }
+        if (left && !punctuation(delim)) || (!left && i != 0 && s[i-1] != '\n') {
+            i += 1
+            continue
+        }
+        let j = i
+        if left { j += 1 }
+        let space = left && j < s.len() && s[j] == ' '
+        if space { j += 1 }
+        i += 1
+        if j == s.len() || (s[j] != '"' && s[j] != '\'') { continue }
+        let q = s[j]
+        let key = (if mode == 0 { delim.to_u64() } else { 0u64 }) + (if q == '"' { 128u64 } else { 0u64 })
+        if failed[key] { continue }
+        j += 1
+        loop {
+            j = s.find_byte(j, s.len(), q)
+            if j == s.len() {
+                failed[key] = true
+                break
+            }
+            j += 1
+            if right {
+                if j == s.len() || !punctuation(s[j]) || (left && s[j] != delim) { continue }
+                delim = s[j]
+                j += 1
+                if !left && j < s.len() && s[j] == ' ' {
+                    space = true
+                    j += 1
+                }
+            } else if j < s.len() && s[j] != '\n' { continue }
+            let qi = q.to_u64()
+            if counts[qi] == 0 { first[qi] = i }
+            counts[qi] += 1
+            let di = delim.to_u64()
+            if counts[di] == 0 { first[di] = i }
+            if delim != 0 { counts[di] += 1 }
+            if space { spaces += 1 }
+            i = j
+            break
+        }
+    }
+    if counts[34] + counts[39] == 0 { return .None }
+    let quote: u8 = if counts[34] > counts[39] || (counts[34] == counts[39] && first[34] < first[39]) { '"' } else { '\'' }
+    for b in PREF {
+        let di = b.to_u64()
+        let bi = best.to_u64()
+        if counts[di] > counts[bi] || (counts[di] != 0 && counts[di] == counts[bi] && first[di] < first[bi]) { best = b }
+    }
+    .Some(Dialect { sep: best, quote, skip_space: best != 0 && counts[best.to_u64()] == spaces })
+}
+
+priv fn frequency(s: [u8], quote: u8) -> Option<Dialect> {
+    let rows: u64 = 0
+    let freq = [0u64; 5]
+    let spaces = [0u64; 5]
+    let modes = [0u64; 5]
+    let wins = [0u64; 5]
+    // Only the multi-line fallback is capped at 4096 code points.
+    let counts: Vec<u32> = []
+    let start: u64 = 0
+    while start < s.len() {
+        let end = s.find_byte(start, s.len(), '\n')
+        if start == end {
+            start += 1
+            continue
+        }
+        let line = [0u64; 5]
+        for i in start..end {
+            let k: u64 = match s[i] {
+                ',' => 0, '\t' => 1, ';' => 2, ':' => 3, '|' => 4, _ => 5,
+            }
+            if k < 5 {
+                line[k] += 1
+                if rows == 0 && i + 1 < end && s[i+1] == ' ' { spaces[k] += 1 }
+            }
+        }
+        if rows == 0 { freq = line }
+        rows += 1
+        if rows == 1 && end + 1 >= s.len() {
+            for k in 0..5 {
+                if freq[k] != 0 { return .Some(Dialect { sep: PREF[k], quote, skip_space: freq[k] == spaces[k] }) }
+            }
+            return .None
+        }
+        if counts.is_empty() { counts = Vec.filled<u32>(5 * 4097, 0) }
+        for k in 0..5 {
+            if line[k] > 4096 { return .None }
+            let at = k * 4097 + line[k]
+            counts[at] += 1
+            if counts[at].to_u64() > wins[k] {
+                wins[k] = counts[at].to_u64()
+                modes[k] = line[k]
+            }
+        }
+        start = end + 1
+        while start < s.len() && s[start] == '\n' { start += 1 }
+        if rows % 10 != 0 && start < s.len() { continue }
+        // CPython decrements 1.0 by .01 until below .9 (last test .91).
+        for step in 0..10 {
+            for k in 0..5 {
+                if modes[k] != 0 && 200 * wins[k] >= (200 - step) * rows {
+                    return .Some(Dialect { sep: PREF[k], quote, skip_space: freq[k] == spaces[k] })
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn guess(s: [u8]) -> Option<Dialect> {
+    if s.find_byte2(0, s.len(), '"', '\'') < s.len() {
+        for mode in 0..4 {
+            if quotes(s, mode) is .Some(d) {
+                if d.sep != 0 { return .Some(d) }
+                return frequency(s, d.quote)
+            }
+        }
+    }
+    frequency(s, '"')
+}
+
+priv fn outside(s: [u8], sep: u8) -> u64 {
+    let depth: u64 = 0
+    let n: u64 = 0
+    for c in s {
+        if c == '(' || c == '[' || c == '{' {
+            depth += 1
+        } else if c == ')' || c == ']' || c == '}' {
+            if depth > 0 { depth -= 1 }
+        } else if depth == 0 && c == sep { n += 1 }
+    }
+    n
+}
+
+priv fn sniff(s: [u8], end: u64) -> Dialect {
+    let head = s[..end]
+    let d = guess(head)
+    let valid = false
+    if d is .Some(first) {
+        valid = header_fields(head, first, true) > 0
+        if valid {
+            let candidates: u64 = 0
+            for c in PREF { if head.find_byte(0, end, c) < end { candidates += 1 } }
+            if candidates <= 1 { return first }
+        }
+    }
+    let n: u64 = 0
+    for _ in 0..4096 {
+        if n == s.len() { break }
+        n += 1
+        while n < s.len() && (s[n] & 192) == 128 { n += 1 }
+    }
+    if guess(s[..n]) is .Some(sample) {
+        if !valid {
+            if sample.sep == ':' && header_fields(s[..n], sample, false) < 2 { return Dialect {} }
+            return sample
+        }
+        if d is .Some(first) {
+            if sample.sep != ':' && sample.sep != first.sep && outside(head, sample.sep) > 0 &&
+                outside(head, sample.sep) >= outside(head, first.sep) {
+                return Dialect { quote: first.quote, ..sample }
+            }
+        }
+    }
+    if valid { d ?? Dialect {} } else { Dialect {} }
+}

@@ -1,0 +1,248 @@
+/// Text items as HTML: paragraphs, headings, list items, code and formulas.
+namespace docling.webpage
+
+/// The inline group that holds the text of an item whose own text is empty, or `NONE`.
+priv fn content_group(d: docling.doc.Doc, n: docling.doc.Node) -> u32 {
+    if n.text.len > 0 || n.first == NONE { return NONE }
+    let c = d.nodes[n.first.to_u64()]
+    if !(c.kind is .Group) || !(c.label is .Inline) { return NONE }
+    if c.next != NONE && !(n.label is .Title | .SectionHeader) { return NONE }
+    n.first
+}
+
+/// Open the elements for the formatting and the link of an item.
+priv fn Page.open(mut p: Page, d: docling.doc.Doc, n: docling.doc.Node) {
+    let href = d.get(n.href)
+    if href.len() > 0 && docling.markdown.is_safe_link(href) {
+        p.out.push_str("<a href=\"")
+        push_escaped(mut p.out, href, true)
+        p.out.push_str("\">")
+    }
+    if n.fmt == 0 { return }
+    if n.fmt & docling.doc.SUB != 0 { p.out.push_str("<sub>") } else if n.fmt & docling.doc.SUPER != 0 { p.out.push_str("<sup>") }
+    if n.fmt & docling.doc.STRIKE != 0 { p.out.push_str("<del>") }
+    if n.fmt & docling.doc.UNDERLINE != 0 { p.out.push_str("<u>") }
+    if n.fmt & docling.doc.ITALIC != 0 { p.out.push_str("<em>") }
+    if n.fmt & docling.doc.BOLD != 0 { p.out.push_str("<strong>") }
+}
+
+priv fn Page.close(mut p: Page, d: docling.doc.Doc, n: docling.doc.Node) {
+    if n.fmt != 0 {
+        if n.fmt & docling.doc.BOLD != 0 { p.out.push_str("</strong>") }
+        if n.fmt & docling.doc.ITALIC != 0 { p.out.push_str("</em>") }
+        if n.fmt & docling.doc.UNDERLINE != 0 { p.out.push_str("</u>") }
+        if n.fmt & docling.doc.STRIKE != 0 { p.out.push_str("</del>") }
+        if n.fmt & docling.doc.SUB != 0 { p.out.push_str("</sub>") } else if n.fmt & docling.doc.SUPER != 0 { p.out.push_str("</sup>") }
+    }
+    let href = d.get(n.href)
+    if href.len() > 0 && docling.markdown.is_safe_link(href) { p.out.push_str("</a>") }
+}
+
+/// The text of an item inside its formatting. Whitespace at the ends stays outside.
+priv fn Page.styled(mut p: Page, d: docling.doc.Doc, n: docling.doc.Node) {
+    let s = d.get(n.text)
+    if n.fmt == 0 && n.href.len == 0 { push_lines(mut p.out, s, false); return }
+    // Newlines have become `<br>` by the time upstream looks for whitespace.
+    let from: u64 = 0
+    while from < s.len() && s[from] != '\n' && docling.text.is_space(docling.text.char_at(s, from)) { from += docling.text.char_len(s, from) }
+    if from == s.len() { p.out.push_bytes(s); return }
+    let to = docling.text.strip_end(s)
+    let line = to
+    while line < s.len() {
+        if s[line] == '\n' { to = line + 1 }
+        line += 1
+    }
+    p.out.push_bytes(s[0..from])
+    p.open(d, n)
+    push_lines(mut p.out, s[from..to], false)
+    p.close(d, n)
+    p.out.push_bytes(s[to..])
+}
+
+fn Page.text(mut p: Page, d: docling.doc.Doc, id: u32, inline: bool) {
+    let n = d.nodes[id.to_u64()]
+    let start = p.out.len()
+    let g = content_group(d, n)
+    match n.label {
+        .ListItem => { p.list_item(d, id, g, inline); return },
+        .Title | .SectionHeader => {
+            let level = if n.label is .Title { 1 } else { std.num.min(n.level + 1, 6) }
+            p.out.push_str("<h")
+            p.out.push_u64(level.to_u64())
+            p.out.push_byte('>')
+            if g != NONE { p.node(d, g, false) } else { p.styled(d, n) }
+            p.out.push_str("</h")
+            p.out.push_u64(level.to_u64())
+            p.out.push_byte('>')
+        },
+        .Code if p.has(id, RAW) => p.out.push_bytes(d.get(n.text)),
+        .Formula | .Code => {
+            p.open(d, n)
+            if n.label is .Formula { p.formula(d, n, g, inline) } else { p.code(d, n, g, inline) }
+            p.close(d, n)
+        },
+        _ => {
+            if !inline { p.out.push_str("<p>") }
+            if g != NONE { p.node(d, g, false) } else { p.styled(d, n) }
+            if !inline { p.out.push_str("</p>") }
+        },
+    }
+    if n.first != NONE && (g == NONE || d.nodes[g.to_u64()].next != NONE) {
+        let before = p.sep(start, "\n")
+        let at = p.out.len()
+        p.parts(d, id, inline, "\n")
+        if p.out.len() == at { p.out.truncate(before) }
+    }
+    if n.label is .Code && (n.captions != NONE || n.footnotes != NONE) {
+        let at = p.out.len()
+        p.captions(d, id, "figcaption")
+        p.footnotes(d, id)
+        if p.out.len() > at {
+            let all = p.out.view_range(start, p.out.len()).to_vec()
+            p.out.truncate(start)
+            p.out.push_str("<figure>")
+            p.out.push_bytes(all)
+            p.out.push_str("</figure>")
+        }
+    }
+}
+
+/// Append a list marker as a CSS string inside an attribute.
+priv fn push_marker(mut out: std.bytes.Bytes, s: [u8]) {
+    for c in s {
+        if c == '\\' { out.push_str("\\\\") }
+        else if c == '\'' { out.push_str("\\'") }
+        else if c == '\r' {}
+        else if c == '\n' { out.push_str("\\A ") }
+        else if c == '&' { out.push_str("&amp;") }
+        else if c == '<' { out.push_str("&lt;") }
+        else if c == '>' { out.push_str("&gt;") }
+        else if c == '"' { out.push_str("&quot;") }
+        else { out.push_byte(c) }
+    }
+}
+
+priv fn Page.list_item(mut p: Page, d: docling.doc.Doc, id: u32, group: u32, inline: bool) {
+    let n = d.nodes[id.to_u64()]
+    let start = p.out.len()
+    p.out.push_str("<li")
+    if n.marker.len > 0 {
+        p.out.push_str(" style=\"list-style-type: '")
+        push_marker(mut p.out, d.get(n.marker))
+        p.out.push_str(" ';\"")
+    }
+    p.out.push_byte('>')
+    let from = p.out.len()
+    // A nested list goes on lines of its own, and then so does the text.
+    let nests = n.first != NONE && group != n.first || (group != NONE && d.nodes[group.to_u64()].next != NONE)
+    if nests { p.out.push_byte('\n') }
+    let at = p.out.len()
+    if group != NONE {
+        p.out.push_byte('\n')
+        let here = p.out.len()
+        p.node(d, group, false)
+        if p.out.len() == here { p.out.truncate(at) } else { p.out.push_byte('\n') }
+    } else {
+        p.styled(d, n)
+    }
+    let text_end = p.out.len()
+    if nests {
+        let before = p.sep(at, "\n")
+        let here = p.out.len()
+        p.parts(d, id, inline, "\n")
+        if p.out.len() == here {
+            // Nothing nested was written after all: take back the newline before the text too.
+            p.out.truncate(before)
+            let text = p.out.view_range(at, text_end).to_vec()
+            p.out.truncate(from)
+            p.out.push_bytes(text)
+        } else {
+            p.out.push_byte('\n')
+        }
+    }
+    if p.out.len() == from { p.out.truncate(start) } else { p.out.push_str("</li>") }
+}
+
+priv fn Page.code(mut p: Page, d: docling.doc.Doc, n: docling.doc.Node, group: u32, inline: bool) {
+    if inline { p.out.push_str("<code>") } else {
+        p.out.push_str("<pre><code")
+        let lang = d.get(n.lang)
+        if lang.len() > 0 && !std.bytes.eq(lang, "unknown") {
+            p.out.push_str(" class=\"language-")
+            for c in lang { p.out.push_byte(std.text.ascii_lower(c)) }
+            p.out.push_byte('"')
+        }
+        p.out.push_byte('>')
+    }
+    if group != NONE { p.node(d, group, false) } else { push_escaped(mut p.out, d.get(n.text), false) }
+    p.out.push_str(if inline { "</code>" } else { "</code></pre>" })
+}
+
+priv fn Page.formula(mut p: Page, d: docling.doc.Doc, n: docling.doc.Node, group: u32, inline: bool) {
+    let s = d.get(n.text)
+    if s.len() == 0 {
+        p.out.push_str(if inline { "<span class=\"formula-not-decoded\">Formula not decoded</span>" }
+            else { "<div class=\"formula-not-decoded\">Formula not decoded</div>" })
+        return
+    }
+    let start = p.out.len()
+    if !inline { p.out.push_str("<div>") }
+    if docling.mathml.push(mut p.out, s, inline) {
+        if !inline { p.out.push_str("</div>") }
+        return
+    }
+    p.out.truncate(start)
+    p.out.push_str("<pre>")
+    push_escaped(mut p.out, s, false)
+    p.out.push_str("</pre>")
+}
+
+fn Page.table(mut p: Page, d: docling.doc.Doc, id: u32) {
+    let start = p.out.len()
+    p.out.push_str("<table>")
+    let at = p.out.len()
+    p.captions(d, id, "caption")
+    if !p.has(id, docling.doc.EXCLUDED) { p.rows(d, d.nodes[id.to_u64()].table) }
+    if p.out.len() == at { p.out.truncate(start) } else { p.out.push_str("</table>") }
+    p.footnotes(d, id)
+}
+
+fn Page.rows(mut p: Page, d: docling.doc.Doc, table: u32) {
+    let grid = docling.doc.Grid.new(d, table)
+    if grid.rows == 0 { return }
+    p.out.push_str("<tbody>")
+    for r in 0..grid.rows {
+        if p.full() { return }
+        p.out.push_str("<tr>")
+        for k in 0..grid.cols {
+            let c = grid.cell(d, r, k)
+            // A spanning cell is written once, where it starts.
+            if c.row.to_u64() != r || c.col.to_u64() != k { continue }
+            let head = c.flags & (docling.doc.COL_HEADER | docling.doc.ROW_HEADER | docling.doc.ROW_SECTION) != 0
+            p.out.push_str(if head { "<th" } else { "<td" })
+            if c.row_span > 1 {
+                p.out.push_str(" rowspan=\"")
+                p.out.push_u64(c.row_span.to_u64())
+                p.out.push_byte('"')
+            }
+            if c.col_span > 1 {
+                p.out.push_str(" colspan=\"")
+                p.out.push_u64(c.col_span.to_u64())
+                p.out.push_byte('"')
+            }
+            let tag = p.out.len()
+            p.out.push_byte('>')
+            let at = p.out.len()
+            if c.rich != NONE { p.node(d, c.rich, false) } else { push_lines(mut p.out, docling.text.strip(d.get(c.text)), true) }
+            if is_rtl(p.out.view_range(at, p.out.len())) {
+                let content = p.out.view_range(tag, p.out.len()).to_vec()
+                p.out.truncate(tag)
+                p.out.push_str(" dir=\"rtl\"")
+                p.out.push_bytes(content)
+            }
+            p.out.push_str(if head { "</th>" } else { "</td>" })
+        }
+        p.out.push_str("</tr>")
+    }
+    p.out.push_str("</tbody>")
+}

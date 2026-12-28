@@ -1,0 +1,184 @@
+namespace docling.cli
+
+test "same file names in different folders get distinct outputs even with suffixes reserved" {
+    let jobs: Vec<Job> = []
+    for path in ["a/same.md", "b/same.md", "c/same.md.md", "d/same.md-2.md", "d/same.html", "d/other.md"] {
+        jobs.push(Job { path: path.clone(), name: stem(path), size: 1 })
+    }
+    rename_clashes(mut jobs)
+    assert jobs[0].name == "same.md"
+    assert jobs[1].name == "same.md-3"
+    assert jobs[2].name == "same.md-4"
+    assert jobs[3].name == "same.md-2"
+    assert jobs[4].name == "same.html"
+    assert jobs[5].name == "other"
+}
+
+test "chunk records use the source stem when the output was renamed" {
+    let d = docling.doc.Doc.new("case")
+    let _ = d.text(.Text, "hi", docling.doc.BODY)
+    let records = export(d, .Chunks, false, "b/same.md", docling.MAX_OUTPUT, .None)?.to_str()?
+    assert records.starts_with(r#"{"filename": "same","#)
+}
+
+test "hybrid records keep the source stem and report heading tokens" {
+    let d = docling.doc.Doc.new("case")
+    let _ = d.heading("First", 1, docling.doc.BODY)
+    let _ = d.text(.Text, "Testing", docling.doc.BODY)
+    let t = docling.chunk.tokenizer("[UNK]\ntest\n##ing\n", true, "", "", 3)?
+    let records = export(d, .Chunks, false, "folder/notes.md", docling.MAX_OUTPUT, .Some(t))?.to_str()?
+    assert records.starts_with(r#"{"filename": "notes","#)
+    assert records.contains(r#""num_tokens": 3"#)
+}
+
+test "The last chunk record also counts against the output limit" {
+    let d = docling.doc.Doc.new("case")
+    let _ = d.text(.Text, "hi", docling.doc.BODY)
+    let t = docling.chunk.tokenizer("[UNK]\nhi\n", true, "", "", 8)?
+    let models: Vec<Option<docling.chunk.Tokenizer>> = [.None, .Some(t)]
+    for model in models {
+        let size = export(d, .Chunks, false, "a.md", docling.MAX_OUTPUT, model)?.len()
+        assert export(d, .Chunks, false, "a.md", size, model)?.len() == size
+        assert (try export(d, .Chunks, false, "a.md", size-1, model)) is .Err(e) && e is .TooLarge
+    }
+}
+
+priv fn job(path: str) -> Job { Job { path: path.clone(), name: stem(path), size: 1 } }
+
+priv fn options(output: str, to: Vec<Target>) -> Args {
+    Args {
+        sources: [], from: [], to: to.clone(), chunks_type: .None, chunks_tokenizer: .None, chunks_max_tokens: .None, output: output.clone(),
+        images: .Embedded, threads: 1, max_output: 1024, abort: false, quiet: false
+    }
+}
+
+test "names that only differ in case get distinct outputs" {
+    let jobs: Vec<Job> = [job("UPPER.txt"), job("upper.md"), job("x/upper.MD"), job("Ünder.md"), job("ünder.txt"), job("Σ.txt"), job("ς.md")]
+    rename_clashes(mut jobs)
+    assert jobs[0].name == "UPPER.txt"
+    assert jobs[1].name == "upper.md"
+    assert jobs[2].name == "upper.MD-2"
+    assert jobs[3].name == "Ünder.md"
+    assert jobs[4].name == "ünder.txt"
+    assert jobs[5].name == "Σ.txt" && jobs[6].name == "ς.md"
+}
+
+test "no input file is replaced, neither by its own output nor by that of another file" {
+    provide { std.sys.MemFs } {
+        for path in ["a.md", "b.html", "b.txt", "b.txt.md", "c.html"] { std.sys.Fs.write(path, [120u8])? }
+        let jobs: Vec<Job> = []
+        for path in ["a.md", "b.txt", "b.html", "b.txt.md", "c.html"] { jobs.push(job(path)) }
+        rename_clashes(mut jobs)
+        assert jobs[1].name == "b.txt"
+        let errors = refuse_replacing(options(".", [.Markdown]), mut jobs, [])
+        assert errors.len() == 2
+        assert errors[0] == "a.md: the output would replace the input file ./a.md: choose another folder with --output"
+        assert errors[1].starts_with("b.txt: the output would replace the input file ./b.txt.md")
+        assert jobs.len() == 3 && jobs[0].path == "b.html" && jobs[2].path == "c.html"
+        assert refuse_replacing(options("out", [.Markdown, .Html]), mut jobs, []).is_empty()
+        assert refuse_replacing(options(".", [.Json]), mut jobs, []).is_empty()
+        assert refuse_replacing(options(".", [.Json, .Html]), mut jobs, []).len() == 1
+        assert jobs.len() == 2
+        // A file that --from left out is not converted, but it is not replaced either.
+        std.sys.Fs.write("b.md", [120u8])?
+        let more: Vec<Job> = [job("b.html")]
+        assert refuse_replacing(options(".", [.Markdown]), mut more, ["b.md"]).len() == 1
+    }
+}
+
+test "--from picks one kind of OpenDocument files, and leaves other files of a folder out" {
+    let odt = [Wanted { format: .Odf, odf: "odt" }]
+    let sheet = b"PK\x03\x04__________________________mimetypeapplication/vnd.oasis.opendocument.spreadsheet______"
+    assert !accepts(odt, .Odf, "a.odt", sheet)
+    assert accepts([Wanted { format: .Odf, odf: "ods" }], .Odf, "a.odt", sheet)
+    assert accepts([Wanted { format: .Odf }], .Odf, "a.odp", [])
+    provide { std.sys.MemFs } {
+        // Without the file only the name counts.
+        assert may_accept(odt, "a.odt") && may_accept(odt, "a.ott")
+        assert !may_accept(odt, "a.ods") && !may_accept(odt, "a.odp") && !may_accept(odt, "a.md")
+        assert may_accept([], "a.md") && !may_accept([], "a.pdf")
+        std.sys.write_text("page.txt", "<html><p>a</p>")?
+        std.sys.write_text("notes.txt", "a")?
+        std.sys.Fs.write("wrong.odt", sheet.to_vec())?
+        let html = [Wanted { format: .Html }]
+        assert may_accept(html, "page.txt") && !may_accept(html, "notes.txt") && !may_accept(odt, "wrong.odt")
+    }
+}
+
+test "what a stopped worker was writing is removed, and nothing else" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("out/b_artifacts")?
+        let kept = ["out/.a.md.blood-tmp-7-1", "out/.b.md.blood-tmp-8-1", "out/.other.md.blood-tmp-7-1", "out/.b.notes.blood-tmp-7-1", "out/.b.md.blood-tmp-7-old", "out/b.md", "out/b_artifacts/image.png"]
+        let gone = ["out/.b.md.blood-tmp-7-1", "out/.c.json.blood-tmp-7-22", "out/b_artifacts/.image_000000_ab.png.blood-tmp-7-3"]
+        for path in kept { std.sys.Fs.write(path, [120u8])? }
+        for path in gone { std.sys.Fs.write(path, [120u8])? }
+        let jobs = [job("a.html"), job("b.html"), job("c.html")]
+        let batch: Vec<u64> = [2, 1, 0]
+        sweep("out", [.Markdown, .Json], jobs, batch, [.Finished, .Started, .Pending], 7)
+        for path in kept { assert std.sys.Fs.exists(path)? }
+        for path in gone { assert !std.sys.Fs.exists(path)? }
+    }
+}
+
+test "the lock files of open Office documents are not documents" {
+    assert office_lock("in/~$$report.docx") && office_lock("~$$a.XLSX")
+    assert !office_lock("in/report.docx") && !office_lock("~$$a.md")
+}
+
+test "PDF headers take precedence over a supported extension" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("notes.md", "%PDF-1.5\nrest")?
+        let data = std.bytes.Bytes.new()
+        assert read_input(Job { path: "notes.md", name: "notes", size: 13 }, mut data)? == PDF_ERROR
+        assert data.len() == 5
+        for ext in ["png", "JPG", "jpeg", "tif", "tiff", "bmp", "webp", "gif", "PDF"] {
+            let expected = if ext == "PDF" { PDF_ERROR } else { IMAGE_ERROR }
+            assert read_input(Job { path: "notes.$ext", name: "notes", size: 1 }, mut data)? == expected
+        }
+    }
+}
+
+test "the summary separates other file types from failures" {
+    assert summary(9, 1, Omitted { total: 4, pdf: 1, images: 2 }) ==
+        "converted 9 of 10 files, 1 failed; left out 4 files of other types (1 PDF, 2 images)"
+    assert summary(7, 0, Omitted {}) == "converted 7 of 7 files"
+}
+
+test "a retry preserves the assigned name and can carry newlines in paths" {
+    let jobs = [Job { path: "x/a\nfile.md", name: "a\nfile.md-2", size: 17 }]
+    let batch: Vec<u64> = [0]
+    let decoded = receive_jobs(send_jobs(jobs, batch)) ?? []
+    assert decoded[0].path == jobs[0].path
+    assert decoded[0].name == jobs[0].name
+    assert decoded[0].size == 17
+}
+
+test "a partial last reply leaves the file in progress" {
+    let batch: Vec<u64> = [2, 0, 1]
+    let progress: Vec<Progress> = [.Pending, .Pending, .Pending]
+    let results: Vec<Outcome> = []
+    for _ in batch { results.push(Outcome { error: "", printed: [] }) }
+    let bytes = std.bytes.Bytes.new()
+    for tag in [0u64, 3u64, 1u64] {
+        bytes.push_u64_le(tag)
+        bytes.push_u64_le(0)
+    }
+    bytes.push_u64_le(5)
+    bytes.push_u64_le(8)
+    bytes.push_str("cut")
+    read_reports(bytes, batch, mut progress, mut results)
+    assert progress[0] is .Started
+    assert progress[1] is .Pending
+    assert progress[2] is .Finished
+}
+
+test "a nested destination is excluded even under another spelling" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("in/out")?
+        std.sys.Fs.make_dir_all("in/outside")?
+        let walk = std.fs_ops.walk_dir_report("in")?
+        assert nested_output(walk.entries, "./in/out") == "in/out/"
+        assert nested_output(walk.entries, "in") == ""
+        assert nested_output(walk.entries, "-") == ""
+    }
+}

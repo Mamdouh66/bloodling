@@ -1,0 +1,135 @@
+/// The walk over the blocks of a part.
+namespace docling.docx
+
+/// Convert the children of `parent`. The items they make go to `refs`.
+fn Conv.walk(mut c: Conv, x: Part, parent: u32, mut refs: Vec<u32>) fails { docling.Error } {
+    let d = x.dom
+    let k = d.first(parent)
+    while k != docling.xml.NONE {
+        let n = d.name(k)
+        if n == c.t.p {
+            let mask = c.scan(d, k)
+            if mask & (HAS_BLIP | HAS_DRAWING | HAS_IMAGEDATA | HAS_BOX) == 0 {
+                c.paragraph(x, k, false, mut refs)
+            } else {
+                c.block(x, k, mask, mut refs)?
+            }
+        } else if n == c.t.tbl {
+            c.table(x, k, mut refs)?
+        } else if n == c.t.sdt {
+            let content = d.child(k, c.t.sdt_content)
+            if content != docling.xml.NONE { c.walk(x, content, mut refs)? }
+        } else if n == c.t.alternate {
+            let branch = c.alternate_branch(d, k)
+            if branch != docling.xml.NONE { c.walk(x, branch, mut refs)? }
+        } else if n != docling.xml.TEXT {
+            let mask = c.scan(d, k)
+            if mask & (HAS_BLIP | HAS_DRAWING | HAS_IMAGEDATA | HAS_BOX) != 0 { c.block(x, k, mask, mut refs)? }
+        }
+        k = d.next(k)
+    }
+}
+
+/// The branch of `mc:AlternateContent` to read: the first choice whose namespaces upstream knows, else
+/// the fallback.
+priv fn Conv.alternate_branch(c: Conv, d: docling.xml.Dom, node: u32) -> u32 {
+    let k = d.child(node, c.t.choice)
+    while k != docling.xml.NONE {
+        if known_prefixes(d.attr(k, c.t.needs_attr) ?? "") { return k }
+        k = d.next_named(k, c.t.choice)
+    }
+    d.child(node, c.t.fallback)
+}
+
+/// Upstream resolves each prefix to its namespace. The prefixes are the same in all files that Word
+/// writes, so this compares the prefixes.
+priv fn known_prefixes(s: [u8]) -> bool {
+    let i: u64 = 0
+    while i < s.len() {
+        while docling.text.space_len(s, i) > 0 { i += docling.text.space_len(s, i) }
+        let from = i
+        while i < s.len() && docling.text.space_len(s, i) == 0 { i += 1 }
+        if i == from { break }
+        let known = false
+        for p in ["a", "c", "r", "w", "wp", "mc", "v", "wps", "w10", "a14", "w14"] { if std.bytes.eq(s[from..i], p) { known = true } }
+        if !known { return false }
+    }
+    true
+}
+
+/// Whether a node sits in a text box.
+fn Conv.in_box(c: Conv, d: docling.xml.Dom, node: u32) -> bool {
+    let p = d.parent(node)
+    while p != docling.xml.NONE {
+        let n = d.name(p)
+        if n == c.t.txbx_content || n == c.t.textbox { return true }
+        p = d.parent(p)
+    }
+    false
+}
+
+/// All nodes with this name below `node`, without those in text boxes.
+priv fn Conv.outside_boxes(c: Conv, d: docling.xml.Dom, node: u32, name: u32) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for i in node + 1..d.end(node) {
+        if d.name(i) == name && !c.in_box(d, i) { out.push(i) }
+    }
+    out
+}
+
+/// A block with pictures, drawings or text boxes.
+priv fn Conv.block(mut c: Conv, x: Part, k: u32, mask: u32, mut refs: Vec<u32>) fails { docling.Error } {
+    let d = x.dom
+    if mask & HAS_BOX != 0 && !c.is_done(k) { c.boxes(x, k, mut refs)? }
+    let is_paragraph = d.name(k) == c.t.p
+    if mask & HAS_BLIP != 0 {
+        let blips = c.outside_boxes(d, k, c.t.blip)
+        if blips.len() > 0 {
+            c.pictures(x, blips, c.t.embed, mut refs)?
+            if is_paragraph && c.has_own_text(d, k, mask) { c.paragraph(x, k, false, mut refs) }
+            return
+        }
+    }
+    if mask & HAS_IMAGEDATA != 0 {
+        let images = c.outside_boxes(d, k, c.t.imagedata)
+        if images.len() > 0 {
+            c.pictures(x, images, c.t.rid, mut refs)?
+            if is_paragraph && c.has_own_text(d, k, mask) { c.paragraph(x, k, false, mut refs) }
+            return
+        }
+    }
+    if mask & HAS_DRAWING != 0 {
+        let drawings = c.outside_boxes(d, k, c.t.drawing)
+        if drawings.len() > 0 {
+            // Upstream renders other drawings with LibreOffice if it is installed. This program doesn't.
+            for g in drawings {
+                let ref_node = d.find(g, c.t.chart)
+                if ref_node != docling.xml.NONE { refs.push(c.chart(d.attr(ref_node, c.t.rid) ?? "")?) }
+            }
+            if is_paragraph && c.has_own_text(d, k, mask) { c.paragraph(x, k, true, mut refs) }
+            return
+        }
+    }
+    if is_paragraph { c.paragraph(x, k, false, mut refs) }
+}
+
+/// Whether a paragraph has text, symbols or equations of its own.
+priv fn Conv.has_own_text(c: Conv, d: docling.xml.Dom, p: u32, mask: u32) -> bool {
+    if mask & HAS_TEXT != 0 { return true }
+    if mask & (HAS_SYM | HAS_MATH) == 0 { return false }
+    for i in p + 1..d.end(p) {
+        if d.name(i) != c.t.sym && d.name(i) != c.t.math { continue }
+        let a = d.parent(i)
+        while a != docling.xml.NONE && d.name(a) != c.t.p { a = d.parent(a) }
+        if a == p { return true }
+    }
+    false
+}
+
+fn Conv.is_done(c: Conv, node: u32) -> bool { node.to_u64() < c.done.len() && c.done[node.to_u64()] }
+
+fn Conv.mark_done(mut c: Conv, node: u32) {
+    let at = node.to_u64()
+    while c.done.len() <= at { c.done.push(false) }
+    c.done[at] = true
+}

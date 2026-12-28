@@ -1,0 +1,44 @@
+/// Writes the tree as text, for comparison with BeautifulSoup (`tests/compat/html_tree.py`).
+namespace docling.html
+
+/// Parse a document and append one line per node: depth, kind, then the text or the attributes.
+pub fn dump_tree(mut out: std.bytes.Bytes, src: [u8]) {
+    let d = parse(src)
+    let id = following(d, 0, 0)
+    while id != NONE {
+        let depth: u64 = 0
+        let up = d.nodes[id.to_u64()].parent
+        while up != NONE {
+            depth += 1
+            up = d.nodes[up.to_u64()].parent
+        }
+        out.push_u64(depth)
+        let n = d.nodes[id.to_u64()]
+        if n.kind == K_TAG {
+            out.push_str(" tag")
+            for i in n.off.to_u64()..n.off.to_u64() + n.len.to_u64() {
+                let a = d.attrs[i]
+                out.push_byte(' ')
+                for c in slice(d, a.name_off, a.name_len, false) { out.push_byte(lower(c)) }
+                out.push_byte('=')
+                escape(mut out, slice(d, a.off, a.len, a.aux))
+            }
+        } else {
+            out.push_str(match n.kind {
+                K_TEXT => " text ",
+                K_SPECIAL => " special ",
+                K_CDATA => " cdata ",
+                _ => " comment ",
+            })
+            escape(mut out, text_of(d, id))
+        }
+        out.push_byte('\n')
+        id = following(d, id, 0)
+    }
+}
+
+priv fn escape(mut out: std.bytes.Bytes, s: [u8]) {
+    for c in s {
+        if c == '\n' { out.push_str("\\n") } else if c == '\\' { out.push_str("\\\\") } else { out.push_byte(c) }
+    }
+}

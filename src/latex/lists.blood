@@ -1,0 +1,149 @@
+// SPDX-FileCopyrightText: The Docling Contributors
+// SPDX-FileCopyrightText: 2015-2019 Philippe Faist (pylatexenc)
+// SPDX-License-Identifier: MIT
+namespace docling.latex
+
+priv fn counter(value: str, fallback: i64) -> i64 {
+    let x = std.num.parse_i64(value.trim_view()) ?? return fallback
+    if x < -1000000000000 || x > 1000000000000 { fallback } else { x }
+}
+
+priv fn initial(c: Conv, opts: str) -> i64 {
+    let start: u64 = 0
+    let number: i64 = 1
+    while start < opts.len() {
+        let end = separator(opts,start)
+        let part = opts[start..end].trim_view()
+        if part == "resume" || part == "resume*" { number = c.resume+1 }
+        else if (try part.find("=")) is .Ok(pos) && part[..pos].trim_view() == "start" {
+            number = counter(part[pos+1..],number)
+        }
+        start = end+1
+    }
+    number
+}
+
+priv fn list(mut c: Conv, t: Walker, i: u64, f: Frame) fails { docling.Error } {
+    let n = t.nodes[i]
+    let j = n.body
+    while j < n.end {
+        if list_input(t,j) {
+            let joined = parse("",[])?
+            splice(mut c,t,n.body,n.end,mut joined)?
+            list_body(mut c,joined,1,joined.nodes.len(),name(t,i) == "enumerate",inner(t,n.last),f)?
+            return
+        }
+        j = t.nodes[j].end
+    }
+    list_body(mut c,t,n.body,n.end,name(t,i) == "enumerate",inner(t,n.last),f)?
+}
+
+priv fn list_input(t: Walker, i: u64) -> bool {
+    t.nodes[i].k == .Macro && (name(t,i) == "input" || name(t,i) == "include")
+}
+
+/// Preserve token boundaries at file boundaries: a final control word in one
+/// file must not consume the first letters of the next.
+priv fn splice(mut c: Conv, t: Walker, start: u64, end: u64, mut joined: Walker) fails { docling.Error } {
+    let i = start
+    while i < end {
+        let n = t.nodes[i]
+        if list_input(t,i) {
+            let path = relative(argument(mut c,t,n.last)?,true)
+            for k in 0..c.files.len() {
+                if c.files[k].path != path || c.files[k].bytes.is_empty() { continue }
+                if c.stack.len() >= 10 || c.stack.contains(k) { break }
+                charge(mut c,c.files[k].bytes.len()+1024)?
+                c.stack.push(k)
+                let input = parse(decode(c.files[k].bytes)?.replace("\r\n","\n").replace("\r","\n"),[])?
+                splice(mut c,input,1,input.nodes.len(),mut joined)?
+                let _ = c.stack.try_pop()
+                break
+            }
+        } else {
+            copy_subtree(mut joined,t,i)?
+        }
+        i = n.end
+    }
+}
+
+/// A `\newline` before any content has nothing to break, so it is left out.
+priv fn item_content(mut c: Conv, t: Walker, start: u64, end: u64, f: Frame) fails { docling.Error } {
+    let line = Line {}
+    let i = start
+    while i < end {
+        let n = t.nodes[i]
+        let newline = n.k == .Macro && name(t,i) == "newline"
+        if !newline && !(n.k == .Macro && name(t,i) == "item") && !(n.k == .Chars && strip(raw(t,i)).is_empty()) { break }
+        if !newline { append(mut c,t,i,n.end,f,mut line,false)? }
+        i = n.end
+    }
+    append(mut c,t,i,end,f,mut line,false)?
+    flush(mut c,f,mut line)?
+}
+
+priv fn list_body(mut c: Conv, t: Walker, start_at: u64, end: u64, numbered: bool, opts: str, f: Frame) fails { docling.Error } {
+    let group = c.d.group(.List,"list",f.parent)
+    let count_key = match c.enumerate_depth { 0 => "enumi", 1 => "enumii", 2 => "enumiii", 3 => "enumiv", _ => "" }
+    let before = initial(c,opts)-1
+    let value = before
+    // How many numbers come from the options, before a \setcounter.
+    let counted: u64 = 0
+    let set = false
+    let first = true
+    let start = start_at
+    let j = start
+    let numbers: Vec<i64> = []
+    while j <= end {
+        if j == end || (t.nodes[j].k == .Macro && name(t,j) == "item") {
+            if first {
+                process(mut c,t,start,j,Frame { parent: group, label: .ListItem, numbered })?
+                let node = c.d.nodes[group.to_u64()].first
+                while node != NONE {
+                    value += 1
+                    numbers.push(value)
+                    if !set { counted = numbers.len() }
+                    node = c.d.nodes[node.to_u64()].next
+                }
+                if numbered { c.enumerate_depth += 1 }
+                first = false
+            } else {
+                let item = c.d.list_item("",numbered,"",group)
+                item_content(mut c,t,start,j,Frame { parent: item })?
+            }
+            if j == end { break }
+            start = j
+            value += 1
+            numbers.push(value)
+            if !set { counted = numbers.len() }
+        } else if numbered && t.nodes[j].k == .Macro && name(t,j) == "setcounter" && !count_key.is_empty() {
+            if inner(t,arg(t,j,1)).trim_view() == count_key {
+                let next = counter(inner(t,arg(t,j,2)),std.i64.MIN)
+                if next != std.i64.MIN { value = next; set = true }
+            }
+        }
+        j = t.nodes[j].end
+    }
+    if numbered {
+        c.enumerate_depth -= 1
+        // docling reads the options after the items, so `resume` continues an
+        // enumerate nested in this one.
+        let moved = initial(c,opts)-1-before
+        for k in 0..counted { numbers[k] += moved }
+        if !set { value += moved }
+        c.resume = value
+        let different = false
+        for k in 0..numbers.len() { if numbers[k] != k.to_i64()+1 { different = true } }
+        if different {
+            let node = c.d.nodes[group.to_u64()].first
+            for number in numbers {
+                if node == NONE { break }
+                if c.d.nodes[node.to_u64()].label == .ListItem {
+                    let marker = c.d.put("$number.")
+                    c.d.nodes[node.to_u64()].marker = marker
+                }
+                node = c.d.nodes[node.to_u64()].next
+            }
+        }
+    }
+}

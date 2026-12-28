@@ -1,0 +1,193 @@
+/// List definitions from `word/numbering.xml`, and the counters that run while the document is read.
+namespace docling.docx
+
+/// Word has nine levels. Higher ones are looked up like upstream does, but the loops over levels stop
+/// here.
+const MAX_LEVEL: i64 = 64
+priv const MAX_START: i64 = 32_767
+
+@derive(Copy)
+struct Level {
+    /// The `w:lvl` element, or `NONE` if the list has no such level.
+    node: u32 = NONE
+    fmt: Fmt = .Missing
+    /// The `w:lvlText` element, or `NONE`.
+    text: u32 = NONE
+    start: i64 = 1
+    left: i64 = NO
+}
+
+@derive(Copy)
+struct Counter { ilvl: i64, n: i64 }
+
+struct Num {
+    id: i64
+    /// The `w:num` element, or `NONE` if the file has no such list.
+    node: u32
+    /// Levels 0 to 8, filled on first use.
+    levels: Vec<Option<Level>>
+    counters: Vec<Counter>
+    headings: Vec<Counter>
+    started: bool
+}
+
+struct Numbering {
+    dom: docling.xml.Dom
+    /// Sorted by id.
+    nums: Vec<Num>
+}
+
+fn load_numbering(move dom: docling.xml.Dom, t: Tags) -> Numbering {
+    let found: Vec<(i64, u32)> = []
+    for i in 0u32..dom.len() {
+        if dom.name(i) != t.num { continue }
+        let id = parse_int(dom.attr(i, t.num_id) ?? continue)
+        if id != NO { found.push((id, i)) }
+    }
+    found.sort_by({ (a: (i64, u32), b: (i64, u32)) -> std.Ordering => if a.0 == b.0 { a.1.cmp(b.1) } else { a.0.cmp(b.0) } })
+    let nums: Vec<Num> = []
+    for f in found {
+        // The first definition of an id counts.
+        if nums.len() > 0 && nums[nums.len() - 1].id == f.0 { continue }
+        nums.push(new_num(f.0, f.1))
+    }
+    Numbering { dom, nums }
+}
+
+priv fn new_num(id: i64, node: u32) -> Num {
+    Num { id, node, levels: [], counters: [], headings: [], started: false }
+}
+
+/// The position of a list in `nums`. Lists that the file does not define are added, because they still
+/// count.
+fn Numbering.at(mut n: Numbering, id: i64) -> u64 {
+    let lo: u64 = 0
+    let hi = n.nums.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if n.nums[mid].id < id { lo = mid + 1 } else { hi = mid }
+    }
+    if lo == n.nums.len() || n.nums[lo].id != id { let _ = try n.nums.insert(lo, new_num(id, NONE)) }
+    lo
+}
+
+/// The definition of a level.
+fn Numbering.level(mut n: Numbering, t: Tags, s: Styles, sd: docling.xml.Dom, id: i64, ilvl: i64) -> Level {
+    let at = n.at(id)
+    if n.nums[at].node == NONE { return Level {} }
+    if ilvl < 0 || ilvl > 8 { return n.find_level(t, s, sd, at, ilvl) }
+    let k = ilvl.to_u64()
+    if k < n.nums[at].levels.len() && n.nums[at].levels[k] is .Some(l) { return l }
+    let l = n.find_level(t, s, sd, at, ilvl)
+    while n.nums[at].levels.len() <= k { n.nums[at].levels.push(.None) }
+    n.nums[at].levels[k] = .Some(l)
+    l
+}
+
+/// The child with this name whose attribute holds the number `value` in its usual spelling.
+priv fn child_with(d: docling.xml.Dom, node: u32, name: u32, attr: u32, value: i64) -> u32 {
+    let text = std.bytes.Bytes.new()
+    text.push_i64(value)
+    let c = d.child(node, name)
+    while c != docling.xml.NONE {
+        if (d.attr(c, attr) ?? "") == text.view_of() { return c }
+        c = d.next_named(c, name)
+    }
+    docling.xml.NONE
+}
+
+priv fn Numbering.find_level(n: Numbering, t: Tags, s: Styles, sd: docling.xml.Dom, at: u64, ilvl: i64) -> Level {
+    let none = docling.xml.NONE
+    let d = n.dom
+    let node = n.nums[at].node
+    let start: i64 = NO
+    let over = child_with(d, node, t.lvl_override, t.ilvl, ilvl)
+    if over != none {
+        start = parse_int(d.child_attr(over, t.start_override, t.val) ?? "")
+        let own = d.child(over, t.lvl)
+        if own != none { return read_level(d, t, own, start) }
+    }
+    // An abstract list can point to a style, and the style to another list.
+    for _ in 0..10 {
+        let key = d.child_attr(node, t.abstract_num_id, t.val) ?? return Level {}
+        let a = d.find_from(1, d.len(), t.abstract_num)
+        while a != none && (d.attr(a, t.abstract_num_id) ?? "") != key { a = d.find_from(a + 1, d.len(), t.abstract_num) }
+        if a == none { return Level {} }
+        let l = child_with(d, a, t.lvl, t.ilvl, ilvl)
+        if l != none { return read_level(d, t, l, start) }
+        let link = d.child_attr(a, t.num_style_link, t.val) ?? return Level {}
+        let at2 = s.find(link)
+        if at2 == NONE { return Level {} }
+        let ppr = sd.child(style_node(sd, t, link), t.ppr)
+        if ppr == none { return Level {} }
+        let num_pr = sd.child(ppr, t.num_pr)
+        if num_pr == none { return Level {} }
+        let id = parse_int(sd.child_attr(num_pr, t.num_id, t.val) ?? "")
+        let found = n.lookup(id)
+        if found == NONE { return Level {} }
+        node = found
+    }
+    Level {}
+}
+
+/// The element of a style that is known to exist.
+priv fn style_node(d: docling.xml.Dom, t: Tags, id: [u8]) -> u32 {
+    let c = d.child(docling.xml.ROOT, t.style)
+    while c != docling.xml.NONE {
+        if (d.attr(c, t.style_id) ?? "") == id { return c }
+        c = d.next_named(c, t.style)
+    }
+    docling.xml.ROOT
+}
+
+/// The `w:num` element of a list, or `NONE`.
+priv fn Numbering.lookup(n: Numbering, id: i64) -> u32 {
+    let lo: u64 = 0
+    let hi = n.nums.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if n.nums[mid].id < id { lo = mid + 1 } else { hi = mid }
+    }
+    if lo < n.nums.len() && n.nums[lo].id == id { n.nums[lo].node } else { NONE }
+}
+
+priv fn read_level(d: docling.xml.Dom, t: Tags, node: u32, start_override: i64) -> Level {
+    let none = docling.xml.NONE
+    let l = Level { node, left: left_indent(d, t, node) }
+    let fmt = d.find(node, t.num_fmt)
+    if fmt != none { l.fmt = if d.attr(fmt, t.val) is .Some(v) { Fmt.parse(v) } else { Fmt.Missing } }
+    let text = d.find(node, t.lvl_text)
+    if text != none { l.text = text }
+    if start_override >= 0 && start_override <= MAX_START {
+        l.start = start_override
+    } else {
+        let start = d.find(node, t.start)
+        if start != none {
+            let v = parse_int(d.attr(start, t.val) ?? "")
+            // Upstream takes any number here.
+            if v != NO { l.start = v }
+        }
+    }
+    l
+}
+
+/// The pattern of a level, such as `%1.%2`.
+fn Numbering.text_of(n: Numbering, t: Tags, l: Level) -> [u8] {
+    if l.text != NONE { return n.dom.attr(l.text, t.val) ?? "" }
+    ""
+}
+
+fn get_counter(c: [Counter], ilvl: i64) -> Option<i64> {
+    for x in c { if x.ilvl == ilvl { return .Some(x.n) } }
+    .None
+}
+
+fn set_counter(mut c: Vec<Counter>, ilvl: i64, n: i64) {
+    for i in 0..c.len() {
+        if c[i].ilvl == ilvl {
+            c[i].n = n
+            return
+        }
+    }
+    c.push(Counter { ilvl, n })
+}

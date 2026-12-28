@@ -1,0 +1,372 @@
+/// The text of a paragraph: its runs with their formatting and links, and the way upstream merges them.
+namespace docling.docx
+
+/// A piece of `Para.buf` with one formatting. `fmt` is 0 for "no formatting object".
+@derive(Copy)
+struct Seg {
+    from: u32
+    to: u32
+    fmt: u8 = 0
+    href: docling.doc.Span = docling.doc.NO_SPAN
+}
+
+/// Working space for one paragraph, reused for all of them.
+struct Para {
+    buf: std.bytes.Bytes
+    /// The text of the paragraph is `buf[0..len]`; text that the converter makes up comes after it.
+    len: u64
+    runs: Vec<Seg>
+    /// Neighbouring runs with the same formatting merged, and the ends trimmed.
+    parts: Vec<Seg>
+    /// The text with equations written as `<eq>...</eq>`, if there are any.
+    math: std.bytes.Bytes
+    /// Where the equations are in `math`: start, end, start, end.
+    eqs: Vec<u32>
+}
+
+fn Para.new() -> Para {
+    Para { buf: std.bytes.Bytes.new(), len: 0, runs: [], parts: [], math: std.bytes.Bytes.new(), eqs: [] }
+}
+
+fn Para.clear(mut p: Para) {
+    p.buf.clear()
+    p.len = 0
+    p.runs.clear()
+    p.parts.clear()
+    p.math.clear()
+    p.eqs.clear()
+}
+
+fn Para.seg(p: Para, s: Seg) -> [u8] { p.buf.view_range(s.from.to_u64(), s.to.to_u64()) }
+
+/// The text of the paragraph, with its equations.
+fn Para.text(p: Para) -> [u8] {
+    if p.eqs.len() > 0 { return p.math.view_of() }
+    p.buf.view_range(0, p.len)
+}
+
+/// What applies to all runs of a paragraph.
+@derive(Copy)
+struct Around {
+    /// Index into `Styles.items`, or `NONE`.
+    style: u32
+    /// The paragraph mark is bold, which upstream takes for bold text.
+    mark_bold: bool
+    style_bold: bool
+    style_vanish: u8
+    /// Hidden runs are kept.
+    show_all: bool
+}
+
+/// The formatting bits of a run.
+fn run_format(d: docling.xml.Dom, t: Tags, r: u32, bold_around: bool) -> u8 {
+    let bits: u8 = docling.doc.PLAIN
+    let seen: u8 = 0
+    let bold = bold_around
+    let rpr = d.child(r, t.rpr)
+    if rpr != docling.xml.NONE {
+        let end = d.end(rpr)
+        let k = rpr + 1
+        while k < end {
+            let n = d.name(k)
+            if n == t.i {
+                if seen & docling.doc.ITALIC == 0 && is_on(d.attr(k, t.val)) { bits |= docling.doc.ITALIC }
+                seen |= docling.doc.ITALIC
+            } else if n == t.strike {
+                if seen & docling.doc.STRIKE == 0 && is_on(d.attr(k, t.val)) { bits |= docling.doc.STRIKE }
+                seen |= docling.doc.STRIKE
+            } else if n == t.u {
+                let v = d.attr(k, t.val) ?? "none"
+                if seen & docling.doc.UNDERLINE == 0 && !std.bytes.eq(v, "none") { bits |= docling.doc.UNDERLINE }
+                seen |= docling.doc.UNDERLINE
+            } else if n == t.vert_align {
+                let v = d.attr(k, t.val) ?? ""
+                if std.bytes.eq(v, "subscript") { bits |= docling.doc.SUB }
+                if std.bytes.eq(v, "superscript") { bits |= docling.doc.SUPER }
+            }
+            k = d.end(k)
+        }
+        if !bold {
+            // Upstream looks for any `w:b` in the run, also inside tracked changes and text boxes.
+            for b in rpr + 1..d.end(r) {
+                if d.name(b) == t.b && counts_as_bold(d, t, b) { bold = true }
+            }
+        }
+    } else if !bold {
+        let b = d.find(r, t.b)
+        while b != docling.xml.NONE {
+            if counts_as_bold(d, t, b) { bold = true; break }
+            b = d.find_from(b + 1, d.end(r), t.b)
+        }
+    }
+    if bold { bits |= docling.doc.BOLD }
+    bits
+}
+
+/// Anything but `0` and `false` counts for upstream, even `off`.
+priv fn counts_as_bold(d: docling.xml.Dom, t: Tags, b: u32) -> bool {
+    let v = d.attr(b, t.val) ?? return true
+    !(std.bytes.eq(v, "0") || std.bytes.eq(v, "false"))
+}
+
+/// Whether the paragraph mark has a `w:b` (`w:pPr/w:rPr/w:b`).
+fn mark_is_bold(d: docling.xml.Dom, t: Tags, p: u32) -> bool {
+    let ppr = d.child(p, t.ppr)
+    if ppr == docling.xml.NONE { return false }
+    let rpr = d.child(ppr, t.rpr)
+    if rpr == docling.xml.NONE { return false }
+    let b = d.child(rpr, t.b)
+    while b != docling.xml.NONE {
+        if counts_as_bold(d, t, b) { return true }
+        b = d.next_named(b, t.b)
+    }
+    false
+}
+
+/// Whether a run is hidden. `around` is the setting of the paragraph style.
+fn run_hidden(d: docling.xml.Dom, t: Tags, s: Styles, r: u32, around: u8) -> bool {
+    let rpr = d.child(r, t.rpr)
+    let id: Option<[u8]> = .None
+    if rpr != docling.xml.NONE {
+        let v = d.child(rpr, t.vanish)
+        if v != docling.xml.NONE { return is_on(d.attr(v, t.val)) }
+        id = d.child_attr(rpr, t.rstyle, t.val)
+    }
+    let style = s.pick(id, CHARACTER)
+    if style != NONE && s.items[style.to_u64()].vanish != UNSET { return s.items[style.to_u64()].vanish == ON }
+    around == ON
+}
+
+/// Append the text of a run. `symbols` adds what python-docx leaves out: `w:sym` and the characters of
+/// the Symbol font.
+fn push_run(mut out: std.bytes.Bytes, d: docling.xml.Dom, t: Tags, r: u32, symbols: bool) {
+    let end = d.end(r)
+    let k = r + 1
+    let symbol_font = false
+    while k < end {
+        let n = d.name(k)
+        if n == t.t {
+            for x in k + 1..d.end(k) {
+                if !d.is_text(x) || d.parent(x) != k { continue }
+                if symbol_font { push_symbols(mut out, d.text(x)) } else { out.push_bytes(d.text(x)) }
+            }
+        } else if n == t.rpr {
+            if symbols && d.child_attr(k, t.fonts, t.ascii) is .Some(f) { symbol_font = is_symbol_font(f) }
+        } else if n == t.tab || n == t.ptab {
+            out.push_byte('\t')
+        } else if n == t.cr {
+            out.push_byte('\n')
+        } else if n == t.no_break_hyphen {
+            out.push_byte('-')
+        } else if n == t.br {
+            let kind = d.attr(k, t.kind) ?? "textWrapping"
+            if std.bytes.eq(kind, "textWrapping") { out.push_byte('\n') }
+        } else if n == t.sym && symbols {
+            let code = parse_hex(d.attr(k, t.char_attr) ?? "")
+            if code != 0 {
+                if is_symbol_font(d.attr(k, t.font) ?? "") { code = symbol(code) }
+                let _ = out.push_scalar(code)
+            }
+        }
+        k = d.end(k)
+    }
+}
+
+priv fn is_symbol_font(name: [u8]) -> bool { lower_eq(docling.text.strip(name), "symbol") }
+
+priv fn push_symbols(mut out: std.bytes.Bytes, s: [u8]) {
+    let i: u64 = 0
+    while i < s.len() {
+        let _ = out.push_scalar(symbol(docling.text.char_at(s, i)))
+        i += docling.text.char_len(s, i)
+    }
+}
+
+/// A hexadecimal code point, or 0.
+priv fn parse_hex(s: [u8]) -> u32 {
+    let t = docling.text.strip(s)
+    if t.len() == 0 || t.len() > 6 { return 0 }
+    let n: u32 = 0
+    for c in t {
+        let v = if c >= '0' && c <= '9' { c - '0' } else if (c | 32) >= 'a' && (c | 32) <= 'f' { (c | 32) - 'a' + 10 } else { return 0 }
+        n = n * 16 + v.to_u32()
+    }
+    if n >= 0x11_0000 || (n >= 0xD800 && n < 0xE000) { 0 } else { n }
+}
+
+/// `paragraph.text` of python-docx: the direct runs, and the runs of direct links.
+fn push_plain(mut out: std.bytes.Bytes, d: docling.xml.Dom, t: Tags, p: u32) {
+    let end = d.end(p)
+    let k = p + 1
+    while k < end {
+        let n = d.name(k)
+        if n == t.r {
+            push_run(mut out, d, t, k, false)
+        } else if n == t.hyperlink {
+            let r = d.child(k, t.r)
+            while r != docling.xml.NONE {
+                push_run(mut out, d, t, r, false)
+                r = d.next_named(r, t.r)
+            }
+        }
+        k = d.end(k)
+    }
+}
+
+/// Elements that upstream looks through for runs.
+@inline
+priv fn is_wrapper(t: Tags, n: u32) -> bool { n == t.ins || n == t.smart_tag || n == t.custom_xml || n == t.fld_simple }
+
+/// Read the runs of paragraph `p` into `w`. Formatting and links are left out unless `full` is set.
+fn Conv.read_runs(mut c: Conv, mut w: Para, x: Part, p: u32, a: Around, full: bool) {
+    let d = x.dom
+    let bold = a.mark_bold || a.style_bold
+    let end = d.end(p)
+    let k = p + 1
+    while k < end {
+        let n = d.name(k)
+        // Go into a wrapper instead of over it. Everything inside it has a higher number, so a flat walk
+        // visits the same nodes in the same order as a recursive one.
+        if is_wrapper(c.t, n) { k += 1; continue }
+        let from = w.buf.len().to_u32()
+        if n == c.t.r {
+            if a.show_all || !run_hidden(d, c.t, c.styles, k, a.style_vanish) {
+                push_run(mut w.buf, d, c.t, k, true)
+                let fmt = if full { run_format(d, c.t, k, bold) } else { 0u8 }
+                w.runs.push(Seg { from, to: w.buf.len().to_u32(), fmt })
+            }
+        } else if n == c.t.sdt {
+            c.read_control(mut w, d, k, a, full)
+        } else if n == c.t.hyperlink {
+            c.read_link(mut w, x, k, a, full)
+        }
+        k = d.end(k)
+    }
+    w.len = w.buf.len()
+}
+
+/// An inline content control: only its `w:t` text counts.
+priv fn Conv.read_control(mut c: Conv, mut w: Para, d: docling.xml.Dom, node: u32, a: Around, full: bool) {
+    let from = w.buf.len().to_u32()
+    let first = NONE
+    let content = d.find(node, c.t.sdt_content)
+    if content == docling.xml.NONE { return }
+    for r in content + 1..d.end(node) {
+        if d.name(r) != c.t.r || !(a.show_all || !run_hidden(d, c.t, c.styles, r, a.style_vanish)) { continue }
+        if !d.inside(r, c.t.sdt_content) { continue }
+        if first == NONE { first = r }
+        let k = d.child(r, c.t.t)
+        while k != docling.xml.NONE {
+            let text = d.first(k)
+            while text != docling.xml.NONE {
+                w.buf.push_bytes(d.text(text))
+                text = d.next(text)
+            }
+            k = d.next_named(k, c.t.t)
+        }
+    }
+    if w.buf.len().to_u32() == from { return }
+    let fmt = if full { run_format(d, c.t, first, a.mark_bold || a.style_bold) } else { 0u8 }
+    w.runs.push(Seg { from, to: w.buf.len().to_u32(), fmt })
+}
+
+priv fn Conv.read_link(mut c: Conv, mut w: Para, x: Part, node: u32, a: Around, full: bool) {
+    let d = x.dom
+    let from = w.buf.len().to_u32()
+    let first = NONE
+    let any = false
+    let end = d.end(node)
+    let k = node + 1
+    while k < end {
+        let n = d.name(k)
+        if is_wrapper(c.t, n) { k += 1; continue }
+        if n == c.t.r {
+            any = true
+            if a.show_all || !run_hidden(d, c.t, c.styles, k, a.style_vanish) {
+                if first == NONE { first = k }
+                push_run(mut w.buf, d, c.t, k, true)
+            }
+        }
+        k = d.end(k)
+    }
+    if any && first == NONE { return }
+    let s = Seg { from, to: w.buf.len().to_u32() }
+    if full {
+        if first != NONE { s.fmt = run_format(d, c.t, first, a.mark_bold || a.style_bold) }
+        s.href = c.link_target(x, node)
+    }
+    w.runs.push(s)
+}
+
+/// The normalized target of a `w:hyperlink`, or `NO_SPAN`.
+priv fn Conv.link_target(mut c: Conv, x: Part, node: u32) -> docling.doc.Span {
+    let id = x.dom.attr(node, c.t.rid) ?? return docling.doc.NO_SPAN
+    let at = x.rels.find(id)
+    if at == 0 { return docling.doc.NO_SPAN }
+    // Upstream removes relationships that only name a place in the document.
+    if x.rels.items[at].target.starts_with("#") { return docling.doc.NO_SPAN }
+    let address = std.bytes.Bytes.new()
+    address.push_str(x.rels.items[at].target)
+    let anchor = x.dom.attr(node, c.t.anchor) ?? ""
+    if address.len() > 0 && anchor.len() > 0 {
+        address.push_byte('#')
+        address.push_bytes(anchor)
+    }
+    let off = c.doc.pool.len()
+    if !docling.url.hyperlink(mut c.doc.pool, address) { return docling.doc.NO_SPAN }
+    docling.doc.Span { off: off.to_u32(), len: (c.doc.pool.len() - off).to_u32() }
+}
+
+/// Fill `parts` from `runs`.
+fn Para.merge(mut p: Para) {
+    p.parts.clear()
+    if docling.text.strip_start(p.buf.view_range(0, p.len)) == p.len {
+        p.parts.push(Seg { from: 0, to: 0 })
+        return
+    }
+    let open = Seg { from: 0, to: 0 }
+    for r in p.runs {
+        let link = r.href.is_some()
+        let blank = docling.text.strip_start(p.buf.view_range(r.from.to_u64(), r.to.to_u64())) == (r.to - r.from).to_u64()
+        if link || (!blank && r.fmt != open.fmt) {
+            if open.to > open.from { p.parts.push(open) }
+            if link {
+                p.parts.push(r)
+                open = Seg { from: r.to, to: r.to, fmt: open.fmt }
+                continue
+            }
+            open = Seg { from: r.from, to: r.from, fmt: r.fmt }
+        }
+        open.to = r.to
+    }
+    if open.to > open.from { p.parts.push(open) }
+    p.trim()
+}
+
+/// Strip the text at both ends and drop empty parts.
+fn Para.trim(mut p: Para) {
+    let n = p.parts.len()
+    let start: u64 = 0
+    while start < n {
+        let s = p.parts[start]
+        s.from += docling.text.strip_start(p.seg(s)).to_u32()
+        if s.from < s.to { p.parts[start] = s; break }
+        start += 1
+    }
+    let end = n
+    while end > start {
+        let s = p.parts[end - 1]
+        s.to = s.from + docling.text.strip_end(p.seg(s)).to_u32()
+        if s.from < s.to { p.parts[end - 1] = s; break }
+        end -= 1
+    }
+    let kept: u64 = 0
+    for i in start..end {
+        let s = p.parts[i]
+        if s.to > s.from {
+            p.parts[kept] = s
+            kept += 1
+        }
+    }
+    p.parts.truncate(kept)
+}

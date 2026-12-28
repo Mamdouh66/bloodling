@@ -1,0 +1,65 @@
+/// The limit on the size of an output.
+namespace docling.markdown
+
+/// A table of `rows` by `cols` cells under one header cell with a long text.
+priv fn wide(rows: u32, cols: u32, len: u64) -> docling.doc.Doc fails { docling.Error } {
+    let html = std.bytes.Bytes.new()
+    html.push_str("<table><tr><th colspan=\"$cols\">")
+    for _ in 0..len { html.push_byte('x') }
+    html.push_str("</th></tr>")
+    for _ in 0..rows {
+        html.push_str("<tr>")
+        for _ in 0..cols { html.push_str("<td>1</td>") }
+        html.push_str("</tr>")
+    }
+    html.push_str("</table>")
+    docling.html.convert(html, docling.Info { filename: "a.html", dir: "" })?
+}
+
+test "outputs over the limit are errors" {
+    let d = wide(20, 20, 2000)?
+    let short: u64 = 100_000
+    for chunk in [false, true] {
+        match try write(d, Options { chunk, max_bytes: short }) {
+            .Ok(_) => assert false,
+            .Err(e) => assert e is .TooLarge,
+        }
+        assert write(d, Options { chunk })?.len() > short
+    }
+    match try docling.webpage.write(d, docling.webpage.Options { max_bytes: 100 }) {
+        .Ok(_) => assert false,
+        .Err(e) => assert e is .TooLarge,
+    }
+    match try docling.chunk.split_within(d, short) {
+        .Ok(_) => assert false,
+        .Err(e) => assert e is .TooLarge,
+    }
+    match try docling.json.write(d, docling.json.Options { max_bytes: short }) {
+        .Ok(_) => assert false,
+        .Err(e) => assert e is .TooLarge,
+    }
+}
+
+test "streamed JSON is the same JSON" {
+    let d = wide(60, 60, 200)?
+    let all = std.bytes.Bytes.new()
+    let pieces: u64 = 0
+    let done = docling.json.stream(d, docling.json.Options { ascii: true }, |piece| {
+        all.push_bytes(piece)
+        pieces += 1
+        true
+    })?
+    assert done
+    assert pieces > 1
+    assert std.bytes.eq(all, docling.json.write(d, docling.json.Options { ascii: true })?)
+    // The receiver can stop it.
+    assert !docling.json.stream(d, docling.json.Options {}, |_piece| false)?
+}
+
+test "a carriage return in a cell starts a new row, and DEL is escaped in ASCII JSON" {
+    let html = b"<table><tr><th>h</th><th>i</th></tr><tr><td>a&#13;b</td><td>c</td></tr><tr><td>d</td><td>e&#13;&#13;f\x7F</td></tr></table><p>x\x7Fy</p>"
+    let d = docling.html.convert(html.to_vec(), docling.Info { filename: "a.html", dir: "" })?
+    assert write(d, Options {})?.view_of() == b"| h   | i   |\n|-----|-----|\n| a   | c   |\n| b   |     |\n| d   | e   |\n|     |     |\n|     | f\x7F  |\n\nx\x7Fy"
+    let json = docling.json.write(d, docling.json.Options { ascii: true })?
+    assert docling.text.find(json.view_of(), 0, "\"x\\u007fy\"") < json.len()
+}

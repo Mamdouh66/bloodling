@@ -1,0 +1,336 @@
+/// Outlook `.msg` files. Upstream reads them with python-oxmsg, writes them as an email and parses that. The parts of the
+/// message that end up in the document go straight into `ParsedEmail` here.
+namespace docling.email
+
+/// The properties of a message, a recipient or an attachment.
+priv struct Props {
+    /// Sorted by number: number, type and value.
+    items: Vec<Prop>
+    /// The entries of the storage, for values that have a stream of their own.
+    kids: Vec<u32>
+    strings: u32
+    body: u32
+}
+
+@derive(Copy)
+priv struct Prop {
+    id: u32
+    kind: u32
+    value: u64
+}
+
+/// A text property: not there, not readable, or its text.
+priv enum Text {
+    Missing
+    Broken
+    Is { text: std.bytes.Bytes }
+}
+
+priv const LATIN9: u32 = 28605
+
+priv fn load_props(mut c: Compound, data: [u8], storage: u32, header: u64) -> Option<Props> fails { docling.Error } {
+    let kids = c.kids(storage)
+    let stream = find_entry(c, kids, "__properties_version1.0") ?? return .None
+    let raw = c.stream(data, stream)?
+    let s = raw.view_of()
+    let p = Props { items: [], kids, strings: 0, body: 0 }
+    let i = header
+    while i + 16 <= s.len() {
+        let id = le16(s, i + 2)
+        let value = le32(s, i + 8).to_u64() | (le32(s, i + 12).to_u64() << 32)
+        if id == 0x3FFD && p.strings == 0 { p.strings = le32(s, i + 8) }
+        if id == 0x3FDE && p.body == 0 { p.body = le32(s, i + 8) }
+        p.items.push(Prop { id, kind: le16(s, i), value })
+        i += 16
+    }
+    if p.strings == 0 { p.strings = LATIN9 }
+    if p.body == 0 { p.body = p.strings }
+    .Some(p)
+}
+
+priv fn find_entry(c: Compound, kids: [u32], name: [u8]) -> Option<u32> {
+    for k in kids { if c.entries[k.to_u64()].kind == 2 && c.entries[k.to_u64()].name.view_of() == name { return .Some(k) } }
+    .None
+}
+
+/// The last value of a property that is a number.
+priv fn Props.number(p: Props, id: u32) -> Option<Prop> {
+    let found: Option<Prop> = .None
+    for x in p.items.view_of() { if x.id == id { found = .Some(x) } }
+    found
+}
+
+/// The stream of a property.
+priv fn Props.bytes(p: Props, mut c: Compound, data: [u8], id: u32, kind: u32) -> Option<std.bytes.Bytes> fails { docling.Error } {
+    let name = std.bytes.Bytes.new()
+    name.push_str("__substg1.0_")
+    name.push_hex(id.to_u64(), 4, .Upper)
+    name.push_hex(kind.to_u64(), 4, .Upper)
+    let entry = find_entry(c, p.kids, name.view_of()) ?? return .None
+    .Some(c.stream(data, entry)?)
+}
+
+priv fn Props.text(p: Props, mut c: Compound, data: [u8], id: u32) -> Text fails { docling.Error } {
+    for x in p.items.view_of() {
+        if x.id != id || (x.kind != 0x1F && x.kind != 0x1E) { continue }
+        let .Some(raw) = p.bytes(mut c, data, id, x.kind)? else { return .Broken }
+        let charset: [u8] = if x.kind == 0x1F { "utf-16-le" } else { codepage(if id == 0x1000 { p.body } else { p.strings }) }
+        let .Some(text) = docling.html.decode_charset(raw.view_of(), charset, false) else { return .Broken }
+        return .Is { text: without_zeros(text.view_of()) }
+    }
+    .Missing
+}
+
+/// The text of a property, or nothing.
+priv fn Props.plain(p: Props, mut c: Compound, data: [u8], id: u32) -> std.bytes.Bytes fails { docling.Error } {
+    match p.text(mut c, data, id)? {
+        .Is { text } => text,
+        _ => std.bytes.Bytes.new(),
+    }
+}
+
+priv fn without_zeros(s: [u8]) -> std.bytes.Bytes {
+    let n = s.len()
+    while n > 0 && s[n - 1] == 0 { n -= 1 }
+    make_bytes(s[0..n])
+}
+
+/// Python's name for a Windows code page, as python-oxmsg has it. Some of these names mean nothing to Python.
+priv fn codepage(n: u32) -> [u8] {
+    match n {
+        437 => "cp437",
+        708 => "asmo-708",
+        850 => "cp850",
+        852 => "cp852",
+        855 => "cp855",
+        858 => "cp858",
+        862 => "cp862",
+        866 => "cp866",
+        932 => "shift_jis",
+        936 => "gb2312",
+        949 => "ks_c_5601-1987",
+        1200 => "utf-16-le",
+        1201 => "utf-16-be",
+        1250 => "cp1250",
+        1251 => "cp1251",
+        1252 => "cp1252",
+        1253 => "cp1253",
+        1254 => "cp1254",
+        1255 => "cp1255",
+        1256 => "cp1256",
+        1257 => "cp1257",
+        1258 => "cp1258",
+        10000 => "macintosh",
+        20127 => "us-ascii",
+        20866 => "koi8-r",
+        21866 => "koi8-u",
+        20932 | 51932 => "euc-jp",
+        28591 => "iso-8859-1",
+        28592 => "iso-8859-2",
+        28593 => "iso-8859-3",
+        28594 => "iso-8859-4",
+        28595 => "iso-8859-5",
+        28596 => "iso-8859-6",
+        28597 => "iso-8859-7",
+        28598 => "iso-8859-8",
+        28599 => "iso-8859-9",
+        28603 => "iso-8859-13",
+        28605 => "iso-8859-15",
+        50220 | 50221 | 50222 => "iso-2022-jp",
+        51936 => "euc-cn",
+        51949 => "euc-kr",
+        54936 => "gb18030",
+        65001 => "utf-8",
+        _ => "",
+    }
+}
+
+/// Read an Outlook message. The second value is the name to show if the sender has no address.
+priv fn parse_msg(data: [u8]) -> (ParsedEmail, std.bytes.Bytes) fails { docling.Error } {
+    let c = open_compound(data)?
+    let .Some(p) = load_props(mut c, data, 0, 32)? else { fail docling.Error.Malformed { what: "this Outlook message has no properties" } }
+    let mail = ParsedEmail {
+        subject: std.bytes.Bytes.new()
+        from: []
+        to: []
+        cc: []
+        date: .None
+        text_plain: []
+        text_html: []
+        text_not_managed: []
+        calendar_raws: []
+        attachments: []
+    }
+    let subject = p.plain(mut c, data, 0x37)?
+    mail.subject = decode_header_text(header_safe(subject.view_of()).view_of())
+
+    let (sender, name) = msg_sender(p, mut c, data)?
+    mail.from = parse_addresses(header_safe(sender.view_of()).view_of())
+
+    let to = std.bytes.Bytes.new()
+    let cc = std.bytes.Bytes.new()
+    for k in p.kids.view_of() {
+        let e = k.to_u64()
+        if c.entries[e].kind != 1 { continue }
+        let recipient = c.entries[e].name.view_of().starts_with("__recip_version1.0_#")
+        if recipient {
+            let .Some(r) = load_props(mut c, data, k, 8)? else { continue }
+            add_recipient(r, mut c, data, mut to, mut cc)?
+        } else if c.entries[e].name.view_of().starts_with("__attach_version1.0_#") {
+            let .Some(a) = load_props(mut c, data, k, 8)? else { continue }
+            let kind = a.plain(mut c, data, 0x370E)?
+            if kind.len() == 0 { kind.push_str("application/octet-stream") }
+            mail.attachments.push(AttachmentMeta { filename: a.plain(mut c, data, 0x3707)?, content_type: ascii_lower_bytes(kind.view_of()) })
+        }
+    }
+    mail.to = parse_addresses(header_safe(to.view_of()).view_of())
+    mail.cc = parse_addresses(header_safe(cc.view_of()).view_of())
+
+    if p.number(0x39) is .Some(sent) && sent.kind == 0x40 {
+        let seconds = (sent.value / 10_000_000).to_i64() - 11_644_473_600
+        // mail-parser does not take years before 1900.
+        if seconds >= -2_208_988_800 { mail.date = utc_text(seconds) }
+    }
+
+    let body = std.bytes.Bytes.new()
+    match p.text(mut c, data, 0x1000)? {
+        .Is { text } => body = text,
+        .Missing => {},
+        .Broken => {
+            // python-oxmsg took the wrong character set. Upstream then tries the one of the message.
+            let page: Option<Prop> = if p.number(0x3FFD) is .Some(x) { .Some(x) } else { p.number(0x3FDE) }
+            if page is .Some(found) && p.bytes(mut c, data, 0x1000, 0x1E)? is .Some(raw) {
+                let n = (found.value & 0xFFFF_FFFF).to_u32()
+                let set: [u8] = if n == 950 { "cp950" } else { codepage(n) }
+                if docling.html.decode_charset(raw.view_of(), set, true) is .Some(text) { body = without_zeros(text.view_of()) }
+            }
+        },
+    }
+    if body.len() > 0 { mail.text_plain.push(PlainPart { text: with_newline(body.view_of()), flowed: false, delsp: false }) }
+
+    let html = std.bytes.Bytes.new()
+    let binary = false
+    for x in p.items.view_of() { if x.id == 0x1013 && x.kind == 0x102 { binary = true } }
+    if binary && p.bytes(mut c, data, 0x1013, 0x102)? is .Some(raw) && raw.len() > 0 {
+        if docling.html.decode_charset(raw.view_of(), codepage(p.body), false) is .Some(text) { html = without_zeros(text.view_of()) }
+    } else {
+        html = p.plain(mut c, data, 0x1013)?
+    }
+    if html.len() > 0 { mail.text_html.push(with_newline(html.view_of())) }
+    (mail, name)
+}
+
+/// Python's email package ends a text with a line feed and writes every line break as one.
+priv fn with_newline(s: [u8]) -> std.bytes.Bytes {
+    let out = normalize_line_endings(s)
+    if out.len() == 0 || out.view_of()[out.len() - 1] != '\n' { out.push_byte('\n') }
+    out
+}
+
+priv fn add_recipient(r: Props, mut c: Compound, data: [u8], mut to: std.bytes.Bytes, mut cc: std.bytes.Bytes) fails { docling.Error } {
+    let name = std.bytes.Bytes.new()
+    match r.text(mut c, data, 0x3001)? {
+        .Is { text } => name = text,
+        .Missing => {},
+        .Broken => return (),
+    }
+    let addr = std.bytes.Bytes.new()
+    for id in [0x39FEu32, 0x3003] {
+        if addr.len() > 0 { break }
+        match r.text(mut c, data, id)? {
+            .Is { text } => addr = text,
+            .Missing => {},
+            .Broken => return (),
+        }
+    }
+    if !std.bytes.is_ascii(addr.view_of()) { fail docling.Error.Malformed { what: "the address of a recipient" } }
+    if name.len() == 0 && addr.len() == 0 { return () }
+    let kind: u64 = match r.number(0x0C15) {
+        .Some(x) => x.value & 0xFFFF_FFFF,
+        .None => 1,
+    }
+    if kind == 3 { return () }
+    let line = std.bytes.Bytes.new()
+    if name.len() > 0 {
+        // Python's `formataddr`. What is not ASCII it encodes, which comes back as the same text.
+        let ascii = std.bytes.is_ascii(name.view_of())
+        let special = !ascii
+        for b in name.view_of() { if b == '.' || is_phrase_end(b) && !is_ascii_ws(b) || b == '\\' { special = true } }
+        if special { line.push_byte('"') }
+        for b in name.view_of() {
+            if b == '\\' || b == '"' { line.push_byte('\\') }
+            line.push_byte(b)
+        }
+        if special { line.push_byte('"') }
+        line.push_str(" <")
+        line.push_bytes(addr.view_of())
+        line.push_byte('>')
+    } else {
+        line.push_bytes(addr.view_of())
+    }
+    if kind == 2 {
+        if cc.len() > 0 { cc.push_str(", ") }
+        cc.push_bytes(line.view_of())
+    } else {
+        if to.len() > 0 { to.push_str(", ") }
+        to.push_bytes(line.view_of())
+    }
+}
+
+/// The value of the From header, and the name to show if that gives no address (`_msg_sender_header`).
+priv fn msg_sender(p: Props, mut c: Compound, data: [u8]) -> (std.bytes.Bytes, std.bytes.Bytes) fails { docling.Error } {
+    let none = std.bytes.Bytes.new()
+    let sender = std.bytes.Bytes.new()
+    match p.text(mut c, data, 0x7D)? {
+        .Is { text } => {
+            let (headers, _) = parse_headers(text.view_of())
+            sender.push_bytes(get_first_header(headers, "from") ?? b"")
+        },
+        .Missing => {},
+        .Broken => return (sender, none),
+    }
+    if sender.len() == 0 {
+        let name = p.plain(mut c, data, 0x0C1A)?
+        let addr = p.plain(mut c, data, 0x0C1F)?
+        if addr.len() == 0 { addr = p.plain(mut c, data, 0x5D01)? }
+        if addr.len() > 0 {
+            let shown = py_strip(name.view_of())
+            if shown.len() > 0 {
+                sender.push_byte('"')
+                sender.push_bytes(shown)
+                sender.push_str("\" ")
+            }
+            sender.push_byte('<')
+            sender.push_bytes(addr.view_of())
+            sender.push_byte('>')
+        } else {
+            sender = p.plain(mut c, data, 0x42)?
+        }
+    }
+    if sender.len() == 0 { return (sender, none) }
+    let recorded = p.plain(mut c, data, 0x0C1A)?
+    let smtp = p.plain(mut c, data, 0x5D01)?
+    let s = sender.view_of()
+    let name = std.bytes.Bytes.new()
+    if s.find_byte(0, s.len(), '<') == s.len() && s.find_byte(0, s.len(), '@') == s.len() {
+        let quoted = s.len() > 1 && s[0] == '"' && s[s.len() - 1] == '"'
+        name = if quoted { phrase_name(s) } else { make_bytes(s) }
+    } else {
+        let found = strict_addresses(s)
+        if found.len() != 1 || found[0].addr.view_of().find_byte(0, found[0].addr.len(), '@') < found[0].addr.len() { return (sender, none) }
+        name = if recorded.len() > 0 { make_bytes(recorded.view_of()) } else { make_bytes(found[0].name.view_of()) }
+    }
+    if name.len() == 0 { name = make_bytes(recorded.view_of()) }
+    let shown = quote_display_name(header_safe(name.view_of()).view_of())
+    if smtp.view_of().find_byte(0, smtp.len(), '@') < smtp.len() {
+        let line = std.bytes.Bytes.new()
+        let addr = header_safe(smtp.view_of())
+        if shown.len() == 0 { return (addr, none) }
+        line.push_bytes(shown.view_of())
+        line.push_str(" <")
+        line.push_bytes(addr.view_of())
+        line.push_byte('>')
+        return (line, none)
+    }
+    (make_bytes(shown.view_of()), shown)
+}

@@ -1,0 +1,201 @@
+/// A read-only XML tree in document order.
+///
+/// Nodes are numbered in the order they start, so the first child of `i` is `i + 1`, and the whole
+/// subtree of `i` is the range `i .. end(i)`. Walking all descendants is a loop over that range. Text
+/// nodes have the name `TEXT`. Comments and processing instructions split text; they are
+/// left out unless `Options.markup` asks for them.
+namespace docling.xml
+
+/// "No node".
+pub const NONE: u32 = 0xFFFF_FFFF
+
+/// The text is in `Dom.pool`, not in the source.
+const POOLED: u32 = 0x8000_0000
+
+@derive(Copy)
+struct Node {
+    name: u32
+    parent: u32
+    /// The id after the last descendant.
+    end: u32
+    /// Text: where it starts. Element: its first attribute.
+    at: u32
+    /// Text: how long it is. Element: how many attributes it has.
+    len: u32
+}
+
+@derive(Copy)
+pub struct Attr {
+    pub name: u32
+    at: u32
+    len: u32
+}
+
+pub struct Dom {
+    src: Vec<u8>
+    pool: std.bytes.Bytes
+    nodes: Vec<Node>
+    attrs: Vec<Attr>
+    /// Source ranges of the comments inside the root element: start, end, start, end.
+    comments: Vec<u32>
+}
+
+/// A tree without any node, to stand for a part that a document does not have.
+pub fn Dom.none() -> Dom { Dom { src: [], pool: std.bytes.Bytes.new(), nodes: [], attrs: [], comments: [] } }
+
+/// How many comments the root element has.
+pub fn Dom.comment_count(d: Dom) -> u64 { d.comments.len() / 2 }
+
+/// The text of comment `i`, in document order.
+pub fn Dom.comment(d: Dom, i: u64) -> [u8] { d.src[d.comments[i * 2].to_u64()..d.comments[i * 2 + 1].to_u64()] }
+
+/// The root element is node 0.
+pub const ROOT: u32 = 0
+
+/// How many nodes there are.
+pub fn Dom.len(d: Dom) -> u32 { d.nodes.len().to_u32() }
+
+@inline
+pub fn Dom.name(d: Dom, i: u32) -> u32 { d.nodes[i.to_u64()].name }
+
+@inline
+pub fn Dom.is_text(d: Dom, i: u32) -> bool { d.nodes[i.to_u64()].name == TEXT }
+
+@inline
+pub fn Dom.parent(d: Dom, i: u32) -> u32 { d.nodes[i.to_u64()].parent }
+
+/// The id after the last descendant of `i`.
+@inline
+pub fn Dom.end(d: Dom, i: u32) -> u32 { d.nodes[i.to_u64()].end }
+
+/// The first child, which may be a text node, or `NONE`.
+@inline
+pub fn Dom.first(d: Dom, i: u32) -> u32 {
+    if d.nodes[i.to_u64()].end > i + 1 { i + 1 } else { NONE }
+}
+
+/// The next sibling, which may be a text node, or `NONE`.
+@inline
+pub fn Dom.next(d: Dom, i: u32) -> u32 {
+    let n = d.nodes[i.to_u64()]
+    if n.parent != NONE && n.end < d.nodes[n.parent.to_u64()].end { n.end } else { NONE }
+}
+
+/// The first child element with this name, or `NONE`.
+pub fn Dom.child(d: Dom, i: u32, name: u32) -> u32 {
+    let end = d.end(i)
+    let c = i + 1
+    while c < end {
+        let n = d.nodes[c.to_u64()]
+        if n.name == name { return c }
+        c = n.end
+    }
+    NONE
+}
+
+/// The next sibling element with this name, or `NONE`.
+pub fn Dom.next_named(d: Dom, i: u32, name: u32) -> u32 {
+    let p = d.parent(i)
+    if p == NONE { return NONE }
+    let end = d.end(p)
+    let c = d.end(i)
+    while c < end {
+        let n = d.nodes[c.to_u64()]
+        if n.name == name { return c }
+        c = n.end
+    }
+    NONE
+}
+
+/// The first element with this name below `i`, or `NONE`.
+pub fn Dom.find(d: Dom, i: u32, name: u32) -> u32 { d.find_from(i + 1, d.end(i), name) }
+
+/// The first element with this name in the id range `from .. end`, or `NONE`. To visit every match,
+/// go on from the match plus one.
+pub fn Dom.find_from(d: Dom, from: u32, end: u32, name: u32) -> u32 {
+    let c = from
+    while c < end {
+        if d.nodes[c.to_u64()].name == name { return c }
+        c += 1
+    }
+    NONE
+}
+
+/// Whether `i` has an ancestor with this name.
+pub fn Dom.inside(d: Dom, i: u32, name: u32) -> bool {
+    let p = d.parent(i)
+    while p != NONE {
+        let n = d.nodes[p.to_u64()]
+        if n.name == name { return true }
+        p = n.parent
+    }
+    false
+}
+
+@inline
+priv fn Dom.slice(d: Dom, at: u32, len: u32) -> [u8] {
+    if at >= POOLED {
+        let a = (at - POOLED).to_u64()
+        return d.pool.view_range(a, a + len.to_u64())
+    }
+    d.src[at.to_u64()..at.to_u64() + len.to_u64()]
+}
+
+/// The text of a text node; empty for an element.
+@inline
+pub fn Dom.text(d: Dom, i: u32) -> [u8] {
+    let n = d.nodes[i.to_u64()]
+    if n.name != TEXT { return d.src[0..0] }
+    d.slice(n.at, n.len)
+}
+
+/// The text in front of the first child element: `element.text` in lxml.
+pub fn Dom.head_text(d: Dom, i: u32) -> [u8] {
+    if d.end(i) > i + 1 { return d.text(i + 1) }
+    d.src[0..0]
+}
+
+/// The text right after the element: `element.tail` in lxml.
+pub fn Dom.tail(d: Dom, i: u32) -> [u8] {
+    let n = d.next(i)
+    if n == NONE { return d.src[0..0] }
+    d.text(n)
+}
+
+/// Append all text below `i`.
+pub fn Dom.push_text(d: Dom, i: u32, mut out: std.bytes.Bytes) {
+    for c in i..d.end(i) {
+        let n = d.nodes[c.to_u64()]
+        if n.name == TEXT { out.push_bytes(d.slice(n.at, n.len)) }
+    }
+}
+
+/// The attributes of an element in file order, without namespace declarations.
+pub fn Dom.attrs(d: Dom, i: u32) -> [Attr] {
+    let n = d.nodes[i.to_u64()]
+    if n.name == TEXT { return d.attrs[0..0] }
+    d.attrs[n.at.to_u64()..n.at.to_u64() + n.len.to_u64()]
+}
+
+pub fn Dom.value(d: Dom, a: Attr) -> [u8] { d.slice(a.at, a.len) }
+
+/// The value of an attribute.
+pub fn Dom.attr(d: Dom, i: u32, name: u32) -> Option<[u8]> {
+    let n = d.nodes[i.to_u64()]
+    if n.name == TEXT { return .None }
+    let k = n.at.to_u64()
+    let end = k + n.len.to_u64()
+    while k < end {
+        let a = d.attrs[k]
+        if a.name == name { return .Some(d.slice(a.at, a.len)) }
+        k += 1
+    }
+    .None
+}
+
+/// The value of an attribute of the first child with this name: `child/@attr`.
+pub fn Dom.child_attr(d: Dom, i: u32, child: u32, name: u32) -> Option<[u8]> {
+    let c = d.child(i, child)
+    if c == NONE { return .None }
+    d.attr(c, name)
+}

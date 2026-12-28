@@ -1,0 +1,34 @@
+namespace docling.latex
+
+test "nested LaTeX macro arguments use citations and accents" {
+    let c = Conv { d: docling.doc.Doc.new("test"), remaining: 50000, chars: 2000000 }
+    let t = parse("caf\\'e \\cite{A} \\autoref{B} \\href{url}{link} \\& --",[])?
+    assert plain(mut c,t,1,t.nodes.len(),false)? == "café \\cite{A} [B] [link](url) & –"
+}
+
+test "a self-referential macro and a doubling definition leave a bounded result" {
+    let c = Conv { d: docling.doc.Doc.new("test"), remaining: 200, chars: 500 }
+    let cmd: Vec<SourceCommand> = []
+    let source = preprocess(mut c.defs,mut cmd,"\\def\\dup{\\dup\\dup}\\dup")?
+    let t = parse(source,[])?
+    let result = plain(mut c,t,1,t.nodes.len(),false)?
+    assert result.len() <= 500
+    let math = expand_math(mut c,"\\dup")?
+    assert math.len() < 510 && c.exhausted
+}
+
+test "LaTeX accents preserve whitespace in text and use latex2text math symbols" {
+    let c = Conv { d: docling.doc.Doc.new("sample"), remaining: 1000, chars: 10000 }
+    let t = parse("\\'{a $$\\eta$$} \\'{$$\\frac{1}{2}$$}",[])?
+    assert plain(mut c,t,1,t.nodes.len(),false)? == "á ́ή 1́/́2́"
+}
+
+test "LaTeX cells retain control word boundaries when a rule is removed" {
+    let d = convert("\\begin{tabular}{cc}x\\alpha\\hline\nNext & B\\end{tabular}",docling.Info { filename: "a.tex", dir: "" })?
+    assert d.cells.len() == 2 && std.bytes.eq(d.get(d.cells[0].text),"xNext")
+}
+
+test "A bare unrecognized accent does not insert a space before math" {
+    let d = convert("word \\t$$x$$",docling.Info { filename: "a.tex", dir: "" })?
+    assert std.bytes.eq(d.get(d.nodes[4].text),"word ")
+}

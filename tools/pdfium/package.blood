@@ -1,0 +1,14 @@
+/// Optional, single-page PDF renderer for LaTeX figures.
+Package {
+    name: "docling_pdfium"
+    version: "0.1.0"
+    src: "src"
+    entry: "docling_pdfium.main"
+    toolchain: "0.0.25"
+    caps: [.Stdio, .Env]
+    ffi: Ffi {
+        symbols: ["dlopen", "dlsym", "@indirect"]
+        linux: Link { libs: ["dl"] }
+    }
+    deps: [Dep { name: "image", source: .Blood }]
+}

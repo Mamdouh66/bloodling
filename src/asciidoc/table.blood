@@ -1,0 +1,644 @@
+/// AsciiDoc table parsing, cell specifier scanning, row grouping, and grid layout.
+namespace docling.asciidoc
+
+pub const MAX_COLSPAN: u32 = 1000
+pub const MAX_ROWSPAN: u32 = 65534
+pub const MAX_TABLE_CELL_COPIES: u64 = 100_000
+/// The most text a document may hold once the repeated cells of a table are copied.
+priv const MAX_COPIED: u64 = 268_435_456
+/// The most columns that the passes over all rows of a table may visit.
+priv const MAX_STEPS: u64 = 200_000_000
+
+pub struct TableCellSource {
+    pub text: std.bytes.Bytes
+    pub col_span: u32
+    pub row_span: u32
+    pub repeat: u64
+}
+
+pub fn clamp_span(span: u64, limit: u32) -> u32 {
+    if limit <= 1 { return 1 }
+    if span <= 1 { return 1 }
+    if span > limit.to_u64() { return limit }
+    span.to_u32()
+}
+
+priv fn is_align_char(b: u8) -> bool { b == '<' || b == '^' || b == '>' }
+
+priv fn is_style_char(b: u8) -> bool {
+    b == 'a' || b == 'd' || b == 'e' || b == 'h' || b == 'l' || b == 'm' || b == 's'
+}
+
+/// Match `_CELL_SPEC` starting at `pos` in `line[pos..end]`, returning the end offset of the match.
+/// `_CELL_SPEC = (?:(?:\d+(?:\.\d+)?|\.\d+)[*+])*[<^>]?(?:\.[<^>])?[adehlms]?`
+priv fn match_cell_spec(line: [u8], pos: u64, end: u64) -> u64 {
+    let i = pos
+    // Zero or more span/repeat atoms: `(\d+(\.\d+)?|\.\d+)[*+]`
+    while i < end {
+        let save = i
+        if is_ascii_digit(line[i]) {
+            while i < end && is_ascii_digit(line[i]) { i += 1 }
+            if i + 1 < end && line[i] == '.' && is_ascii_digit(line[i + 1]) {
+                i += 1
+                while i < end && is_ascii_digit(line[i]) { i += 1 }
+            }
+            if i < end && (line[i] == '*' || line[i] == '+') {
+                i += 1
+                continue
+            }
+            i = save
+            break
+        } else if line[i] == '.' && i + 1 < end && is_ascii_digit(line[i + 1]) {
+            i += 1
+            while i < end && is_ascii_digit(line[i]) { i += 1 }
+            if i < end && (line[i] == '*' || line[i] == '+') {
+                i += 1
+                continue
+            }
+            i = save
+            break
+        } else {
+            break
+        }
+    }
+    // Optional horizontal align `[<^>]`
+    if i < end && is_align_char(line[i]) { i += 1 }
+    // Optional vertical align `\.[<^>]`
+    if i + 1 < end && line[i] == '.' && is_align_char(line[i + 1]) { i += 2 }
+    // Optional style `[adehlms]`
+    if i < end && is_style_char(line[i]) { i += 1 }
+    i
+}
+
+/// True if `line` starts with `_CELL_SPEC` followed immediately by `|`.
+pub fn is_table_line(line: [u8]) -> bool {
+    let end = match_cell_spec(line, 0, line.len())
+    end < line.len() && line[end] == '|'
+}
+
+/// Find the trailing `_CELL_SPEC` in `seg` anchored by start-of-string (if `allow_start`) or whitespace.
+/// Returns the start offset of the specifier within `seg`, or `seg.len()` if none matches.
+priv fn find_trailing_cell_spec(seg: [u8], allow_start: bool) -> u64 {
+    // Check from the earliest possible anchor rightwards: the regex `{anchor}({_CELL_SPEC})$`
+    // matches the leftmost valid anchor whose `_CELL_SPEC` reaches `seg.len()`.
+    // Wait: in Python `re.search`, leftmost match wins, and an empty `_CELL_SPEC` matches after
+    // trailing whitespace! Wait: if `seg` is `"foo  "`, `re.search(r"\s({_CELL_SPEC})$", seg)`
+    // matches the last space with empty spec (len 0), whereas `"foo 2+^"` matches after the space
+    // with spec `"2+^"`. So we only need to check candidate anchor positions where the anchor
+    // is followed by `_CELL_SPEC` reaching `seg.len()`.
+    // Even simpler: scan backward over characters that can appear in `_CELL_SPEC` to find the
+    // earliest possible spec start!
+    let back = seg.len()
+    while back > 0 {
+        let b = seg[back - 1]
+        if is_ascii_digit(b) || b == '.' || b == '*' || b == '+' || is_align_char(b) || is_style_char(b) {
+            back -= 1
+        } else {
+            break
+        }
+    }
+    // `back` is the first byte after the last non-spec char (or 0).
+    // Check if there is a valid anchor at `back`:
+    // - `back == 0 && allow_start`
+    // - or `back > 0` and the code point ending at `back` is Unicode whitespace.
+    let valid_anchor = if back == 0 {
+        allow_start
+    } else {
+        let st = decode_cp_back(seg, 0, back)
+        docling.text.is_space(st.cp)
+    }
+    if valid_anchor && match_cell_spec(seg, back, seg.len()) == seg.len() {
+        return back
+    }
+    seg.len()
+}
+
+/// Parse `_CELL_SPAN_RE` (`(?P<col>\d+)?(?:\.(?P<row>\d+))?\+`) at start of `spec`.
+priv fn parse_cell_span(spec: [u8]) -> (u32, u32) {
+    let i: u64 = 0
+    let col_start = i
+    while i < spec.len() && is_ascii_digit(spec[i]) { i += 1 }
+    let col_end = i
+    let row_start: u64 = 0
+    let row_end: u64 = 0
+    if i < spec.len() && spec[i] == '.' {
+        i += 1
+        row_start = i
+        while i < spec.len() && is_ascii_digit(spec[i]) { i += 1 }
+        row_end = i
+        if row_start == row_end { return (1, 1) }
+    }
+    if i >= spec.len() || spec[i] != '+' { return (1, 1) }
+    let col = if col_end > col_start {
+        match parse_u64_ascii(spec[col_start..col_end]) {
+            .Some(v) => clamp_span(v, MAX_COLSPAN),
+            .None => 1,
+        }
+    } else {
+        1
+    }
+    let row = if row_end > row_start {
+        match parse_u64_ascii(spec[row_start..row_end]) {
+            .Some(v) => clamp_span(v, MAX_ROWSPAN),
+            .None => 1,
+        }
+    } else {
+        1
+    }
+    (col, row)
+}
+
+/// Parse `_CELL_REPEAT_RE` (`(?P<repeat>\d+)\*(?![\d.])`) at start of `spec`.
+priv fn parse_cell_repeat(spec: [u8]) -> u64 {
+    let i: u64 = 0
+    while i < spec.len() && is_ascii_digit(spec[i]) { i += 1 }
+    if i == 0 || i >= spec.len() || spec[i] != '*' { return 1 }
+    if i + 1 < spec.len() && (is_ascii_digit(spec[i + 1]) || spec[i + 1] == '.') {
+        return 1
+    }
+    match parse_u64_ascii(spec[0..i]) {
+        .Some(v) => v,
+        .None => 1,
+    }
+}
+
+/// Unescape `\|` -> `|` and trim whitespace, returning owned `Bytes` in a single allocation.
+priv fn clean_cell_text(raw: [u8]) -> std.bytes.Bytes {
+    let tr = trim_range(raw, 0, raw.len())
+    let s = raw[tr.s..tr.e]
+    let bs = std.bytes.find_byte(s, 0, s.len(), '\\')
+    if bs >= s.len() {
+        let out = std.bytes.Bytes.with_capacity(s.len())
+        out.push_bytes(s)
+        return out
+    }
+    let tmp = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        if s[i] == '\\' && i + 1 < s.len() && s[i + 1] == '|' {
+            tmp.push_byte('|')
+            i += 2
+        } else {
+            tmp.push_byte(s[i])
+            i += 1
+        }
+    }
+    tmp
+}
+
+/// Split a table line into cells, reading each cell's spans and repeat factor.
+pub fn parse_table_cells(line: [u8]) -> Vec<TableCellSource> {
+    // Collect positions of unescaped `|` (`(?<!\\)\|`: not immediately preceded by `\`) via SIMD search.
+    let pipes: Vec<u64> = []
+    let p: u64 = 0
+    while p < line.len() {
+        let hit = std.bytes.find_byte(line, p, line.len(), '|')
+        if hit >= line.len() { break }
+        if hit == 0 || line[hit - 1] != '\\' {
+            pipes.push(hit)
+        }
+        p = hit + 1
+    }
+    let cells: Vec<TableCellSource> = []
+    if pipes.len() == 0 { return cells }
+
+    let prev_spec_s: u64 = 0
+    let prev_spec_e: u64 = 0
+    for idx in 0..pipes.len() {
+        let pipe = pipes[idx]
+        let start = if idx == 0 { 0u64 } else { pipes[idx - 1] + 1 }
+        let seg = line[start..pipe]
+        let spec_rel = find_trailing_cell_spec(seg, idx == 0)
+        if idx > 0 {
+            let spec = line[prev_spec_s..prev_spec_e]
+            let raw_text = line[start..start + spec_rel]
+            let (col_span, row_span) = parse_cell_span(spec)
+            let repeat = parse_cell_repeat(spec)
+            cells.push(TableCellSource {
+                text: clean_cell_text(raw_text)
+                col_span
+                row_span
+                repeat
+            })
+        }
+        prev_spec_s = start + spec_rel
+        prev_spec_e = pipe
+    }
+    let last_spec = line[prev_spec_s..prev_spec_e]
+    let last_text = line[pipes[pipes.len() - 1] + 1..line.len()]
+    let (col_span, row_span) = parse_cell_span(last_spec)
+    let repeat = parse_cell_repeat(last_spec)
+    cells.push(TableCellSource {
+        text: clean_cell_text(last_text)
+        col_span
+        row_span
+        repeat
+    })
+    cells
+}
+
+/// Consume a blank, wrapped, or indented row line inside a delimited table (`|=== ... |===`).
+pub fn continue_table(mut table_data: Vec<Vec<TableCellSource>>, line: [u8]) -> bool {
+    let tr = trim_range(line, 0, line.len())
+    let stripped = line[tr.s..tr.e]
+    if slice_eq(stripped, "|===") || is_table_line(line) {
+        return false
+    }
+    if is_table_line(stripped) {
+        table_data.push(parse_table_cells(stripped))
+        return true
+    }
+    if stripped.len() > 0 && table_data.len() == 0 {
+        return false
+    }
+    if stripped.len() > 0 {
+        // Parse `| <stripped>` so any `|` on the wrapped line opens new cells.
+        let buf = std.bytes.Bytes.with_capacity(stripped.len() + 2)
+        buf.push_str("| ")
+        buf.push_bytes(stripped)
+        let parsed = parse_table_cells(buf.view_of())
+        if parsed.len() > 0 {
+            let last_row = table_data.len() - 1
+            if table_data[last_row].len() > 0 {
+                let last_cell = table_data[last_row].len() - 1
+                let head_v = parsed[0].text.view_of()
+                let prev_v = table_data[last_row][last_cell].text.view_of()
+                let joined = std.bytes.Bytes.with_capacity(prev_v.len() + 1 + head_v.len())
+                joined.push_bytes(prev_v)
+                joined.push_byte(' ')
+                joined.push_bytes(head_v)
+                let jv = joined.view_of()
+                let jtr = trim_range(jv, 0, jv.len())
+                let final_b = std.bytes.Bytes.with_capacity(jtr.e - jtr.s)
+                final_b.push_bytes(jv[jtr.s..jtr.e])
+                table_data[last_row][last_cell].text = final_b
+            }
+            let first = true
+            for cell in move parsed {
+                if first {
+                    first = false
+                } else {
+                    table_data[last_row].push(move cell)
+                }
+            }
+        }
+    }
+    true
+}
+
+/// Extract column count from `[... cols=...]` attribute line.
+pub fn table_column_count(attr_line: [u8]) -> Option<u32> {
+    // Match `[\[,]\s*cols\s*=\s*(?:"([^"]*)"|'([^']*)'|([^,\]\s]+))`
+    let i: u64 = 0
+    while i < attr_line.len() {
+        let b = attr_line[i]
+        if b == '[' || b == ',' {
+            let j = i + 1
+            while j < attr_line.len() && docling.text.is_space(attr_line[j].to_u32()) { j += 1 }
+            if j + 4 <= attr_line.len() && slice_eq(attr_line[j..j + 4], "cols") {
+                j += 4
+                while j < attr_line.len() && docling.text.is_space(attr_line[j].to_u32()) { j += 1 }
+                if j < attr_line.len() && attr_line[j] == '=' {
+                    j += 1
+                    while j < attr_line.len() && docling.text.is_space(attr_line[j].to_u32()) { j += 1 }
+                    if j < attr_line.len() {
+                        let val_s: u64 = 0
+                        let val_e: u64 = 0
+                        let ok = false
+                        if attr_line[j] == '"' {
+                            val_s = j + 1
+                            val_e = std.bytes.find_byte(attr_line, val_s, attr_line.len(), '"')
+                            ok = val_e < attr_line.len()
+                        } else if attr_line[j] == '\'' {
+                            val_s = j + 1
+                            val_e = std.bytes.find_byte(attr_line, val_s, attr_line.len(), '\'')
+                            ok = val_e < attr_line.len()
+                        } else {
+                            val_s = j
+                            val_e = j
+                            while val_e < attr_line.len() {
+                                let c = attr_line[val_e]
+                                if c == ',' || c == ']' || docling.text.is_space(c.to_u32()) { break }
+                                val_e += 1
+                            }
+                            ok = val_e > val_s
+                        }
+                        if ok {
+                            return parse_cols_spec(attr_line[val_s..val_e])
+                        }
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn parse_cols_spec(val: [u8]) -> Option<u32> {
+    // Strip ASCII spaces as upstream does (`value.replace(" ", "")`).
+    let recs = std.bytes.Bytes.with_capacity(val.len())
+    for i in 0..val.len() {
+        if val[i] != ' ' { recs.push_byte(val[i]) }
+    }
+    let s = recs.view_of()
+    if s.len() == 0 { return .None }
+
+    // Pure integer, e.g. `cols=2`
+    let all_digits = true
+    for i in 0..s.len() {
+        if !is_ascii_digit(s[i]) { all_digits = false; break }
+    }
+    if all_digits {
+        match parse_u64_ascii(s) {
+            .Some(v) => {
+                if v == 0 { return .None }
+                let clamped = if v > MAX_COLSPAN.to_u64() { MAX_COLSPAN } else { v.to_u32() }
+                return .Some(clamped)
+            },
+            .None => return .None,
+        }
+    }
+
+    let sep: u8 = if std.bytes.find_byte(s, 0, s.len(), ',') < s.len() { ',' } else { ';' }
+    let count: u64 = 0
+    let start: u64 = 0
+    while true {
+        let end = std.bytes.find_byte(s, start, s.len(), sep)
+        let rec = s[start..end]
+        // Leading `(\d+)\*`
+        let d: u64 = 0
+        while d < rec.len() && is_ascii_digit(rec[d]) { d += 1 }
+        if d > 0 && d < rec.len() && rec[d] == '*' {
+            match parse_u64_ascii(rec[0..d]) {
+                .Some(n) => {
+                    let add = if n > MAX_COLSPAN.to_u64() { MAX_COLSPAN.to_u64() } else { n }
+                    count += add
+                },
+                .None => { count += 1 },
+            }
+        } else {
+            count += 1
+        }
+        if end == s.len() { break }
+        start = end + 1
+    }
+    if count == 0 { return .None }
+    let clamped = if count > MAX_COLSPAN.to_u64() { MAX_COLSPAN } else { count.to_u32() }
+    .Some(clamped)
+}
+
+priv fn clone_cell(c: TableCellSource) -> TableCellSource {
+    let v = c.text.view_of()
+    let b = std.bytes.Bytes.with_capacity(v.len())
+    b.push_bytes(v)
+    TableCellSource { text: b, col_span: c.col_span, row_span: c.row_span, repeat: 1 }
+}
+
+priv fn group_table_rows(table_data: Vec<Vec<TableCellSource>>, num_cols_opt: Option<u32>) -> Vec<Vec<TableCellSource>> {
+    let rows: Vec<Vec<TableCellSource>> = []
+    if table_data.len() == 0 { return rows }
+
+    let first_line_cols: u64 = 0
+    for i in 0..table_data[0].len() {
+        let c_span = table_data[0][i].col_span.to_u64()
+        let rep = table_data[0][i].repeat
+        let prod = if rep > MAX_COLSPAN.to_u64() { MAX_COLSPAN.to_u64() } else { c_span * rep }
+        first_line_cols += prod
+        if first_line_cols > MAX_COLSPAN.to_u64() {
+            first_line_cols = MAX_COLSPAN.to_u64()
+            break
+        }
+    }
+    let copy_limit: u64 = match num_cols_opt {
+        .Some(nc) => clamp_span(nc.to_u64(), MAX_COLSPAN).to_u64(),
+        .None => clamp_span(first_line_cols, MAX_COLSPAN).to_u64(),
+    }
+
+    let copies_left: u64 = MAX_TABLE_CELL_COPIES
+    let expanded: Vec<Vec<TableCellSource>> = []
+    for li in 0..table_data.len() {
+        let line_cells: Vec<TableCellSource> = []
+        for ci in 0..table_data[li].len() {
+            let cell_rep = table_data[li][ci].repeat
+            let rep = if cell_rep < copy_limit { cell_rep } else { copy_limit }
+            let extra = if rep > 0 { rep - 1 } else { 0 }
+            let final_rep = if extra <= copies_left { rep } else { 1 }
+            if final_rep > 1 { copies_left -= final_rep - 1 }
+            for _ in 0..final_rep {
+                line_cells.push(clone_cell(table_data[li][ci]))
+            }
+        }
+        expanded.push(move line_cells)
+    }
+
+    let num_cols: u64 = match num_cols_opt {
+        .Some(nc) => nc.to_u64(),
+        .None => {
+            let sum: u64 = 0
+            for ci in 0..expanded[0].len() { sum += expanded[0][ci].col_span.to_u64() }
+            sum
+        },
+    }
+
+    let covered: u64 = 0
+    // `freed` maps row index -> columns freed at that row. Since total rows cannot exceed total cells + 1,
+    // use a dense `Map<u64, u64>` (keys are sequential row indices, not untrusted strings).
+    let freed: Map<u64, u64> = Map.new()
+    let row: Vec<TableCellSource> = []
+    let width: u64 = 0
+
+    for line in move expanded {
+        let line_span: u64 = 0
+        for ci in 0..line.len() { line_span += line[ci].col_span.to_u64() }
+        let needed: u64 = if num_cols > covered { num_cols - covered } else { 0 }
+
+        if row.len() == 0 && line_span >= needed {
+            for ci in 0..line.len() {
+                let rs = line[ci].row_span.to_u64()
+                if rs > 1 {
+                    let cs = line[ci].col_span.to_u64()
+                    covered += cs
+                    let end_row = rows.len() + rs
+                    let prev = freed.lookup(end_row) ?? 0u64
+                    freed.insert(end_row, prev + cs)
+                }
+            }
+            rows.push(move line)
+            let pop_val = freed.remove(rows.len()) ?? 0u64
+            covered = if covered >= pop_val { covered - pop_val } else { 0 }
+            continue
+        }
+
+        for c in move line {
+            let cs = c.col_span.to_u64()
+            row.push(move c)
+            width += cs
+            let target = if num_cols > covered { num_cols - covered } else { 0 }
+            if width >= target {
+                for ri in 0..row.len() {
+                    if row[ri].row_span > 1 {
+                        covered += row[ri].col_span.to_u64()
+                        let end_row = rows.len() + row[ri].row_span.to_u64()
+                        let prev = freed.lookup(end_row) ?? 0u64
+                        freed.insert(end_row, prev + row[ri].col_span.to_u64())
+                    }
+                }
+                let finished = std.mem.replace(mut row, [])
+                rows.push(move finished)
+                let pop_val = freed.remove(rows.len()) ?? 0u64
+                covered = if covered >= pop_val { covered - pop_val } else { 0 }
+                width = 0
+            }
+        }
+    }
+
+    if row.len() > 0 {
+        rows.push(move row)
+    }
+    rows
+}
+
+priv fn declared_table_width(rows: Vec<Vec<TableCellSource>>) -> u64 {
+    let width: u64 = 0
+    let last_start: i64 = -1
+    for r in 0..rows.len() {
+        let col: u64 = 0
+        for c in 0..rows[r].len() {
+            if col.to_i64() > last_start { last_start = col.to_i64() }
+            col += rows[r][c].col_span.to_u64()
+        }
+        if col > width { width = col }
+    }
+    let ls1 = (last_start + 1).to_u64()
+    if width < ls1 { width } else { ls1 }
+}
+
+priv fn last_start_column(rows: Vec<Vec<TableCellSource>>, width: u64, mut steps: u64) -> i64 {
+    let covered_until: Vec<u64> = Vec.filled(width, 0u64)
+    let last_start: i64 = -1
+    for row_idx in 0..rows.len() {
+        steps += covered_until.len()
+        if steps > MAX_STEPS { return last_start }
+        let col: u64 = 0
+        for ci in 0..rows[row_idx].len() {
+            let cs = rows[row_idx][ci].col_span.to_u64()
+            let rs = rows[row_idx][ci].row_span.to_u64()
+            while col < covered_until.len() && covered_until[col] > row_idx {
+                col += 1
+            }
+            if col.to_i64() > last_start { last_start = col.to_i64() }
+            let bound = (last_start + 1).to_u64()
+            let wmax = if width > bound { width } else { bound }
+            let reach = if col + cs < wmax { col + cs } else { wmax }
+            while covered_until.len() < reach { covered_until.push(0u64) }
+            let next_cov = row_idx + rs
+            for c in col..reach {
+                if next_cov > covered_until[c] { covered_until[c] = next_cov }
+            }
+            col += cs
+        }
+    }
+    last_start
+}
+
+/// The number of columns, or `u64.MAX` if finding it takes too long. Then the table is far over the size limit.
+priv fn compute_table_width(rows: Vec<Vec<TableCellSource>>) -> u64 {
+    let declared = declared_table_width(rows)
+    let total_cells: u64 = 0
+    let widest_span: u64 = 0
+    for r in 0..rows.len() {
+        total_cells += rows[r].len()
+        for c in 0..rows[r].len() {
+            let cs = rows[r][c].col_span.to_u64()
+            if cs > widest_span { widest_span = cs }
+        }
+    }
+    let limit = declared + total_cells + widest_span
+    let width = if declared < limit { declared } else { limit }
+    let steps: u64 = 0
+    while true {
+        let ls = last_start_column(rows, width, mut steps)
+        if steps > MAX_STEPS { return std.u64.MAX }
+        let ls1 = if ls < 0 { 0u64 } else { (ls + 1).to_u64() }
+        let cand = if width > ls1 { width } else { ls1 }
+        let needed = if cand < limit { cand } else { limit }
+        if needed == width { return width }
+        width = needed
+    }
+    width
+}
+
+/// Add a table so large that the check after the conversion refuses the document.
+priv fn refuse(mut doc: docling.doc.Doc, parent: u32) {
+    let _ = doc.table([], std.u32.MAX, 1, parent)
+}
+
+/// Populate a table into `doc` as a Table node (with optional caption node id).
+pub fn add_table_if_nonempty(
+    mut doc: docling.doc.Doc,
+    table_data: Vec<Vec<TableCellSource>>,
+    caption_id: u32,
+    parent: u32,
+    num_cols_opt: Option<u32>,
+) {
+    if table_data.len() == 0 { return }
+    let copied: u64 = 0
+    for line in table_data {
+        for cell in line { copied += std.num.min(cell.repeat, MAX_COLSPAN.to_u64()) * cell.text.len() }
+    }
+    if copied + doc.pool.len() > MAX_COPIED {
+        refuse(mut doc, parent)
+        return
+    }
+    let rows = group_table_rows(table_data, num_cols_opt)
+    let num_rows = rows.len().to_u32()
+    let width = compute_table_width(rows)
+    if width == std.u64.MAX {
+        refuse(mut doc, parent)
+        return
+    }
+
+    let covered_until: Vec<u64> = Vec.filled(width, 0u64)
+    let cells: Vec<docling.doc.Cell> = []
+    let max_col_end: u32 = 0
+
+    for row_idx in 0..rows.len() {
+        let col_idx: u64 = 0
+        for ci in 0..rows[row_idx].len() {
+            while col_idx < covered_until.len() && covered_until[col_idx] > row_idx {
+                col_idx += 1
+            }
+            let rem_rows = (rows.len() - row_idx).to_u32()
+            let rem_cols = if width > col_idx { (width - col_idx).to_u32() } else { 1u32 }
+            let row_span = clamp_span(rows[row_idx][ci].row_span.to_u64(), rem_rows)
+            let col_span = clamp_span(rows[row_idx][ci].col_span.to_u64(), rem_cols)
+            let reach = col_idx + col_span.to_u64()
+            while covered_until.len() < reach { covered_until.push(0u64) }
+            let next_cov = row_idx + row_span.to_u64()
+            for c in col_idx..reach {
+                if next_cov > covered_until[c] { covered_until[c] = next_cov }
+            }
+            let text_span = doc.put(rows[row_idx][ci].text.view_of())
+            let col_end = (col_idx + col_span.to_u64()).to_u32()
+            if col_end > max_col_end { max_col_end = col_end }
+            let flags: u8 = if row_idx == 0 { docling.doc.COL_HEADER } else { 0u8 }
+            cells.push(docling.doc.Cell {
+                row: row_idx.to_u32()
+                row_end: (row_idx + row_span.to_u64()).to_u32()
+                col: col_idx.to_u32()
+                col_end
+                row_span
+                col_span
+                text: text_span
+                flags
+            })
+            col_idx += col_span.to_u64()
+        }
+    }
+
+    let tbl_id = doc.table(cells.view_of(), num_rows, max_col_end, parent)
+    if caption_id != docling.doc.NONE {
+        doc.add_caption(tbl_id, caption_id)
+    }
+}

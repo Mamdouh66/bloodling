@@ -1,0 +1,243 @@
+/// TIFF pictures, which the image package does not read: the first picture of a file, in strips, with 1 or 8 bits for
+/// each sample, uncompressed or packed with PackBits, LZW or Deflate. Other kinds stay unsupported.
+namespace docling.image
+
+priv struct Tiff {
+    big: bool
+    w: u64 = 0
+    h: u64 = 0
+    bits: u64 = 1
+    packing: u64 = 1
+    color: u64 = 1
+    samples: u64 = 1
+    rows: u64 = 0
+    predictor: u64 = 1
+    /// How the fourth sample of a color counts: 1 multiplied in, 2 separate, 0 not at all.
+    alpha: u64 = 0
+    offsets: Vec<u64> = []
+    lengths: Vec<u64> = []
+    palette: Vec<u64> = []
+}
+
+priv const MAX_STRIPS: u64 = 1_000_000
+
+fn is_tiff(s: [u8]) -> bool { s.starts_with(b"II\x2a\x00") || s.starts_with(b"MM\x00\x2a") }
+
+priv fn number(s: [u8], at: u64, bytes: u64, big: bool) -> u64 {
+    let v: u64 = 0
+    for k in 0..bytes {
+        let b = s[at + (if big { k } else { bytes - 1 - k })].to_u64()
+        v = (v << 8) | b
+    }
+    v
+}
+
+/// The values of a directory entry, which starts at `at`. Empty if they are damaged or of another type, or more than
+/// `left`, which bounds the work for a directory that points to the same values again and again.
+priv fn values(s: [u8], at: u64, big: bool, mut left: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let size: u64 = match number(s, at + 2, 2, big) { 1 | 2 | 7 => 1, 3 => 2, 4 => 4, _ => return out }
+    let count = number(s, at + 4, 4, big)
+    if count > left { return out }
+    let from = if count * size <= 4 { at + 8 } else { number(s, at + 8, 4, big) }
+    if from + count * size > s.len() { return out }
+    left -= count
+    for k in 0..count {
+        out.push(number(s, from + k * size, size, big))
+    }
+    out
+}
+
+/// The description of the first picture, or `None` if the file is damaged or of a kind that is not read here.
+priv fn tiff_info(s: [u8]) -> Option<Tiff> {
+    if s.len() < 8 || !is_tiff(s) { return .None }
+    let big = s[0] == 'M'
+    let dir = number(s, 4, 4, big)
+    if dir + 2 > s.len() { return .None }
+    let count = number(s, dir, 2, big)
+    if dir + 2 + count * 12 > s.len() { return .None }
+    let t = Tiff { big }
+    let left = 2 * MAX_STRIPS + 10_000
+    for i in 0..count {
+        let at = dir + 2 + i * 12
+        let tag = number(s, at, 2, big)
+        match tag {
+            256 | 257 | 258 | 259 | 262 | 266 | 273 | 277 | 278 | 279 | 284 | 317 | 320 | 322 | 324 | 338 => {},
+            _ => continue,
+        }
+        let v = values(s, at, big, mut left)
+        if v.len() == 0 { continue }
+        match tag {
+            256 => { t.w = v[0] },
+            257 => { t.h = v[0] },
+            258 => {
+                t.bits = v[0]
+                for b in v { if b != t.bits { return .None } }
+            },
+            259 => { t.packing = v[0] },
+            262 => { t.color = v[0] },
+            // Bits from the right, planes and tiles.
+            266 => if v[0] != 1 { return .None },
+            284 => if v[0] != 1 { return .None },
+            322 | 324 => return .None,
+            273 => { t.offsets = move v },
+            277 => { t.samples = v[0] },
+            278 => { t.rows = v[0] },
+            279 => { t.lengths = move v },
+            317 => { t.predictor = v[0] },
+            320 => { t.palette = move v },
+            338 => { t.alpha = v[0] },
+            _ => {},
+        }
+    }
+    if t.w == 0 || t.h == 0 || t.w > 1_000_000 || t.h > 1_000_000 || t.w * t.h > image.MAX_RASTER_PIXELS { return .None }
+    if t.rows == 0 || t.rows > t.h { t.rows = t.h }
+    let strips = (t.h + t.rows - 1) / t.rows
+    if t.offsets.len() < strips || t.lengths.len() < strips { return .None }
+    let known = match (t.color, t.bits, t.samples) {
+        (0, 1, 1) | (1, 1, 1) | (0, 8, 1) | (1, 8, 1) | (2, 8, 3) | (2, 8, 4) => true,
+        (3, 8, 1) => t.palette.len() == 768,
+        _ => false,
+    }
+    let packed = match t.packing { 1 | 5 | 8 | 32773 | 32946 => true, _ => false }
+    if !known || !packed || t.predictor > 2 || t.predictor == 0 || (t.predictor == 2 && t.bits != 8) { return .None }
+    .Some(t)
+}
+
+priv fn unpack_bits(s: [u8], want: u64, mut out: Vec<u8>) {
+    let i: u64 = 0
+    while i < s.len() && out.len() < want {
+        let n = s[i].to_u64()
+        i += 1
+        if n < 128 {
+            let end = std.num.min(i + n + 1, s.len())
+            while i < end && out.len() < want {
+                out.push(s[i])
+                i += 1
+            }
+        } else if n > 128 && i < s.len() {
+            for _ in 0..257 - n { if out.len() < want { out.push(s[i]) } }
+            i += 1
+        }
+    }
+}
+
+/// TIFF's LZW: codes of 9 to 12 bits, high bits first, one code wider a step earlier than in GIF.
+priv fn unpack_lzw(s: [u8], want: u64, mut out: Vec<u8>) {
+    // Where the text of each code starts in `out`, and its length.
+    let start = std.Vec.filled<u64>(4096, 0)
+    let length = std.Vec.filled<u64>(4096, 0)
+    let next: u64 = 258
+    let width: u64 = 9
+    let held: u64 = 0
+    let bits: u64 = 0
+    let last: u64 = 0
+    let last_len: u64 = 0
+    let i: u64 = 0
+    while out.len() < want {
+        while bits < width {
+            if i >= s.len() { return }
+            held = ((held & 0xffff_ffff) << 8) | s[i].to_u64()
+            bits += 8
+            i += 1
+        }
+        let code = (held >> (bits - width)) & ((1 << width) - 1)
+        bits -= width
+        if code == 257 { return }
+        if code == 256 {
+            next = 258
+            width = 9
+            last_len = 0
+            continue
+        }
+        if last_len > 0 && next < 4096 {
+            start[next] = last
+            length[next] = last_len + 1
+            next += 1
+            if next + 1 >= (1 << width) && width < 12 { width += 1 }
+        }
+        let from = out.len()
+        if code < 256 {
+            out.push(code.to_u8())
+            last_len = 1
+        } else {
+            if code >= next { return }
+            let p = start[code]
+            // The text can end in its own first byte, which this loop has written by then.
+            for k in 0..length[code] { out.push(out[p + k]) }
+            last_len = length[code]
+        }
+        last = from
+    }
+}
+
+/// The pixels of a TIFF file, or `None` if it is damaged or of a kind that is not read here.
+fn tiff_decode(s: [u8]) -> Option<image.Image> {
+    let t = tiff_info(s) ?? return .None
+    let line = (t.w * t.samples * t.bits + 7) / 8
+    let pixels = std.Vec.with_capacity<u8>(t.w * t.h * 4)
+    let y: u64 = 0
+    let strip: u64 = 0
+    while y < t.h {
+        let rows = std.num.min(t.rows, t.h - y)
+        let from = t.offsets[strip]
+        if from > s.len() || t.lengths[strip] > s.len() - from { return .None }
+        let packed = s[from..from + t.lengths[strip]]
+        let want = line * rows
+        let data: Vec<u8> = []
+        match t.packing {
+            1 => { data = packed[..std.num.min(want, packed.len())].to_vec() },
+            5 => unpack_lzw(packed, want, mut data),
+            32773 => unpack_bits(packed, want, mut data),
+            _ => { data = try { std.compress.deflate.inflate_zlib(packed, std.compress.deflate.Options { max_out: want })? } catch { _ => return .None } },
+        }
+        if data.len() < want { return .None }
+        for r in 0..rows {
+            let at = r * line
+            if t.predictor == 2 {
+                for k in at + t.samples..at + line { data[k] = (data[k].to_u32() + data[k - t.samples].to_u32()).to_u8() }
+            }
+            tiff_line(t, data.view_of()[at..at + line], mut pixels)
+        }
+        y += rows
+        strip += 1
+    }
+    .Some(image.Image { w: t.w.to_u32(), h: t.h.to_u32(), pixels })
+}
+
+/// A color without the alpha that was multiplied in, rounded down as in Pillow.
+priv fn divided(color: u8, alpha: u8) -> u8 {
+    if alpha == 0 { return 0 }
+    std.num.min(color.to_u32() * 255 / alpha.to_u32(), 255).to_u8()
+}
+
+/// Append one line as RGBA.
+priv fn tiff_line(t: Tiff, line: [u8], mut pixels: Vec<u8>) {
+    for x in 0..t.w {
+        let (r, g, b, a) = match (t.color, t.bits) {
+            (0, 1) | (1, 1) => {
+                let on = (line[x / 8].to_u64() >> (7 - x % 8)) & 1
+                let v: u8 = if on == t.color { 255 } else { 0 }
+                (v, v, v, 255u8)
+            },
+            (2, _) => {
+                let p = x * t.samples
+                let a = if t.samples == 4 && t.alpha != 0 { line[p + 3] } else { 255u8 }
+                if t.alpha == 1 { (divided(line[p], a), divided(line[p + 1], a), divided(line[p + 2], a), a) }
+                else { (line[p], line[p + 1], line[p + 2], a) }
+            },
+            (3, _) => {
+                let v = line[x].to_u64()
+                ((t.palette[v] >> 8).to_u8(), (t.palette[256 + v] >> 8).to_u8(), (t.palette[512 + v] >> 8).to_u8(), 255u8)
+            },
+            _ => {
+                let v = if t.color == 0 { 255 - line[x] } else { line[x] }
+                (v, v, v, 255u8)
+            },
+        }
+        pixels.push(r)
+        pixels.push(g)
+        pixels.push(b)
+        pixels.push(a)
+    }
+}

@@ -1,0 +1,203 @@
+// SPDX-FileCopyrightText: The Docling Contributors
+// SPDX-FileCopyrightText: 2015-2019 Philippe Faist (pylatexenc)
+// SPDX-License-Identifier: MIT
+namespace docling.latex
+
+/// Substitutions visit definitions in insertion order, including commands
+/// introduced by an earlier replacement. Ten passes match the backend.
+priv fn expand_math(mut c: Conv, s: str) -> str fails { docling.Error } {
+    let result = s.clone()
+    // A paper can have hundreds of definitions and thousands of formulas, so most pairs must cost next to nothing.
+    let used = command_bits(result)
+    if c.defs.items.is_empty() || used == 0 { return result }
+    for _ in 0..10 {
+        if c.exhausted { break }
+        charge(mut c,c.defs.items.len()/16+1)?
+        let changed = false
+        for k in 0..c.defs.items.len() {
+            let bits = c.defs.bits[k]
+            if bits == 0 || bits & used != bits { continue }
+            if c.exhausted { break }
+            let key = c.defs.items[k].name
+            let value = c.defs.items[k].value
+            charge(mut c,result.len()+1)?
+            let b: [u8] = result
+            let start: u64 = 0
+            let at: u64 = 0
+            let out = ""
+            while at < b.len() {
+                let i = b.find_byte(at,b.len(),92)
+                let j = i+1+key.len()
+                if j > b.len() { break }
+                at = i+1
+                if !std.bytes.eq(b[at..j],key) || (j < b.len() && alpha(b[j])) { continue }
+                let n = docling.text.count_chars(value)
+                if !spend(mut c,n) { break }
+                out.push(result[start..i])
+                out.push(value)
+                at = j
+                start = j
+            }
+            if start != 0 {
+                out.push(result[start..])
+                if out != result { changed = true }
+                result = out
+                used = command_bits(result)
+            }
+        }
+        if !changed { break }
+    }
+    result
+}
+
+priv fn clean_math(mut c: Conv, t: Walker, i: u64) -> str fails { docling.Error } {
+    let n = t.nodes[i]
+    let text = strip(raw(t,i))
+    let key = name(t,i)
+    if n.k == .Environment && (key == "math" || key == "displaymath" || key == "dmath" || key == "dmath*") {
+        let ending = "\\end{$key}"
+        if text.ends_with(ending) && text.len() >= n.hi+1-n.start + ending.len() {
+            text = strip(text[n.hi+1-n.start..text.len()-ending.len()])
+        }
+    }
+    if (text.starts_with("$$$$") && text.ends_with("$$$$")) ||
+        (text.starts_with("\\[") && text.ends_with("\\]")) || (text.starts_with("\\(") && text.ends_with("\\)")) {
+        if text.len() < 4 { return "" }
+        text = text[2..text.len()-2]
+    } else if text.starts_with("$$") && text.ends_with("$$") {
+        if text.len() < 2 { return "" }
+        text = text[1..text.len()-1]
+    }
+    let out = ""
+    let b: [u8] = text
+    let a: u64 = 0
+    while a < b.len() {
+        let p = docling.text.find(b,a,"\\label{")
+        if p == b.len() { break }
+        let q = b.find_byte2(p+7,b.len(),'}',10)
+        if q == b.len() { break }
+        out.push(text[a..p])
+        if b[q] == 10 { out.push(text[p..q+1]) }
+        a = q+1
+    }
+    out.push(text[a..])
+    strip(expand_math(mut c,out)?).to_owned()
+}
+
+priv struct Call {
+    value: str
+    next: u64
+    tail: str = ""
+    expanded: bool = false
+}
+
+priv fn optional(mut c: Conv, t: Walker, start: u64, end: u64) -> Option<Call> fails { docling.Error } {
+    let j = start
+    while j < end {
+        if t.nodes[j].k == .Comment || (t.nodes[j].k == .Chars && strip(raw(t,j)).is_empty()) {
+            j = t.nodes[j].end
+        } else { break }
+    }
+    if j == end || t.nodes[j].k != .Chars { return .None }
+    let a = skip(t.s,t.nodes[j].start)
+    if a >= t.s.len() || t.s.byte(a) != '[' { return .None }
+    let level: u64 = 0
+    while j < end {
+        let n = t.nodes[j]
+        charge(mut c,1+n.stop-n.start)?
+        if n.k == .Chars {
+            for p in n.start..n.stop {
+                let ch = t.s.byte(p)
+                if ch == '[' { level += 1 }
+                if ch == ']' && level > 0 {
+                    level -= 1
+                    if level == 0 && p > a {
+                        return .Some(Call { value: t.s[a+1..p].clone(), next: n.end, tail: t.s[p+1..n.stop].clone() })
+                    }
+                }
+            }
+        }
+        j = n.end
+    }
+    .None
+}
+
+/// Replace #9 down to #1. Check each intermediate length before allocating.
+priv fn substitute(mut c: Conv, id: u64, values: [str]) -> Option<str> {
+    let value = c.defs.items[id].value.clone()
+    let j = values.len()
+    while j > 0 {
+        let key = "#$j"
+        let x = values[j-1]
+        let start: u64 = 0
+        let buf = ""
+        while start < value.len() {
+            let pos = docling.text.find(value,start,key)
+            if pos == value.len() { break }
+            if buf.len() + pos-start+x.len() > c.chars*4 { c.exhausted = true; return .None }
+            buf.push(value[start..pos])
+            buf.push(x)
+            start = pos+key.len()
+        }
+        if start != 0 {
+            buf.push(value[start..])
+            value = buf
+        }
+        if docling.text.count_chars(value) > c.chars { c.exhausted = true; return .None }
+        j -= 1
+    }
+    if !spend(mut c, docling.text.count_chars(value)) { return .None }
+    .Some(value)
+}
+
+priv fn invocation(mut c: Conv, t: Walker, i: u64, end: u64, id: u64) -> Call fails { docling.Error } {
+    let n = t.nodes[i]
+    if c.exhausted { return Call { value: raw(t,i).to_owned(), next: n.end } }
+    // Incomplete invocations can still copy an arbitrarily long default
+    // or replacement even when they ultimately emit no text.
+    charge(mut c,1+c.defs.items[id].value.len()+c.defs.items[id].default_value.len())?
+    let count = c.defs.items[id].count
+    let values: Vec<str> = []
+    let next = n.end
+    let tail = ""
+    if c.defs.items[id].optional {
+        let arg0 = c.defs.items[id].default_value.clone()
+        if n.body > i+1 {
+            let a = i+1
+            while a < n.body {
+                if t.nodes[a].k == .Group && t.s.byte(t.nodes[a].start) == '[' { arg0 = inner(t,a).to_owned(); break }
+                a = t.nodes[a].end
+            }
+        } else if optional(mut c,t,next,end)? is .Some(opt) {
+            arg0 = opt.value.clone()
+            next = opt.next
+            tail = opt.tail.clone()
+        }
+        values.push(arg0)
+    }
+    let a = i+1
+    while a < n.body && values.len() < count {
+        if t.nodes[a].k == .Group && t.s.byte(t.nodes[a].start) == '{' { values.push(inner(t,a).to_owned()) }
+        a = t.nodes[a].end
+    }
+    while values.len() < count && next < end {
+        if !strip(tail).is_empty() { break }
+        tail = ""
+        let m = t.nodes[next]
+        if m.k == .Group { values.push(inner(t,next).to_owned()) }
+        else if m.k != .Chars || !strip(raw(t,next)).is_empty() { break }
+        next = m.end
+    }
+    // Incomplete invocations yield the original definition, without eating
+    // a partial optional argument or the following brace groups.
+    if values.len() < count {
+        values.clear()
+        next = n.end
+        tail = ""
+    }
+    if substitute(mut c,id,values) is .Some(value) {
+        charge(mut c,value.len())?
+        return Call { value, next, tail, expanded: true }
+    }
+    Call { value: raw(t,i).to_owned(), next: n.end }
+}

@@ -1,0 +1,731 @@
+/// USPTO XML parsers for the three XML generations:
+/// - `PatentUsptoIce` (v4.x grants & applications, 2005+)
+/// - `PatentUsptoGrantV2` (v2.5 grants, 2002-2004)
+/// - `PatentUsptoAppV1` (v1.x applications, 2001-2004)
+namespace docling.uspto
+
+priv fn collapse_ws(s: [u8]) -> std.bytes.Bytes {
+    docling.jats.normalize_whitespace(s)
+}
+
+priv fn has_non_space(s: [u8]) -> bool {
+    docling.text.strip(s).len() > 0
+}
+
+priv fn strip_newlines(s: [u8]) -> [u8] from { s } {
+    let a: u64 = 0
+    while a < s.len() && s[a] == '\n' { a += 1 }
+    let b = s.len()
+    while b > a && s[b - 1] == '\n' { b -= 1 }
+    s[a..b]
+}
+
+priv fn parent_at(parents: Map<u32, u32>, level: u32) -> u32 {
+    let p = parents.lookup(level) ?? docling.doc.NONE
+    if p == docling.doc.NONE { docling.doc.BODY } else { p }
+}
+
+priv fn contains_u32(xs: Vec<u32>, v: u32) -> bool {
+    for i in 0..xs.len() {
+        if xs[i] == v { return true }
+    }
+    false
+}
+
+priv fn parse_level_attr(val: [u8]) -> u32 {
+    match parse_pos_int(val) {
+        .Some(v) => if v > 100 { 100u32 } else { v.to_u32() },
+        .None => 1u32,
+    }
+}
+
+// =========================================================================
+// 1. PatentUsptoIce (us-patent-application / us-patent-grant v4.x)
+// =========================================================================
+
+priv struct IceNames {
+    pub app_doc: u32
+    pub grant_doc: u32
+    pub abstract_tag: u32
+    pub title: u32
+    pub claims: u32
+    pub claim: u32
+    pub claim_text: u32
+    pub p: u32
+    pub heading: u32
+    pub description: u32
+    pub table: u32
+    pub drawings: u32
+    pub sup: u32
+    pub sub: u32
+    pub maths: u32
+    pub level_attr: u32
+}
+
+priv fn ice_is_registered(n: IceNames, tag: u32) -> bool {
+    tag == n.abstract_tag || tag == n.title || tag == n.claims || tag == n.claim
+        || tag == n.claim_text || tag == n.p || tag == n.heading || tag == n.description
+        || tag == n.table || tag == n.drawings || tag == n.sup || tag == n.sub || tag == n.maths
+}
+
+priv fn ice_is_text(n: IceNames, tag: u32) -> bool {
+    tag == n.abstract_tag || tag == n.title || tag == n.claim_text || tag == n.p
+        || tag == n.heading || tag == n.drawings || tag == n.sup || tag == n.sub
+}
+
+priv struct IceState {
+    pub started: bool
+    pub level: u32
+    pub parents: Map<u32, u32>
+    pub property: Vec<u32>
+    pub text: std.bytes.Bytes
+    pub text_has_content: bool
+    pub claim: std.bytes.Bytes
+    pub claim_has_content: bool
+    pub claims: Vec<std.bytes.Bytes>
+    pub abstract_buf: std.bytes.Bytes
+    pub abstract_has_content: bool
+    pub table_ids: Vec<u32>
+}
+
+priv fn ice_walk(
+    dom: docling.xml.Dom,
+    n: IceNames,
+    mut doc: docling.doc.Doc,
+    mut st: IceState,
+    node: u32,
+    depth: u32,
+) {
+    if depth >= docling.MAX_DEPTH { return }
+    let tag = dom.name(node)
+
+    // startElement
+    if tag == n.app_doc || tag == n.grant_doc {
+        st.started = true
+        st.text.clear()
+        st.text_has_content = false
+    }
+    if ice_is_registered(n, tag) {
+        if tag == n.claim_text && st.property.len() > 0 && st.property[st.property.len() - 1] == n.claim_text && st.text_has_content {
+            let trimmed = docling.text.strip(st.text.view_of())
+            st.claim.push_byte(' ')
+            st.claim.push_bytes(trimmed)
+            if trimmed.len() > 0 { st.claim_has_content = true }
+            st.text.clear()
+            st.text_has_content = false
+        } else if tag == n.heading {
+            let new_level = match dom.attr(node, n.level_attr) {
+                .Some(v) => parse_level_attr(v),
+                .None => 1u32,
+            }
+            st.level = if st.parents.contains(new_level + 1) { new_level + 1 } else { 1u32 }
+        }
+        st.property.push(tag)
+    }
+
+    // Children (characters + nested elements)
+    let c = dom.first(node)
+    while c != docling.xml.NONE {
+        if dom.is_text(c) {
+            if st.property.len() > 0 {
+                let top = st.property[st.property.len() - 1]
+                if ice_is_text(n, top) {
+                    let txt = dom.text(c)
+                    if top == n.sup || top == n.sub {
+                        if st.property.len() >= 2 && ice_is_text(n, st.property[st.property.len() - 2]) {
+                            let styled = if top == n.sup { apply_superscript(txt) } else { apply_subscript(txt) }
+                            if has_non_space(styled.view_of()) { st.text_has_content = true }
+                            st.text.push_bytes(styled.view_of())
+                        }
+                    } else {
+                        if has_non_space(txt) { st.text_has_content = true }
+                        st.text.push_bytes(txt)
+                    }
+                }
+            }
+        } else {
+            ice_walk(dom, n, mut doc, mut st, c, depth + 1)
+        }
+        c = dom.next(c)
+    }
+
+    // endElement
+    if tag == n.app_doc || tag == n.grant_doc {
+        st.property.clear()
+        st.claim.clear()
+        st.claim_has_content = false
+        st.claims.clear()
+        st.abstract_buf.clear()
+        st.abstract_has_content = false
+    }
+    if ice_is_registered(n, tag) && st.property.len() > 0 {
+        let cur = st.property[st.property.len() - 1]
+        st.property.truncate(st.property.len() - 1)
+        if !st.started { return }
+
+        if cur == n.title {
+            if st.text_has_content {
+                let t = docling.text.strip(st.text.view_of())
+                if t.len() > 0 {
+                    let tid = doc.text(.Title, t, parent_at(st.parents, st.level))
+                    st.parents.insert(st.level + 1, tid)
+                    st.level += 1
+                }
+            }
+            st.text.clear()
+            st.text_has_content = false
+        } else if cur == n.abstract_tag {
+            if st.abstract_has_content {
+                let hl: u32 = if st.parents.contains(2u32) { 2u32 } else { 1u32 }
+                let ah = doc.heading("ABSTRACT", hl, parent_at(st.parents, hl))
+                let _ = doc.text(.Paragraph, st.abstract_buf.view_of(), ah)
+            }
+        } else if cur == n.claim_text {
+            if st.text_has_content {
+                let col = collapse_ws(docling.text.strip(st.text.view_of()))
+                if col.len() > 0 {
+                    st.claim.push_byte(' ')
+                    st.claim.push_bytes(col.view_of())
+                    st.claim_has_content = true
+                }
+            }
+            st.text.clear()
+            st.text_has_content = false
+        } else if cur == n.claim {
+            if st.claim_has_content {
+                let ct = docling.text.strip(st.claim.view_of())
+                st.claims.push(make_bytes(ct))
+                st.claim.clear()
+                st.claim_has_content = false
+            }
+        } else if cur == n.claims {
+            if st.claims.len() > 0 {
+                let hl: u32 = if st.parents.contains(2u32) { 2u32 } else { 1u32 }
+                let ch = doc.heading("CLAIMS", hl, parent_at(st.parents, hl))
+                for i in 0..st.claims.len() {
+                    let _ = doc.text(.Paragraph, st.claims[i].view_of(), ch)
+                }
+            }
+        } else if cur == n.p {
+            if st.text_has_content {
+                let col = collapse_ws(docling.text.strip(st.text.view_of()))
+                if col.len() > 0 {
+                    if contains_u32(st.property, n.abstract_tag) {
+                        if st.abstract_has_content { st.abstract_buf.push_byte(' ') }
+                        st.abstract_buf.push_bytes(col.view_of())
+                        st.abstract_has_content = true
+                    } else {
+                        let _ = doc.text(.Paragraph, col.view_of(), parent_at(st.parents, st.level))
+                    }
+                }
+                st.text.clear()
+                st.text_has_content = false
+            }
+        } else if cur == n.heading {
+            if st.text_has_content {
+                let t = docling.text.strip(st.text.view_of())
+                if t.len() > 0 {
+                    let hid = doc.heading(t, st.level, parent_at(st.parents, st.level))
+                    st.parents.insert(st.level + 1, hid)
+                    st.level += 1
+                }
+                st.text.clear()
+                st.text_has_content = false
+            }
+        } else if cur == n.table {
+            let tid = doc.open_table(parent_at(st.parents, st.level))
+            st.table_ids.push(tid)
+        }
+    }
+}
+
+pub fn parse_ice(data: [u8], info: docling.Info) -> docling.doc.Doc fails { docling.Error } {
+    let expanded = expand_uspto_entities(data)
+    let names = docling.xml.Names.new()
+    let n = IceNames {
+        app_doc: names.id("us-patent-application")
+        grant_doc: names.id("us-patent-grant")
+        abstract_tag: names.id("abstract")
+        title: names.id("invention-title")
+        claims: names.id("claims")
+        claim: names.id("claim")
+        claim_text: names.id("claim-text")
+        p: names.id("p")
+        heading: names.id("heading")
+        description: names.id("description")
+        table: names.id("table")
+        drawings: names.id("description-of-drawings")
+        sup: names.id("sup")
+        sub: names.id("sub")
+        maths: names.id("maths")
+        level_attr: names.id("level")
+    }
+    let dom = docling.xml.parse(mut names, move expanded, docling.xml.Options {})?
+    let fname = if info.filename.len() > 0 { info.filename.clone() } else { "file" }
+    let doc = docling.doc.Doc.new(fname.clone())
+    doc.origin = .Some(docling.doc.Origin { mime: "application/xml", hash: 0, filename: fname })
+
+    let parents: Map<u32, u32> = Map.new()
+    parents.insert(1u32, docling.doc.NONE)
+    let st = IceState {
+        started: false
+        level: 1
+        parents
+        property: []
+        text: std.bytes.Bytes.new()
+        text_has_content: false
+        claim: std.bytes.Bytes.new()
+        claim_has_content: false
+        claims: []
+        abstract_buf: std.bytes.Bytes.new()
+        abstract_has_content: false
+        table_ids: []
+    }
+    ice_walk(dom, n, mut doc, mut st, docling.xml.ROOT, 0)
+    populate_uspto_tables(mut doc, data, st.table_ids)?
+    doc
+}
+
+// =========================================================================
+// 2. PatentUsptoGrantV2 (PATDOC v2.5, 2002-2004)
+// =========================================================================
+
+priv struct GrantV2Names {
+    pub patdoc: u32
+    pub pdat: u32
+    pub sdoab: u32
+    pub sdocl: u32
+    pub b540: u32
+    pub cl: u32
+    pub clm: u32
+    pub para: u32
+    pub h: u32
+    pub drwdesc: u32
+    pub sp: u32
+    pub sb: u32
+    pub italic: u32
+    pub cwu: u32
+    pub table: u32
+    pub lvl_attr: u32
+}
+
+priv fn gv2_is_registered(n: GrantV2Names, tag: u32) -> bool {
+    tag == n.pdat || tag == n.sdoab || tag == n.sdocl || tag == n.b540 || tag == n.cl
+        || tag == n.clm || tag == n.para || tag == n.h || tag == n.drwdesc
+        || tag == n.sp || tag == n.sb || tag == n.italic || tag == n.cwu || tag == n.table
+}
+
+priv fn gv2_is_text(n: GrantV2Names, tag: u32) -> bool {
+    tag == n.pdat || tag == n.para || tag == n.h
+}
+
+priv struct GrantV2State {
+    pub started: bool
+    pub level: u32
+    pub parents: Map<u32, u32>
+    pub property: Vec<u32>
+    pub text: std.bytes.Bytes
+    pub claim: std.bytes.Bytes
+    pub claim_has_content: bool
+    pub claims: Vec<std.bytes.Bytes>
+    pub paragraph: std.bytes.Bytes
+    pub abstract_buf: std.bytes.Bytes
+    pub abstract_has_content: bool
+    pub table_ids: Vec<u32>
+}
+
+priv fn gv2_walk(
+    dom: docling.xml.Dom,
+    n: GrantV2Names,
+    mut doc: docling.doc.Doc,
+    mut st: GrantV2State,
+    node: u32,
+    depth: u32,
+) {
+    if depth >= docling.MAX_DEPTH { return }
+    let tag = dom.name(node)
+
+    if tag == n.patdoc {
+        st.started = true
+        st.text.clear()
+    }
+    if gv2_is_registered(n, tag) {
+        if tag == n.h && !contains_u32(st.property, n.sdocl) {
+            let new_level = match dom.attr(node, n.lvl_attr) {
+                .Some(v) => parse_level_attr(v),
+                .None => 1u32,
+            }
+            st.level = if st.parents.contains(new_level + 1) { new_level + 1 } else { 1u32 }
+        }
+        st.property.push(tag)
+    }
+
+    let c = dom.first(node)
+    while c != docling.xml.NONE {
+        if dom.is_text(c) {
+            if st.property.len() > 0 && gv2_is_text(n, st.property[st.property.len() - 1]) {
+                st.text.push_bytes(dom.text(c))
+            }
+        } else {
+            gv2_walk(dom, n, mut doc, mut st, c, depth + 1)
+        }
+        c = dom.next(c)
+    }
+
+    if tag == n.patdoc {
+        st.text.clear()
+        st.property.clear()
+        st.claim.clear()
+        st.claim_has_content = false
+        st.claims.clear()
+        st.paragraph.clear()
+        st.abstract_buf.clear()
+        st.abstract_has_content = false
+    }
+    if gv2_is_registered(n, tag) && st.property.len() > 0 {
+        let cur = st.property[st.property.len() - 1]
+        st.property.truncate(st.property.len() - 1)
+        if !st.started { return }
+
+        if cur == n.pdat {
+            if st.text.len() > 0 {
+                if st.property.len() == 0 {
+                    st.text.clear()
+                    return
+                }
+                let wrapper = st.property[st.property.len() - 1]
+                let styled = if wrapper == n.sp {
+                    apply_superscript(st.text.view_of())
+                } else if wrapper == n.sb {
+                    apply_subscript(st.text.view_of())
+                } else if wrapper == n.italic {
+                    apply_math_italic(st.text.view_of())
+                } else {
+                    make_bytes(st.text.view_of())
+                }
+                let sv = styled.view_of()
+                let st_trim = docling.text.strip(sv)
+                if contains_u32(st.property, n.b540) && st_trim.len() > 0 {
+                    let tid = doc.text(.Title, st_trim, parent_at(st.parents, st.level))
+                    st.parents.insert(st.level + 1, tid)
+                    st.level += 1
+                } else if contains_u32(st.property, n.sdoab) {
+                    if st_trim.len() > 0 { st.abstract_has_content = true }
+                    st.abstract_buf.push_bytes(sv)
+                } else if contains_u32(st.property, n.clm) {
+                    if st_trim.len() > 0 { st.claim_has_content = true }
+                    st.claim.push_bytes(sv)
+                } else if contains_u32(st.property, n.para)
+                    && !contains_u32(st.property, n.clm)
+                    && !contains_u32(st.property, n.sdoab) {
+                    st.paragraph.push_bytes(sv)
+                } else if contains_u32(st.property, n.h)
+                    && !contains_u32(st.property, n.sdocl)
+                    && st_trim.len() > 0 {
+                    let hid = doc.heading(st_trim, st.level, parent_at(st.parents, st.level))
+                    st.parents.insert(st.level + 1, hid)
+                    st.level += 1
+                }
+                st.text.clear()
+            }
+        } else if cur == n.clm {
+            if st.claim_has_content {
+                st.claims.push(make_bytes(docling.text.strip(st.claim.view_of())))
+                st.claim.clear()
+                st.claim_has_content = false
+            }
+        } else if cur == n.cl {
+            if st.claims.len() > 0 {
+                let hl: u32 = if st.parents.contains(2u32) { 2u32 } else { 1u32 }
+                let ch = doc.heading("CLAIMS", hl, parent_at(st.parents, hl))
+                for i in 0..st.claims.len() {
+                    let _ = doc.text(.Paragraph, st.claims[i].view_of(), ch)
+                }
+            }
+        } else if cur == n.sdoab {
+            if st.abstract_has_content {
+                let hl: u32 = if st.parents.contains(2u32) { 2u32 } else { 1u32 }
+                let ah = doc.heading("ABSTRACT", hl, parent_at(st.parents, hl))
+                let _ = doc.text(.Paragraph, docling.text.strip(st.abstract_buf.view_of()), ah)
+            }
+        } else if cur == n.para {
+            let pv = docling.text.strip(st.paragraph.view_of())
+            if pv.len() > 0 && !contains_u32(st.property, n.clm) {
+                let _ = doc.text(.Paragraph, pv, parent_at(st.parents, st.level))
+            } else if contains_u32(st.property, n.clm) {
+                st.claim.push_byte(' ')
+            }
+            st.paragraph.clear()
+        } else if cur == n.table {
+            let tid = doc.open_table(parent_at(st.parents, st.level))
+            st.table_ids.push(tid)
+        }
+    }
+}
+
+pub fn parse_grant_v2(data: [u8], info: docling.Info) -> docling.doc.Doc fails { docling.Error } {
+    let expanded = expand_uspto_entities(data)
+    let names = docling.xml.Names.new()
+    let n = GrantV2Names {
+        patdoc: names.id("PATDOC")
+        pdat: names.id("PDAT")
+        sdoab: names.id("SDOAB")
+        sdocl: names.id("SDOCL")
+        b540: names.id("B540")
+        cl: names.id("CL")
+        clm: names.id("CLM")
+        para: names.id("PARA")
+        h: names.id("H")
+        drwdesc: names.id("DRWDESC")
+        sp: names.id("SP")
+        sb: names.id("SB")
+        italic: names.id("ITALIC")
+        cwu: names.id("CWU")
+        table: names.id("table")
+        lvl_attr: names.id("LVL")
+    }
+    let dom = docling.xml.parse(mut names, move expanded, docling.xml.Options {})?
+    let fname = if info.filename.len() > 0 { info.filename.clone() } else { "file" }
+    let doc = docling.doc.Doc.new(fname.clone())
+    doc.origin = .Some(docling.doc.Origin { mime: "application/xml", hash: 0, filename: fname })
+
+    let parents: Map<u32, u32> = Map.new()
+    parents.insert(1u32, docling.doc.NONE)
+    let st = GrantV2State {
+        started: false
+        level: 1
+        parents
+        property: []
+        text: std.bytes.Bytes.new()
+        claim: std.bytes.Bytes.new()
+        claim_has_content: false
+        claims: []
+        paragraph: std.bytes.Bytes.new()
+        abstract_buf: std.bytes.Bytes.new()
+        abstract_has_content: false
+        table_ids: []
+    }
+    gv2_walk(dom, n, mut doc, mut st, docling.xml.ROOT, 0)
+    populate_uspto_tables(mut doc, data, st.table_ids)?
+    doc
+}
+
+// =========================================================================
+// 3. PatentUsptoAppV1 (patent-application-publication v1.x, 2001-2004)
+// =========================================================================
+
+priv struct AppV1Names {
+    pub app_doc: u32
+    pub drawings: u32
+    pub abstract_tag: u32
+    pub title: u32
+    pub claims: u32
+    pub claim: u32
+    pub claim_text: u32
+    pub number: u32
+    pub paragraph: u32
+    pub heading: u32
+    pub sup: u32
+    pub sub: u32
+    pub table: u32
+    pub math: u32
+    pub lvl_attr: u32
+}
+
+priv fn av1_is_registered(n: AppV1Names, tag: u32) -> bool {
+    tag == n.drawings || tag == n.abstract_tag || tag == n.title || tag == n.claims
+        || tag == n.claim || tag == n.claim_text || tag == n.number || tag == n.paragraph
+        || tag == n.heading || tag == n.sup || tag == n.sub || tag == n.table || tag == n.math
+}
+
+priv fn av1_is_text(n: AppV1Names, tag: u32) -> bool {
+    tag == n.title || tag == n.claim_text || tag == n.paragraph || tag == n.heading
+        || tag == n.sup || tag == n.sub
+}
+
+priv struct AppV1State {
+    pub started: bool
+    pub level: u32
+    pub parents: Map<u32, u32>
+    pub property: Vec<u32>
+    pub text: std.bytes.Bytes
+    pub text_has_content: bool
+    pub claim: std.bytes.Bytes
+    pub claims: Vec<std.bytes.Bytes>
+    pub abstract_buf: std.bytes.Bytes
+    pub table_ids: Vec<u32>
+}
+
+priv fn av1_walk(
+    dom: docling.xml.Dom,
+    n: AppV1Names,
+    mut doc: docling.doc.Doc,
+    mut st: AppV1State,
+    node: u32,
+    depth: u32,
+) {
+    if depth >= docling.MAX_DEPTH { return }
+    let tag = dom.name(node)
+
+    if tag == n.app_doc {
+        st.started = true
+        st.text.clear()
+        st.text_has_content = false
+    }
+    if av1_is_registered(n, tag) {
+        if tag == n.claim_text && st.property.len() > 0 && st.property[st.property.len() - 1] == n.claim_text && st.text_has_content {
+            st.claim.push_byte(' ')
+            st.claim.push_bytes(strip_newlines(st.text.view_of()))
+            st.text.clear()
+            st.text_has_content = false
+        } else if tag == n.heading {
+            let new_level = match dom.attr(node, n.lvl_attr) {
+                .Some(v) => parse_level_attr(v),
+                .None => 1u32,
+            }
+            st.level = if st.parents.contains(new_level + 1) { new_level + 1 } else { 1u32 }
+        }
+        st.property.push(tag)
+    }
+
+    let c = dom.first(node)
+    while c != docling.xml.NONE {
+        if dom.is_text(c) {
+            if st.property.len() > 0 {
+                let top = st.property[st.property.len() - 1]
+                if av1_is_text(n, top) {
+                    let txt = dom.text(c)
+                    if top == n.sup || top == n.sub {
+                        if st.property.len() >= 2 && av1_is_text(n, st.property[st.property.len() - 2]) {
+                            let unesc = unescape_html(txt)
+                            let styled = if top == n.sup { apply_superscript(unesc.view_of()) } else { apply_subscript(unesc.view_of()) }
+                            if has_non_space(styled.view_of()) { st.text_has_content = true }
+                            st.text.push_bytes(styled.view_of())
+                        }
+                    } else {
+                        if has_non_space(txt) { st.text_has_content = true }
+                        st.text.push_bytes(txt)
+                    }
+                }
+            }
+        } else {
+            av1_walk(dom, n, mut doc, mut st, c, depth + 1)
+        }
+        c = dom.next(c)
+    }
+
+    if tag == n.app_doc {
+        st.property.clear()
+        st.abstract_buf.clear()
+        st.claim.clear()
+        st.claims.clear()
+        st.text.clear()
+        st.text_has_content = false
+    }
+    if av1_is_registered(n, tag) && st.property.len() > 0 {
+        let cur = st.property[st.property.len() - 1]
+        st.property.truncate(st.property.len() - 1)
+        if !st.started { return }
+
+        if cur == n.title {
+            let t = docling.text.strip(st.text.view_of())
+            if t.len() > 0 {
+                let tid = doc.text(.Title, t, parent_at(st.parents, st.level))
+                st.parents.insert(st.level + 1, tid)
+                st.level += 1
+            }
+            st.text.clear()
+            st.text_has_content = false
+        } else if cur == n.abstract_tag {
+            if docling.text.strip(st.abstract_buf.view_of()).len() > 0 {
+                let hl: u32 = if st.parents.contains(2u32) { 2u32 } else { 1u32 }
+                let ah = doc.heading("ABSTRACT", hl, parent_at(st.parents, hl))
+                // Upstream passes unstripped `self.abstract.getvalue()`.
+                let _ = doc.text(.Paragraph, st.abstract_buf.view_of(), ah)
+                st.abstract_buf.clear()
+            }
+            st.text.clear()
+            st.text_has_content = false
+        } else if cur == n.claim_text {
+            if st.text.len() > 0 {
+                st.claim.push_bytes(strip_newlines(st.text.view_of()))
+            }
+            st.text.clear()
+            st.text_has_content = false
+        } else if cur == n.claim {
+            let ct = docling.text.strip(st.claim.view_of())
+            if ct.len() > 0 { st.claims.push(make_bytes(ct)) }
+            st.claim.clear()
+        } else if cur == n.claims {
+            if st.claims.len() > 0 {
+                let hl: u32 = if st.parents.contains(2u32) { 2u32 } else { 1u32 }
+                let ch = doc.heading("CLAIMS", hl, parent_at(st.parents, hl))
+                for i in 0..st.claims.len() {
+                    let _ = doc.text(.Paragraph, st.claims[i].view_of(), ch)
+                }
+            }
+        } else if cur == n.paragraph || cur == n.heading {
+            if st.text.len() > 0 && contains_u32(st.property, n.abstract_tag) {
+                st.abstract_buf.push_bytes(st.text.view_of())
+            } else if docling.text.strip(st.text.view_of()).len() > 0 {
+                let col = collapse_ws(st.text.view_of())
+                if cur == n.heading {
+                    let hid = doc.heading(col.view_of(), st.level, parent_at(st.parents, st.level))
+                    st.parents.insert(st.level + 1, hid)
+                    st.level += 1
+                } else {
+                    let _ = doc.text(.Paragraph, col.view_of(), parent_at(st.parents, st.level))
+                }
+            }
+            st.text.clear()
+            st.text_has_content = false
+        } else if cur == n.table {
+            let tid = doc.open_table(parent_at(st.parents, st.level))
+            st.table_ids.push(tid)
+        }
+    }
+}
+
+pub fn parse_app_v1(data: [u8], info: docling.Info) -> docling.doc.Doc fails { docling.Error } {
+    let expanded = expand_uspto_entities(data)
+    let names = docling.xml.Names.new()
+    let n = AppV1Names {
+        app_doc: names.id("patent-application-publication")
+        drawings: names.id("brief-description-of-drawings")
+        abstract_tag: names.id("subdoc-abstract")
+        title: names.id("title-of-invention")
+        claims: names.id("subdoc-claims")
+        claim: names.id("claim")
+        claim_text: names.id("claim-text")
+        number: names.id("number")
+        paragraph: names.id("paragraph")
+        heading: names.id("heading")
+        sup: names.id("superscript")
+        sub: names.id("subscript")
+        table: names.id("table")
+        math: names.id("math-cwu")
+        lvl_attr: names.id("lvl")
+    }
+    let dom = docling.xml.parse(mut names, move expanded, docling.xml.Options {})?
+    let fname = if info.filename.len() > 0 { info.filename.clone() } else { "file" }
+    let doc = docling.doc.Doc.new(fname.clone())
+    doc.origin = .Some(docling.doc.Origin { mime: "application/xml", hash: 0, filename: fname })
+
+    let parents: Map<u32, u32> = Map.new()
+    parents.insert(1u32, docling.doc.NONE)
+    let st = AppV1State {
+        started: false
+        level: 1
+        parents
+        property: []
+        text: std.bytes.Bytes.new()
+        text_has_content: false
+        claim: std.bytes.Bytes.new()
+        claims: []
+        abstract_buf: std.bytes.Bytes.new()
+        table_ids: []
+    }
+    av1_walk(dom, n, mut doc, mut st, docling.xml.ROOT, 0)
+    populate_uspto_tables(mut doc, data, st.table_ids)?
+    doc
+}

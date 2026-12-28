@@ -1,0 +1,275 @@
+/// Unit and deterministic fuzz tests for `docling.odf` (ODT, ODS, ODP).
+namespace docling.odf
+
+priv fn push_u16_le(mut b: std.bytes.Bytes, v: u16) {
+    b.push_byte((v & 0xFF).to_u8())
+    b.push_byte(((v >> 8) & 0xFF).to_u8())
+}
+
+priv fn push_u32_le(mut b: std.bytes.Bytes, v: u32) {
+    b.push_byte((v & 0xFF).to_u8())
+    b.push_byte(((v >> 8) & 0xFF).to_u8())
+    b.push_byte(((v >> 16) & 0xFF).to_u8())
+    b.push_byte(((v >> 24) & 0xFF).to_u8())
+}
+
+priv fn make_zip_pair(n0: [u8], d0: [u8], n1: [u8], d1: [u8]) -> std.bytes.Bytes {
+    let es: [([u8], [u8]); 2] = [(n0, d0), (n1, d1)]
+    make_zip(es)
+}
+
+priv fn make_zip_one(n0: [u8], d0: [u8]) -> std.bytes.Bytes {
+    let es: [([u8], [u8]); 1] = [(n0, d0)]
+    make_zip(es)
+}
+
+/// Build a valid uncompressed (STORE, method=0) ZIP archive from `(name, bytes)` entries.
+priv fn make_zip(entries: [([u8], [u8])]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    let offsets: Vec<u32> = []
+    let crcs: Vec<u32> = []
+
+    for i in 0..entries.len() {
+        let (name, data) = entries[i]
+        let crc = std.hash.crc32(data)
+        offsets.push(out.len().to_u32())
+        crcs.push(crc)
+        push_u32_le(mut out, 0x04034B50u32)
+        push_u16_le(mut out, 20u16)
+        push_u16_le(mut out, 0x0800u16)
+        push_u16_le(mut out, 0u16)
+        push_u16_le(mut out, 0u16)
+        push_u16_le(mut out, 0u16)
+        push_u32_le(mut out, crc)
+        push_u32_le(mut out, data.len().to_u32())
+        push_u32_le(mut out, data.len().to_u32())
+        push_u16_le(mut out, name.len().to_u16())
+        push_u16_le(mut out, 0u16)
+        out.push_bytes(name)
+        out.push_bytes(data)
+    }
+
+    let cd_start = out.len().to_u32()
+    for i in 0..entries.len() {
+        let (name, data) = entries[i]
+        push_u32_le(mut out, 0x02014B50u32)
+        push_u16_le(mut out, 20u16)
+        push_u16_le(mut out, 20u16)
+        push_u16_le(mut out, 0x0800u16)
+        push_u16_le(mut out, 0u16)
+        push_u16_le(mut out, 0u16)
+        push_u16_le(mut out, 0u16)
+        push_u32_le(mut out, crcs[i])
+        push_u32_le(mut out, data.len().to_u32())
+        push_u32_le(mut out, data.len().to_u32())
+        push_u16_le(mut out, name.len().to_u16())
+        push_u16_le(mut out, 0u16)
+        push_u16_le(mut out, 0u16)
+        push_u16_le(mut out, 0u16)
+        push_u16_le(mut out, 0u16)
+        push_u32_le(mut out, 0u32)
+        push_u32_le(mut out, offsets[i])
+        out.push_bytes(name)
+    }
+    let cd_size = out.len().to_u32() - cd_start
+
+    push_u32_le(mut out, 0x06054B50u32)
+    push_u16_le(mut out, 0u16)
+    push_u16_le(mut out, 0u16)
+    push_u16_le(mut out, entries.len().to_u16())
+    push_u16_le(mut out, entries.len().to_u16())
+    push_u32_le(mut out, cd_size)
+    push_u32_le(mut out, cd_start)
+    push_u16_le(mut out, 0u16)
+    out
+}
+
+test "list counter handles hostile 30-digit start values" {
+    let c = ListCounter.parse_start("999999999999999999999999999999")
+    let m1 = format_list_marker_counter(c, "", "", false, "i", false)
+    assert(std.text.from_utf8_slice(m1.view_of())? == "999999999999999999999999999999.")
+    c.increment()
+    let m2 = format_list_marker_counter(c, "", "", false, "i", false)
+    assert(std.text.from_utf8_slice(m2.view_of())? == "1000000000000000000000000000000.")
+
+    let r = format_list_marker(14, "(", ")", true, "I", false)
+    assert(std.text.from_utf8_slice(r.view_of())? == "(XIV)")
+    let l = letter_counter(27, true, false)
+    assert(std.text.from_utf8_slice(l.view_of())? == "aa")
+    let l2 = letter_counter(27, false, true)
+    assert(std.text.from_utf8_slice(l2.view_of())? == "AA")
+}
+
+test "base64 and helper functions" {
+    let dec = decode_base64("SGVsbG8gV29ybGQ=") ?? fail docling.Error.Malformed { what: "b64" }
+    assert(std.text.from_utf8_slice(dec.view_of())? == "Hello World")
+    assert(is_bold_weight("bold"))
+    assert(is_bold_weight("700"))
+    assert(!is_bold_weight("400"))
+    assert(image_can_be_bitmap(true, "image/png", false, ""))
+    assert(!image_can_be_bitmap(true, "image/svg+xml", false, ""))
+    assert(image_can_be_bitmap(false, "", true, "Pictures/a.JPEG"))
+    assert(!image_can_be_bitmap(false, "", true, "Pictures/a.svg"))
+}
+
+test "odt headings lists comments hidden text and tables" {
+    let content = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><office:document-content xmlns:office=\"urn:oasis:names:tc:opendocument:xmlns:office:1.0\" xmlns:text=\"urn:oasis:names:tc:opendocument:xmlns:text:1.0\" xmlns:style=\"urn:oasis:names:tc:opendocument:xmlns:style:1.0\" xmlns:fo=\"urn:oasis:names:tc:opendocument:xmlns:xsl-fo-compatible:1.0\" xmlns:table=\"urn:oasis:names:tc:opendocument:xmlns:table:1.0\" xmlns:dc=\"http://purl.org/dc/elements/1.1/\" xmlns:xlink=\"http://www.w3.org/1999/xlink\"><office:automatic-styles><style:style style:name=\"B\" style:family=\"text\"><style:text-properties fo:font-weight=\"bold\"/></style:style><style:style style:name=\"H\" style:family=\"paragraph\"><style:text-properties text:display=\"none\"/></style:style><text:list-style style:name=\"L1\"><text:list-level-style-number text:level=\"1\" style:num-format=\"1\" style:num-suffix=\".\"/></text:list-style></office:automatic-styles><office:body><office:text><text:h text:outline-level=\"1\">Intro</text:h><text:p>Hello <text:span text:style-name=\"B\">world</text:span><office:annotation><dc:creator>Alice</dc:creator><text:p>Review me</text:p></office:annotation></text:p><text:p text:style-name=\"H\">Secret</text:p><text:list text:style-name=\"L1\"><text:list-item><text:p>One</text:p></text:list-item><text:list-item><text:p>Two</text:p></text:list-item></text:list><table:table><table:table-row><table:table-cell><text:p>A</text:p></table:table-cell><table:table-cell><text:p>B</text:p></table:table-cell></table:table-row></table:table></office:text></office:body></office:document-content>"
+    let zip = make_zip_pair("mimetype", "application/vnd.oasis.opendocument.text", "content.xml", content)
+    let d = convert(zip.view_of(), docling.Info { filename: "sample.odt", dir: "" })?
+    assert(d.name == "sample")
+    let live_tables: u64 = 0
+    for i in 0..d.nodes.len() {
+        if !d.nodes[i].dead && d.nodes[i].kind == .Table { live_tables += 1 }
+    }
+    assert(live_tables == 1)
+    let md = docling.markdown.write(d, docling.markdown.Options {})?
+    let s = std.text.from_utf8_slice(md.view_of())?
+    assert(std.bytes.find(s, 0, s.len(), "## Intro") < s.len())
+    assert(std.bytes.find(s, 0, s.len(), "**world**") < s.len())
+    assert(std.bytes.find(s, 0, s.len(), "Secret") >= s.len()) // hidden -> Invisible layer
+    assert(std.bytes.find(s, 0, s.len(), "1. One") < s.len())
+}
+
+test "ods typed values and repeated cell budget" {
+    let content = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><office:document-content xmlns:office=\"urn:oasis:names:tc:opendocument:xmlns:office:1.0\" xmlns:table=\"urn:oasis:names:tc:opendocument:xmlns:table:1.0\" xmlns:text=\"urn:oasis:names:tc:opendocument:xmlns:text:1.0\"><office:body><office:spreadsheet><table:table table:name=\"S1\"><table:table-row><table:table-cell office:value-type=\"float\" office:value=\"42.0\"/><table:table-cell office:value-type=\"boolean\" office:boolean-value=\"true\"/><table:table-cell office:value-type=\"time\" office:time-value=\"PT1H30M0S\"/></table:table-row><table:table-row table:number-rows-repeated=\"1000000000\"><table:table-cell table:number-columns-repeated=\"1000000000\"/></table:table-row></table:table></office:spreadsheet></office:body></office:document-content>"
+    let zip = make_zip_pair("mimetype", "application/vnd.oasis.opendocument.spreadsheet", "content.xml", content)
+    let d = convert(zip.view_of(), docling.Info { filename: "calc.ods", dir: "" })?
+    let tid: u32 = docling.doc.NONE
+    for i in 0..d.nodes.len() {
+        if !d.nodes[i].dead && d.nodes[i].kind == .Table { tid = i.to_u32(); break }
+    }
+    assert(tid != docling.doc.NONE)
+    let t = d.tables[d.nodes[tid.to_u64()].table.to_u64()]
+    assert(t.rows == 1 && t.cols == 3)
+    assert(std.text.from_utf8_slice(d.get(d.cells[t.start.to_u64() + 0].text))? == "42")
+    assert(std.text.from_utf8_slice(d.get(d.cells[t.start.to_u64() + 1].text))? == "True")
+    assert(std.text.from_utf8_slice(d.get(d.cells[t.start.to_u64() + 2].text))? == "1:30:00")
+}
+
+test "odp slides titles notes and hidden slide" {
+    let content = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><office:document-content xmlns:office=\"urn:oasis:names:tc:opendocument:xmlns:office:1.0\" xmlns:draw=\"urn:oasis:names:tc:opendocument:xmlns:drawing:1.0\" xmlns:presentation=\"urn:oasis:names:tc:opendocument:xmlns:presentation:1.0\" xmlns:style=\"urn:oasis:names:tc:opendocument:xmlns:style:1.0\" xmlns:text=\"urn:oasis:names:tc:opendocument:xmlns:text:1.0\"><office:automatic-styles><style:style style:name=\"dp_hide\" style:family=\"drawing-page\"><style:drawing-page-properties presentation:visibility=\"hidden\"/></style:style></office:automatic-styles><office:body><office:presentation><draw:page draw:name=\"Slide1\"><draw:frame presentation:class=\"title\"><draw:text-box><text:p>Visible Slide</text:p></draw:text-box></draw:frame><presentation:notes><draw:frame presentation:class=\"notes\"><draw:text-box><text:p>Speaker note</text:p></draw:text-box></draw:frame></presentation:notes></draw:page><draw:page draw:name=\"Slide2\" draw:style-name=\"dp_hide\"><draw:frame presentation:class=\"title\"><draw:text-box><text:p>Hidden Slide</text:p></draw:text-box></draw:frame></draw:page></office:presentation></office:body></office:document-content>"
+    let zip = make_zip_pair("mimetype", "application/vnd.oasis.opendocument.presentation", "content.xml", content)
+    let d = convert(zip.view_of(), docling.Info { filename: "deck.odp", dir: "" })?
+    let md = docling.markdown.write(d, docling.markdown.Options {})?
+    let s = std.text.from_utf8_slice(md.view_of())?
+    assert(std.bytes.find(s, 0, s.len(), "Visible Slide") < s.len())
+    assert(std.bytes.find(s, 0, s.len(), "Hidden Slide") >= s.len())
+    assert(std.bytes.find(s, 0, s.len(), "Speaker note") >= s.len())
+}
+
+@overflow(wrap)
+priv fn xorshift64(mut state: u64) -> u64 {
+    let x = state
+    x = x ^ (x << 13)
+    x = x ^ (x >> 7)
+    x = x ^ (x << 17)
+    state = x
+    x
+}
+
+test "odf hostile and mutated archives never trap or hang" {
+    let hostile_xml = "<?xml version=\"1.0\"?><office:document-content xmlns:office=\"urn:oasis:names:tc:opendocument:xmlns:office:1.0\" xmlns:text=\"urn:oasis:names:tc:opendocument:xmlns:text:1.0\" xmlns:table=\"urn:oasis:names:tc:opendocument:xmlns:table:1.0\" xmlns:style=\"urn:oasis:names:tc:opendocument:xmlns:style:1.0\"><office:automatic-styles><style:style style:name=\"S1\" style:family=\"paragraph\" style:parent-style-name=\"S1\"/></office:automatic-styles><office:body><office:text><text:p text:style-name=\"S1\">hi</text:p><table:table><table:table-row table:number-rows-repeated=\"999999\"><table:table-cell table:number-columns-repeated=\"999999\"><text:p>x</text:p></table:table-cell></table:table-row></table:table></office:text></office:body></office:document-content>"
+    // 1. Circular parent style + huge repeats must finish quickly without OOM.
+    let z0 = make_zip_one("content.xml", hostile_xml)
+    let _ = try convert(z0.view_of(), docling.Info { filename: "cyc.odt", dir: "" })
+
+    let base_xml = "<?xml version=\"1.0\"?><office:document-content xmlns:office=\"urn:oasis:names:tc:opendocument:xmlns:office:1.0\" xmlns:text=\"urn:oasis:names:tc:opendocument:xmlns:text:1.0\" xmlns:table=\"urn:oasis:names:tc:opendocument:xmlns:table:1.0\" xmlns:style=\"urn:oasis:names:tc:opendocument:xmlns:style:1.0\"><office:automatic-styles><style:style style:name=\"S1\" style:family=\"paragraph\" style:parent-style-name=\"S1\"/></office:automatic-styles><office:body><office:text><text:p text:style-name=\"S1\">hi</text:p><table:table><table:table-row><table:table-cell><text:p>x</text:p></table:table-cell></table:table-row></table:table></office:text></office:body></office:document-content>"
+    let z_base = make_zip_one("content.xml", base_xml)
+    // 2. Deterministic mutation fuzzing of both XML inside valid ZIP and raw ZIP bytes (300 cases).
+    let tokens: [view str; 8] = [
+        "<text:list><text:list-item>", "</text:list>", "table:number-rows-repeated=\"99999999\"",
+        "<office:annotation><text:p>c</text:p></office:annotation>", "<draw:image xlink:href=\"data:image/png;base64,!!!\"/>",
+        "<text:s text:c=\"9999999\"/>", "<table:table-cell table:number-rows-spanned=\"9999\">", "<!--",
+    ]
+    let rng: u64 = 0x1122_3344_5566_7788
+    for iter in 0..300 {
+        if iter % 3 == 0 {
+            // Mutate raw ZIP bytes
+            let buf = make_bytes(z_base.view_of())
+            let nmut = (xorshift64(mut rng) % 4) + 1
+            for _ in 0..nmut {
+                let v = buf.view_of()
+                if v.len() > 0 {
+                    let pos = xorshift64(mut rng) % v.len()
+                    let b = (xorshift64(mut rng) & 0xFF).to_u8()
+                    let sl = buf.slice_mut(0, v.len())
+                    sl[pos] = b
+                }
+            }
+            let _ = try convert(buf.view_of(), docling.Info { filename: "fuzz.odt", dir: "" })
+        } else {
+            // Mutate content.xml inside valid ZIP
+            let buf = make_bytes(base_xml)
+            let nmut = (xorshift64(mut rng) % 4) + 1
+            for _ in 0..nmut {
+                let v = buf.view_of()
+                let op = xorshift64(mut rng) % 3
+                if op == 0 && v.len() > 0 {
+                    let pos = xorshift64(mut rng) % v.len()
+                    let b = (xorshift64(mut rng) & 0xFF).to_u8()
+                    let sl = buf.slice_mut(0, v.len())
+                    sl[pos] = b
+                } else if op == 1 {
+                    let pos = if v.len() == 0 { 0u64 } else { xorshift64(mut rng) % v.len() }
+                    let tok = tokens[xorshift64(mut rng) % 8]
+                    let nb = std.bytes.Bytes.with_capacity(v.len() + tok.len())
+                    nb.push_bytes(v[0..pos])
+                    nb.push_str(tok)
+                    nb.push_bytes(v[pos..v.len()])
+                    buf = nb
+                } else if v.len() > 4 {
+                    let cut = xorshift64(mut rng) % v.len()
+                    let nb = std.bytes.Bytes.with_capacity(cut)
+                    nb.push_bytes(v[0..cut])
+                    buf = nb
+                }
+            }
+            let z = make_zip_one("content.xml", buf.view_of())
+            let _ = try convert(z.view_of(), docling.Info { filename: "fuzz.odt", dir: "" })
+        }
+    }
+}
+
+priv fn ods_of(rows: str) -> docling.doc.Doc fails { docling.Error } {
+    let xml = "<office:document-content xmlns:office=\"urn:oasis:names:tc:opendocument:xmlns:office:1.0\" xmlns:text=\"urn:oasis:names:tc:opendocument:xmlns:text:1.0\" xmlns:table=\"urn:oasis:names:tc:opendocument:xmlns:table:1.0\"><office:body><office:spreadsheet><table:table table:name=\"T\">$rows</table:table></office:spreadsheet></office:body></office:document-content>"
+    let zip = make_zip_pair(b"mimetype", b"application/vnd.oasis.opendocument.spreadsheet", b"content.xml", xml)
+    convert(zip.view_of(), docling.Info { filename: "t.ods", dir: "" })?
+}
+
+test "a repeated row stores its text once, and each region only reads its own rows" {
+    let long = "x".repeat(1000)
+    let d = ods_of("<table:table-row table:number-rows-repeated=\"5000\"><table:table-cell office:value-type=\"string\"><text:p>$long</text:p></table:table-cell></table:table-row>")?
+    assert d.tables[d.tables.len()-1].rows == 5000
+    assert d.pool.len() < 10000
+    let gap = "<table:table-row><table:table-cell/></table:table-row>"
+    let e = ods_of("<table:table-row><table:table-cell office:value-type=\"float\" office:value=\"1.50\"/></table:table-row>$gap<table:table-row><table:table-cell/><table:table-cell office:value-type=\"float\" office:value=\"2.0\"/></table:table-row>$gap<table:table-row><table:table-cell office:value-type=\"string\"><text:p>z</text:p></table:table-cell></table:table-row>")?
+    assert e.cells.len() == 3
+    assert std.bytes.eq(e.get(e.cells[0].text), "1.50") && std.bytes.eq(e.get(e.cells[1].text), "2") && std.bytes.eq(e.get(e.cells[2].text), "z")
+}
+
+test "rich cells repeated without end are too large, not a full memory" {
+    let long = "x".repeat(20000)
+    let r = try ods_of("<table:table-row table:number-rows-repeated=\"100000\"><table:table-cell office:value-type=\"string\"><text:p>$long</text:p><text:p>b</text:p></table:table-cell></table:table-row>")
+    assert r.is_err()
+}
+
+test "a comment in a repeated cell goes to the end of the document, and a slide's table shows its text" {
+    let ns = "xmlns:office=\"urn:oasis:names:tc:opendocument:xmlns:office:1.0\" xmlns:text=\"urn:oasis:names:tc:opendocument:xmlns:text:1.0\" xmlns:table=\"urn:oasis:names:tc:opendocument:xmlns:table:1.0\" xmlns:draw=\"urn:oasis:names:tc:opendocument:xmlns:drawing:1.0\" xmlns:dc=\"http://purl.org/dc/elements/1.1/\""
+    let note = "<office:annotation><dc:creator>Ann</dc:creator><text:p>c</text:p></office:annotation>"
+    let table = "<table:table><table:table-row><table:table-cell><text:p>a$note</text:p></table:table-cell><table:table-cell table:number-columns-repeated=\"2\"><text:p>b$note</text:p></table:table-cell><table:table-cell table:number-columns-repeated=\"1\"><text:p>b$note</text:p></table:table-cell></table:table-row></table:table>"
+    let xml = "<office:document-content $ns><office:body><office:text>$table</office:text></office:body></office:document-content>"
+    let zip = make_zip_pair(b"mimetype", b"application/vnd.oasis.opendocument.text", b"content.xml", xml)
+    let d = convert(zip.view_of(), docling.Info { filename: "t.odt", dir: "" })?
+    let attached: u64 = 0
+    let rest: u64 = 0
+    for n in d.nodes {
+        if n.label != .CommentSection { continue }
+        if n.parent == docling.doc.BODY { rest += 1 } else { attached += 1 }
+    }
+    assert attached == 1
+    assert rest == 2
+    let slide = "<office:document-content $ns><office:body><office:presentation><draw:page><draw:frame>$table</draw:frame></draw:page></office:presentation></office:body></office:document-content>"
+    let zip2 = make_zip_pair(b"mimetype", b"application/vnd.oasis.opendocument.presentation", b"content.xml", slide)
+    let e = convert(zip2.view_of(), docling.Info { filename: "t.odp", dir: "" })?
+    assert std.bytes.eq(e.get(e.cells[0].text), "ac\nAnn None")
+}

@@ -1,0 +1,85 @@
+namespace docling.zip
+
+/// A stored member `a` with the content `hi`.
+priv fn sample() -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    let crc = std.hash.crc32("hi")
+    b.push_bytes("PK\x03\x04\x14\x00\x00\x00\x00\x00\x00\x00\x00\x00")
+    push32(mut b, crc)
+    push32(mut b, 2)
+    push32(mut b, 2)
+    b.push_bytes("\x01\x00\x00\x00ahi")
+    let dir = b.len().to_u32()
+    b.push_bytes("PK\x01\x02\x14\x00\x14\x00\x00\x00\x00\x00\x00\x00\x00\x00")
+    push32(mut b, crc)
+    push32(mut b, 2)
+    push32(mut b, 2)
+    b.push_bytes("\x01\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00")
+    push32(mut b, 0)
+    b.push_bytes("a")
+    let size = b.len().to_u32() - dir
+    b.push_bytes("PK\x05\x06\x00\x00\x00\x00\x01\x00\x01\x00")
+    push32(mut b, size)
+    push32(mut b, dir)
+    b.push_bytes("\x00\x00")
+    b
+}
+
+priv fn push32(mut b: std.bytes.Bytes, x: u32) {
+    for i in 0u32..4u32 { b.push_byte(((x >> (i * 8)) & 0xFF).to_u8()) }
+}
+
+test "reads a member, also with bytes in front of the archive" {
+    let raw = sample()
+    let z = open(raw)?
+    assert z.count() == 1
+    assert z.find("b") == .None
+    let a = z.read("a")? ?? []
+    assert std.bytes.eq(a, "hi")
+    let more = std.bytes.Bytes.new()
+    more.push_bytes("junk")
+    more.push_bytes(raw)
+    let y = open(more)?
+    assert std.bytes.eq(y.read("a")? ?? [], "hi")
+}
+
+test "every cut and every flipped byte is an error or a clean read, never a trap" {
+    let raw = sample()
+    for n in 0..raw.len() {
+        let r = try { open(raw.view_range(0, n))?.count() } catch { _ => 0u64 }
+        assert r == 0
+    }
+    for i in 0..raw.len() {
+        for bit in 0u8..8u8 {
+            let b = raw.clone()
+            b.set(i, b.byte(i) ^ (1u8 << bit))
+            let _ = try {
+                let z = open(b)?
+                let n: u64 = 0
+                for k in 0..z.count() { n += z.read_at(k)?.len() }
+                n
+            } catch { _ => 0u64 }
+        }
+    }
+}
+
+test "a name in the Unicode extra field replaces the plain one if its checksum fits" {
+    let raw = sample()
+    let dir = raw.len() - 22 - 47
+    let extra = std.bytes.Bytes.new()
+    extra.push_bytes("up\x06\x00\x01")
+    push32(mut extra, std.hash.crc32("a"))
+    extra.push_byte('b')
+    let b = std.bytes.Bytes.new()
+    b.push_bytes(raw.view_range(0, dir + 30))
+    b.push_byte(extra.len().to_u8())
+    b.push_bytes(raw.view_range(dir + 31, dir + 47))
+    b.push_bytes(extra)
+    b.push_bytes("PK\x05\x06\x00\x00\x00\x00\x01\x00\x01\x00")
+    push32(mut b, (47 + extra.len()).to_u32())
+    push32(mut b, dir.to_u32())
+    b.push_bytes("\x00\x00")
+    let z = open(b)?
+    assert z.find("a") == .None
+    assert std.bytes.eq(z.read("b")? ?? [], "hi")
+}

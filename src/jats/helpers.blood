@@ -1,0 +1,358 @@
+/// Pure helpers for `docling.jats`: inline segments, whitespace normalization, TeX delimiter
+/// stripping, formatting flags, and citation formatting.
+namespace docling.jats
+
+pub struct InlineSegment {
+    pub label: docling.doc.Label
+    pub text: std.bytes.Bytes
+    pub fmt: u8
+    pub has_link: bool
+    pub hyperlink: std.bytes.Bytes
+}
+
+pub fn make_bytes(s: [u8]) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    b.push_bytes(s)
+    b
+}
+
+pub fn eq_bytes(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+/// Python `" ".join(text.split())` (splits on any Unicode whitespace run).
+pub fn normalize_whitespace(s: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    let first = true
+    while i < s.len() {
+        while i < s.len() && docling.text.is_space(docling.text.char_at(s, i)) {
+            i += docling.text.char_len(s, i)
+        }
+        if i >= s.len() { break }
+        let start = i
+        while i < s.len() && !docling.text.is_space(docling.text.char_at(s, i)) {
+            i += docling.text.char_len(s, i)
+        }
+        if !first { out.push_byte(' ') }
+        first = false
+        out.push_bytes(s[start..i])
+    }
+    out
+}
+
+/// Match `JatsDocumentBackend._normalize_xml_line_breaks`.
+pub fn normalize_xml_line_breaks(s: [u8]) -> std.bytes.Bytes {
+    if std.bytes.find_byte(s, 0, s.len(), '\n') >= s.len() {
+        return make_bytes(s)
+    }
+    // Split on `\n`
+    let starts: Vec<u64> = []
+    let ends: Vec<u64> = []
+    let pos: u64 = 0
+    while true {
+        let nl = std.bytes.find_byte(s, pos, s.len(), '\n')
+        starts.push(pos)
+        ends.push(nl)
+        if nl >= s.len() { break }
+        pos = nl + 1
+    }
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let n = starts.len()
+    // chunks[0].rstrip(" \t")
+    let e0 = ends[0]
+    while e0 > starts[0] && (s[e0 - 1] == ' ' || s[e0 - 1] == '\t') { e0 -= 1 }
+    out.push_bytes(s[starts[0]..e0])
+
+    // middle chunks: strip(" \t"), keep if non-empty
+    if n > 2 {
+        for k in 1..n - 1 {
+            let cs = starts[k]
+            let ce = ends[k]
+            while cs < ce && (s[cs] == ' ' || s[cs] == '\t') { cs += 1 }
+            while ce > cs && (s[ce - 1] == ' ' || s[ce - 1] == '\t') { ce -= 1 }
+            if cs < ce {
+                out.push_byte(' ')
+                out.push_bytes(s[cs..ce])
+            }
+        }
+    }
+
+    // chunks[-1].lstrip(" \t")
+    let last_s = starts[n - 1]
+    let last_e = ends[n - 1]
+    while last_s < last_e && (s[last_s] == ' ' || s[last_s] == '\t') { last_s += 1 }
+    out.push_byte(' ')
+    out.push_bytes(s[last_s..last_e])
+    out
+}
+
+/// Match `JatsDocumentBackend._strip_tex_delimiters`.
+pub fn strip_tex_delimiters(tex: [u8]) -> Option<std.bytes.Bytes> {
+    let s = docling.text.strip(tex)
+    if s.len() == 0 { return .None }
+    let inner = if s.len() > 4 && s[0] == '$' && s[1] == '$' && s[s.len() - 2] == '$' && s[s.len() - 1] == '$' {
+        docling.text.strip(s[2..s.len() - 2])
+    } else if s.len() > 2 && s[0] == '$' && s[s.len() - 1] == '$' {
+        docling.text.strip(s[1..s.len() - 1])
+    } else {
+        s
+    }
+    if inner.len() == 0 { return .None }
+    .Some(make_bytes(inner))
+}
+
+/// Merge JATS formatting tag into existing formatting bitmask (`0` = no formatting).
+pub fn merge_formatting(fmt: u8, tag: [u8]) -> u8 {
+    if eq_bytes(tag, "bold") { return fmt | docling.doc.PLAIN | docling.doc.BOLD }
+    if eq_bytes(tag, "italic") { return fmt | docling.doc.PLAIN | docling.doc.ITALIC }
+    if eq_bytes(tag, "underline") { return fmt | docling.doc.PLAIN | docling.doc.UNDERLINE }
+    if eq_bytes(tag, "strike") { return fmt | docling.doc.PLAIN | docling.doc.STRIKE }
+    if eq_bytes(tag, "sub") {
+        let base = (fmt | docling.doc.PLAIN) & (0xFFu8 ^ docling.doc.SUPER)
+        return base | docling.doc.SUB
+    }
+    if eq_bytes(tag, "sup") {
+        let base = (fmt | docling.doc.PLAIN) & (0xFFu8 ^ docling.doc.SUB)
+        return base | docling.doc.SUPER
+    }
+    fmt
+}
+
+pub fn is_ordered_list_type(list_type: [u8]) -> bool {
+    let s = docling.text.strip(list_type)
+    if s.len() == 0 { return false }
+    let low = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let c = s[i]
+        low.push_byte(if c >= 'A' && c <= 'Z' { c + 32 } else { c })
+    }
+    let v = low.view_of()
+    eq_bytes(v, "order") || eq_bytes(v, "alpha-lower") || eq_bytes(v, "alpha-upper")
+        || eq_bytes(v, "roman-lower") || eq_bytes(v, "roman-upper")
+}
+
+/// Append text run to `segments`, coalescing when label/fmt/hyperlink match.
+pub fn append_run(
+    mut segments: Vec<InlineSegment>,
+    raw_text: [u8],
+    fmt: u8,
+    has_link: bool,
+    hyperlink: [u8],
+) {
+    let text = normalize_xml_line_breaks(raw_text)
+    if text.len() == 0 { return }
+    if segments.len() > 0 {
+        let last = segments.len() - 1
+        if segments[last].label == .Text
+            && segments[last].fmt == fmt
+            && segments[last].has_link == has_link
+            && (!has_link || eq_bytes(segments[last].hyperlink.view_of(), hyperlink)) {
+            segments[last].text.push_bytes(text.view_of())
+            return
+        }
+    }
+    segments.push(InlineSegment {
+        label: .Text
+        text
+        fmt
+        has_link
+        hyperlink: if has_link { make_bytes(hyperlink) } else { std.bytes.Bytes.new() }
+    })
+}
+
+pub fn extend_segments(mut segments: Vec<InlineSegment>, move more: Vec<InlineSegment>) {
+    for seg in move more {
+        if seg.label == .Text {
+            append_run(mut segments, seg.text.view_of(), seg.fmt, seg.has_link, seg.hyperlink.view_of())
+        } else {
+            segments.push(move seg)
+        }
+    }
+}
+
+pub fn as_footnote_segments(mut segments: Vec<InlineSegment>) {
+    for i in 0..segments.len() {
+        if segments[i].label == .Text {
+            segments[i].label = .Footnote
+        }
+    }
+}
+
+pub fn trim_segment_edges(move segments: Vec<InlineSegment>) -> Vec<InlineSegment> {
+    let n = segments.len()
+    let start: u64 = 0
+    while start < n {
+        let v = segments[start].text.view_of()
+        let a = docling.text.strip_start(v)
+        if a < v.len() {
+            segments[start].text = make_bytes(v[a..v.len()])
+            break
+        }
+        start += 1
+    }
+    let end = n
+    while end > start {
+        let v = segments[end - 1].text.view_of()
+        let b = docling.text.strip_end(v)
+        if b > 0 {
+            segments[end - 1].text = make_bytes(v[0..b])
+            break
+        }
+        end -= 1
+    }
+    let out: Vec<InlineSegment> = []
+    let idx: u64 = 0
+    for seg in move segments {
+        if idx >= start && idx < end && seg.text.len() > 0 {
+            out.push(move seg)
+        }
+        idx += 1
+    }
+    out
+}
+
+pub fn emit_inline(
+    mut doc: docling.doc.Doc,
+    parent: u32,
+    move raw_segments: Vec<InlineSegment>,
+    layer: docling.doc.Layer,
+    always_group: bool,
+) {
+    let segments = trim_segment_edges(move raw_segments)
+    if segments.len() == 0 { return }
+    let container = if segments.len() > 1 || always_group {
+        let g = doc.group(.Inline, "group", parent)
+        doc.set_layer(g, layer)
+        g
+    } else {
+        parent
+    }
+    for seg in move segments {
+        let id = doc.text(seg.label, seg.text.view_of(), container)
+        doc.set_layer(id, layer)
+        if seg.fmt != 0 { doc.set_fmt(id, seg.fmt) }
+        if seg.has_link { doc.set_href(id, seg.hyperlink.view_of()) }
+    }
+}
+
+/// Check if the last code point of `s` is Unicode space.
+pub fn ends_with_space(s: [u8]) -> bool {
+    if s.len() == 0 { return false }
+    let i = s.len() - 1
+    while i > 0 && (s[i] & 0xC0) == 0x80 { i -= 1 }
+    docling.text.is_space(docling.text.char_at(s, i))
+}
+
+/// Check if the first code point of `s` is Unicode space.
+pub fn starts_with_space(s: [u8]) -> bool {
+    if s.len() == 0 { return false }
+    docling.text.is_space(docling.text.char_at(s, 0))
+}
+
+pub struct CitationFields {
+    pub author_names: std.bytes.Bytes
+    pub title: std.bytes.Bytes
+    pub source: std.bytes.Bytes
+    pub year: std.bytes.Bytes
+    pub volume: std.bytes.Bytes
+    pub page: std.bytes.Bytes
+    pub pub_id: std.bytes.Bytes
+    pub publisher_name: std.bytes.Bytes
+    pub publisher_loc: std.bytes.Bytes
+}
+
+priv fn rstrip_bytes(mut b: std.bytes.Bytes, strip_dot: bool, strip_space: bool) {
+    let v = b.view_of()
+    let e = v.len()
+    while e > 0 {
+        let c = v[e - 1]
+        if (strip_dot && c == '.') || (strip_space && c == ' ') {
+            e -= 1
+        } else {
+            break
+        }
+    }
+    if e < v.len() {
+        let trimmed = make_bytes(v[0..e])
+        b = trimmed
+    }
+}
+
+/// Flatten structured `<element-citation>` fields to string matching `_parse_element_citation`.
+pub fn flatten_citation(c: CitationFields) -> std.bytes.Bytes {
+    let text = std.bytes.Bytes.new()
+    if c.author_names.len() > 0 {
+        let av = c.author_names.view_of()
+        let ae = av.len()
+        while ae > 0 && av[ae - 1] == '.' { ae -= 1 }
+        text.push_bytes(av[0..ae])
+        text.push_str(". ")
+    }
+    if c.title.len() > 0 {
+        text.push_bytes(c.title.view_of())
+        text.push_str(". ")
+    }
+    if c.source.len() > 0 {
+        text.push_bytes(c.source.view_of())
+        text.push_str(". ")
+    }
+    if c.publisher_name.len() > 0 {
+        if c.publisher_loc.len() > 0 {
+            text.push_bytes(c.publisher_loc.view_of())
+            text.push_str(": ")
+        }
+        text.push_bytes(c.publisher_name.view_of())
+        text.push_str(". ")
+    }
+    if c.volume.len() > 0 {
+        rstrip_bytes(mut text, true, true)
+        text.push_byte(' ')
+        text.push_bytes(c.volume.view_of())
+        text.push_str(". ")
+    }
+    if c.page.len() > 0 {
+        rstrip_bytes(mut text, true, true)
+        if c.volume.len() > 0 { text.push_byte(':') }
+        text.push_bytes(c.page.view_of())
+        text.push_str(". ")
+    }
+    if c.year.len() > 0 {
+        rstrip_bytes(mut text, true, true)
+        text.push_str(" (")
+        text.push_bytes(c.year.view_of())
+        text.push_str(").")
+    }
+    if c.pub_id.len() > 0 {
+        rstrip_bytes(mut text, true, false)
+        text.push_str(". ")
+        text.push_bytes(c.pub_id.view_of())
+    }
+    text
+}
+
+/// Extract an HTML table span attribute (`colspan`/`rowspan`) matching `HTMLDocumentBackend._get_cell_spans`.
+pub fn extract_html_span(s: [u8], max_limit: u32) -> u32 {
+    if s.len() == 0 { return 1 }
+    // `s[0].isnumeric()` (ASCII digit check covers standard HTML spans)
+    if s[0] < '0' || s[0] > '9' { return 1 }
+    let i: u64 = 0
+    while i < s.len() && s[i] == '0' { i += 1 }
+    let dstart = i
+    while i < s.len() && s[i] >= '0' && s[i] <= '9' { i += 1 }
+    let digits = s[dstart..i]
+    if digits.len() == 0 { return 1 }
+    if digits.len() > 5 {
+        return std.num.min(65534u32, max_limit)
+    }
+    let val: u32 = 0
+    for k in 0..digits.len() {
+        val = val * 10 + (digits[k] - '0').to_u32()
+    }
+    if val <= 1 { 1 } else if val > max_limit { max_limit } else { val }
+}
+

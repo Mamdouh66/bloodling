@@ -1,0 +1,1336 @@
+/// JATS XML converter (`docling.jats`), porting `docling/backend/xml/jats_backend.py`.
+namespace docling.jats
+
+/// Convert JATS XML bytes into a `DoclingDocument`.
+pub fn convert(data: [u8], info: docling.Info) -> docling.doc.Doc fails { docling.Error } {
+    let names = docling.xml.Names.new()
+    let jn = intern_names(mut names)
+    let dom = docling.xml.parse(mut names, data.to_vec(), docling.xml.Options { markup: jn.markup })?
+
+    let stem = info.stem()
+    let doc_name = if stem.len() > 0 { stem } else { "file" }
+    let fname = if info.filename.len() > 0 { info.filename.clone() } else { "file" }
+
+    let doc = docling.doc.Doc.new(doc_name)
+    doc.origin = .Some(docling.doc.Origin {
+        mime: "application/xml"
+        hash: 0
+        filename: fname
+    })
+
+    let hlevel: u32 = 0
+    let title = parse_title(dom, jn)
+    let root = doc.text(.Title, title.view_of(), docling.doc.BODY)
+
+    add_authors(dom, jn, mut doc, root, docling.odf.derive_sip_key(data))
+    add_abstracts(dom, names, jn, mut doc, root, mut hlevel)
+
+    // First `//body[not(ancestor::sub-article or ancestor::response)]`
+    let body = find_outside_sub_article(dom, jn, jn.body)
+    if body != docling.xml.NONE {
+        let _ = walk_linear(dom, names, jn, mut doc, root, body, 0, false, "", mut hlevel, 0)
+    }
+
+    // First `//back[not(ancestor::sub-article or ancestor::response)]`
+    let back = find_outside_sub_article(dom, jn, jn.back)
+    if back != docling.xml.NONE {
+        let _ = walk_linear(dom, names, jn, mut doc, root, back, 0, false, "", mut hlevel, 0)
+    }
+
+    // Top-level `<sub-article>` and `<response>` elements in document order.
+    let n_nodes = dom.len()
+    for i in 0..n_nodes {
+        let nm = dom.name(i)
+        if (nm == jn.sub_article || nm == jn.response) && !in_sub_article(dom, jn, i) {
+            add_sub_article(dom, names, jn, mut doc, root, i, mut hlevel, 0)
+        }
+    }
+
+    // Author footnotes and article statements as furniture.
+    add_statements(dom, names, jn, mut doc, root, mut hlevel)
+
+    doc
+}
+
+// =========================================================================
+// Tree traversal & text extraction helpers
+// =========================================================================
+
+priv fn in_sub_article(dom: docling.xml.Dom, jn: JatsNames, node: u32) -> bool {
+    let p = dom.parent(node)
+    while p != docling.xml.NONE {
+        let nm = dom.name(p)
+        if nm == jn.sub_article || nm == jn.response { return true }
+        p = dom.parent(p)
+    }
+    false
+}
+
+priv fn find_outside_sub_article(dom: docling.xml.Dom, jn: JatsNames, tag: u32) -> u32 {
+    let n = dom.len()
+    let i = dom.find_from(0, n, tag)
+    while i != docling.xml.NONE {
+        if !in_sub_article(dom, jn, i) { return i }
+        i = dom.find_from(i + 1, n, tag)
+    }
+    docling.xml.NONE
+}
+
+priv fn push_replace_nl(mut out: std.bytes.Bytes, s: [u8]) {
+    for i in 0..s.len() {
+        out.push_byte(if s[i] == '\n' { ' ' } else { s[i] })
+    }
+}
+
+/// Match `JatsDocumentBackend._get_text(node)` (skips `disp-formula` and `inline-formula`,
+/// replaces `\n` with `" "`).
+priv fn get_text_into(dom: docling.xml.Dom, jn: JatsNames, node: u32, depth: u32, mut out: std.bytes.Bytes) {
+    if depth >= docling.MAX_DEPTH { return }
+    let nm = dom.name(node)
+    let skip_self = nm == jn.disp_formula || nm == jn.inline_formula
+    let c = dom.first(node)
+    let seen_elem = false
+    while c != docling.xml.NONE {
+        if dom.is_text(c) {
+            if !skip_self || seen_elem {
+                push_replace_nl(mut out, dom.text(c))
+            }
+        } else {
+            seen_elem = true
+            let cname = dom.name(c)
+            if cname != jn.disp_formula && cname != jn.inline_formula {
+                get_text_into(dom, jn, c, depth + 1, mut out)
+            }
+        }
+        c = dom.next(c)
+    }
+}
+
+priv fn get_text(dom: docling.xml.Dom, jn: JatsNames, node: u32) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    get_text_into(dom, jn, node, 0, mut out)
+    out
+}
+
+/// Match `JatsDocumentBackend._get_node_text(node)`: `" ".join(" ".join(node.itertext()).split())`.
+priv fn get_node_text(dom: docling.xml.Dom, node: u32) -> std.bytes.Bytes {
+    let raw = std.bytes.Bytes.new()
+    let first = true
+    for c in node..dom.end(node) {
+        if dom.is_text(c) {
+            if !first { raw.push_byte(' ') }
+            first = false
+            raw.push_bytes(dom.text(c))
+        }
+    }
+    normalize_whitespace(raw.view_of())
+}
+
+/// Match `JatsDocumentBackend._get_label(node)`.
+priv fn get_label(dom: docling.xml.Dom, jn: JatsNames, node: u32) -> std.bytes.Bytes {
+    let lbl = dom.child(node, jn.label)
+    if lbl == docling.xml.NONE { return std.bytes.Bytes.new() }
+    let t = get_text(dom, jn, lbl)
+    make_bytes(docling.text.strip(t.view_of()))
+}
+
+/// Match `JatsDocumentBackend._get_heading_text(nodes)` over direct `title|label` children.
+priv fn get_heading_text(dom: docling.xml.Dom, jn: JatsNames, parent_node: u32) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    let c = dom.first(parent_node)
+    while c != docling.xml.NONE {
+        let nm = dom.name(c)
+        if nm == jn.title || nm == jn.label {
+            let t = get_text(dom, jn, c)
+            let tr = docling.text.strip(t.view_of())
+            if tr.len() > 0 {
+                if out.len() > 0 { out.push_byte(' ') }
+                out.push_bytes(tr)
+            }
+        }
+        c = dom.next(c)
+    }
+    out
+}
+
+priv fn find_metadata(dom: docling.xml.Dom, jn: JatsNames) -> u32 {
+    let n = dom.len()
+    let m = dom.find_from(0, n, jn.article_meta)
+    if m != docling.xml.NONE { return m }
+    dom.find_from(0, n, jn.book_part_meta)
+}
+
+// =========================================================================
+// Metadata: title, authors, abstracts, statements
+// =========================================================================
+
+priv fn parse_title(dom: docling.xml.Dom, jn: JatsNames) -> std.bytes.Bytes {
+    // XPath: `.//article-meta/title-group | .//collection-meta/title-group | .//book-meta/title-group | .//book-part-meta/title-group`
+    // In lxml union order is document order!
+    let out = std.bytes.Bytes.new()
+    let first_group = true
+    let n = dom.len()
+    for i in 0..n {
+        if dom.name(i) != jn.title_group { continue }
+        let p = dom.parent(i)
+        if p == docling.xml.NONE { continue }
+        let pn = dom.name(p)
+        if pn != jn.article_meta && pn != jn.collection_meta && pn != jn.book_meta && pn != jn.book_part_meta {
+            continue
+        }
+        let gbuf = std.bytes.Bytes.new()
+        let first_part = true
+        let c = dom.first(i)
+        while c != docling.xml.NONE {
+            let cn = dom.name(c)
+            if cn == jn.article_title || cn == jn.subtitle || cn == jn.title || cn == jn.label {
+                let norm = normalize_whitespace(dom.head_text(c))
+                if !first_part { gbuf.push_byte(' ') }
+                first_part = false
+                gbuf.push_bytes(norm.view_of())
+            }
+            c = dom.next(c)
+        }
+        let trimmed = docling.text.strip(gbuf.view_of())
+        if !first_group { out.push_str(" - ") }
+        first_group = false
+        out.push_bytes(trimmed)
+    }
+    out
+}
+
+priv fn parse_structured_name(
+    dom: docling.xml.Dom,
+    jn: JatsNames,
+    name_node: u32,
+    citation_order: bool,
+) -> std.bytes.Bytes {
+    let tags: [u32; 4] = if citation_order {
+        [jn.surname, jn.given_names, docling.xml.NONE, docling.xml.NONE]
+    } else {
+        [jn.prefix, jn.given_names, jn.surname, jn.suffix]
+    }
+    let count: u64 = if citation_order { 2 } else { 4 }
+    let parts = std.bytes.Bytes.new()
+    for ti in 0..count {
+        let tag = tags[ti]
+        let c = dom.first(name_node)
+        while c != docling.xml.NONE {
+            if dom.name(c) == tag {
+                let t = get_node_text(dom, c)
+                if t.len() > 0 {
+                    if parts.len() > 0 { parts.push_byte(' ') }
+                    parts.push_bytes(t.view_of())
+                }
+            }
+            c = dom.next(c)
+        }
+    }
+    if parts.len() > 0 {
+        return normalize_whitespace(parts.view_of())
+    }
+    get_node_text(dom, name_node)
+}
+
+priv fn parse_name_alternatives(dom: docling.xml.Dom, jn: JatsNames, node: u32) -> std.bytes.Bytes {
+    let order: [u32; 4] = [jn.name, jn.string_name, jn.collab_name, jn.collab]
+    for ti in 0..4 {
+        let tag = order[ti]
+        let c = dom.first(node)
+        while c != docling.xml.NONE {
+            if dom.name(c) == tag {
+                let res = if tag == jn.name {
+                    parse_structured_name(dom, jn, c, false)
+                } else {
+                    get_node_text(dom, c)
+                }
+                if res.len() > 0 { return res }
+            }
+            c = dom.next(c)
+        }
+    }
+    std.bytes.Bytes.new()
+}
+
+priv fn parse_contrib_name(dom: docling.xml.Dom, jn: JatsNames, author_node: u32) -> std.bytes.Bytes {
+    let c = dom.first(author_node)
+    while c != docling.xml.NONE {
+        if dom.name(c) == jn.name {
+            let r = parse_structured_name(dom, jn, c, false)
+            if r.len() > 0 { return r }
+        }
+        c = dom.next(c)
+    }
+    c = dom.first(author_node)
+    while c != docling.xml.NONE {
+        if dom.name(c) == jn.string_name {
+            let r = get_node_text(dom, c)
+            if r.len() > 0 { return r }
+        }
+        c = dom.next(c)
+    }
+    c = dom.first(author_node)
+    while c != docling.xml.NONE {
+        if dom.name(c) == jn.name_alternatives {
+            let r = parse_name_alternatives(dom, jn, c)
+            if r.len() > 0 { return r }
+        }
+        c = dom.next(c)
+    }
+    let collab_tags: [u32; 2] = [jn.collab_name, jn.collab]
+    for ti in 0..2 {
+        c = dom.first(author_node)
+        while c != docling.xml.NONE {
+            if dom.name(c) == collab_tags[ti] {
+                let r = get_node_text(dom, c)
+                if r.len() > 0 { return r }
+            }
+            c = dom.next(c)
+        }
+    }
+    let alt_tags: [u32; 2] = [jn.collab_name_alternatives, jn.collab_alternatives]
+    for ti in 0..2 {
+        c = dom.first(author_node)
+        while c != docling.xml.NONE {
+            if dom.name(c) == alt_tags[ti] {
+                let r = parse_name_alternatives(dom, jn, c)
+                if r.len() > 0 { return r }
+            }
+            c = dom.next(c)
+        }
+    }
+    if dom.child(author_node, jn.anonymous) != docling.xml.NONE {
+        return make_bytes("Anonymous")
+    }
+    std.bytes.Bytes.new()
+}
+
+/// The place of a text in a list, by content. `key` guards against ids chosen to collide.
+priv fn position(map: std.SecureMap<str, u64>, text: [u8]) -> Option<u64> {
+    let s = std.text.from_utf8_slice(text) ?? return .None
+    match try map.get(s) { .Ok(i) => .Some(i), .Err(_) => .None }
+}
+
+priv fn remember(mut map: std.SecureMap<str, u64>, text: [u8], at: u64) {
+    let _ = map.insert((std.text.from_utf8_slice(text) ?? return).clone(), at)
+}
+
+priv fn add_authors(dom: docling.xml.Dom, jn: JatsNames, mut doc: docling.doc.Doc, root: u32, key: std.crypto.SipKey) {
+    let meta = find_metadata(dom, jn)
+    if meta == docling.xml.NONE { return }
+
+    // Map `aff[@id]` -> affiliation string.
+    let aff_at: std.SecureMap<str, u64> = std.SecureMap.with_key(key)
+    let aff_vals: Vec<std.bytes.Bytes> = []
+    let meta_end = dom.end(meta)
+    let a = dom.find_from(meta + 1, meta_end, jn.aff)
+    while a != docling.xml.NONE {
+        if dom.attr(a, jn.id_attr) is .Some(aid) {
+            let joined = std.bytes.Bytes.new()
+            let first = true
+            for k in a..dom.end(a) {
+                if dom.is_text(k) {
+                    let tv = dom.text(k)
+                    if docling.text.strip(tv).len() > 0 {
+                        if !first { joined.push_str(", ") }
+                        first = false
+                        push_replace_nl(mut joined, tv)
+                    }
+                }
+            }
+            let aff_str = joined
+            let lbl = dom.child(a, jn.label)
+            if lbl != docling.xml.NONE {
+                let ltxt = dom.head_text(lbl)
+                if ltxt.len() > 0 {
+                    let pref = std.bytes.Bytes.with_capacity(ltxt.len() + 2)
+                    pref.push_bytes(ltxt)
+                    pref.push_str(", ")
+                    let av = aff_str.view_of()
+                    let pv = pref.view_of()
+                    if av.len() >= pv.len() && eq_bytes(av[0..pv.len()], pv) {
+                        aff_str = make_bytes(av[pv.len()..av.len()])
+                    }
+                }
+            }
+            // Overwrite if duplicate id (matching Python dict(zip(...))).
+            if position(aff_at, aid) is .Some(idx) {
+                aff_vals[idx] = aff_str
+            } else {
+                remember(mut aff_at, aid, aff_vals.len())
+                aff_vals.push(move aff_str)
+            }
+        }
+        a = dom.find_from(a + 1, meta_end, jn.aff)
+    }
+
+    let author_names = std.bytes.Bytes.new()
+    let seen_affs: Vec<std.bytes.Bytes> = []
+    let seen_at: std.SecureMap<str, u64> = std.SecureMap.with_key(key)
+
+    // `.//contrib-group/contrib[@contrib-type="author"]`
+    let cg = dom.find_from(meta + 1, meta_end, jn.contrib_group)
+    while cg != docling.xml.NONE {
+        let ch = dom.first(cg)
+        while ch != docling.xml.NONE {
+            if dom.name(ch) == jn.contrib {
+                if dom.attr(ch, jn.contrib_type) is .Some(ct) && eq_bytes(ct, "author") {
+                    let aname = parse_contrib_name(dom, jn, ch)
+                    if aname.len() > 0 {
+                        if author_names.len() > 0 { author_names.push_str(", ") }
+                        author_names.push_bytes(aname.view_of())
+                        // Collect affiliations from direct `xref[@ref-type="aff"]`
+                        let xr = dom.first(ch)
+                        while xr != docling.xml.NONE {
+                            if dom.name(xr) == jn.xref {
+                                if dom.attr(xr, jn.ref_type) is .Some(rt) && eq_bytes(rt, "aff") {
+                                    if dom.attr(xr, jn.rid) is .Some(rid_val) {
+                                        // Split rid_val on Unicode whitespace (IDREFS)
+                                        let pos: u64 = 0
+                                        while pos < rid_val.len() {
+                                            while pos < rid_val.len() && docling.text.is_space(docling.text.char_at(rid_val, pos)) {
+                                                pos += docling.text.char_len(rid_val, pos)
+                                            }
+                                            if pos >= rid_val.len() { break }
+                                            let rs = pos
+                                            while pos < rid_val.len() && !docling.text.is_space(docling.text.char_at(rid_val, pos)) {
+                                                pos += docling.text.char_len(rid_val, pos)
+                                            }
+                                            let tok = rid_val[rs..pos]
+                                            if position(aff_at, tok) is .Some(idx) {
+                                                let v = aff_vals[idx].view_of()
+                                                if position(seen_at, v) is .None {
+                                                    remember(mut seen_at, v, seen_affs.len())
+                                                    seen_affs.push(make_bytes(v))
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            xr = dom.next(xr)
+                        }
+                    }
+                }
+            }
+            ch = dom.next(ch)
+        }
+        cg = dom.find_from(cg + 1, meta_end, jn.contrib_group)
+    }
+
+    if author_names.len() > 0 {
+        let _ = doc.text(.Paragraph, author_names.view_of(), root)
+    }
+    if seen_affs.len() > 0 {
+        let aff_joined = std.bytes.Bytes.new()
+        for i in 0..seen_affs.len() {
+            if i > 0 { aff_joined.push_str("; ") }
+            aff_joined.push_bytes(seen_affs[i].view_of())
+        }
+        if aff_joined.len() > 0 {
+            let _ = doc.text(.Paragraph, aff_joined.view_of(), root)
+        }
+    }
+}
+
+priv fn abstract_section_has_content(dom: docling.xml.Dom, jn: JatsNames, sec: u32, depth: u32) -> bool {
+    if depth >= docling.MAX_DEPTH { return false }
+    let c = dom.first(sec)
+    while c != docling.xml.NONE {
+        let nm = dom.name(c)
+        if nm == jn.p {
+            let raw = std.bytes.Bytes.new()
+            dom.push_text(c, mut raw)
+            if docling.text.strip(raw.view_of()).len() > 0 { return true }
+        } else if nm == jn.sec {
+            if abstract_section_has_content(dom, jn, c, depth + 1) { return true }
+        }
+        c = dom.next(c)
+    }
+    false
+}
+
+priv fn abstract_section_title(dom: docling.xml.Dom, jn: JatsNames, sec: u32) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    let c = dom.first(sec)
+    while c != docling.xml.NONE {
+        let nm = dom.name(c)
+        if nm == jn.title || nm == jn.label {
+            let t = get_node_text(dom, c)
+            if t.len() > 0 {
+                if out.len() > 0 { out.push_byte(' ') }
+                out.push_bytes(t.view_of())
+            }
+        }
+        c = dom.next(c)
+    }
+    out
+}
+
+priv fn add_abstract_content(
+    dom: docling.xml.Dom,
+    names: docling.xml.Names,
+    jn: JatsNames,
+    mut doc: docling.doc.Doc,
+    parent: u32,
+    sec: u32,
+    level: u32,
+    mut hlevel: u32,
+    depth: u32,
+) {
+    if depth >= docling.MAX_DEPTH { return }
+    // First emit direct non-empty `<p>` children.
+    let c = dom.first(sec)
+    while c != docling.xml.NONE {
+        if dom.name(c) == jn.p {
+            let raw = std.bytes.Bytes.new()
+            dom.push_text(c, mut raw)
+            if docling.text.strip(raw.view_of()).len() > 0 {
+                let _ = walk_linear(dom, names, jn, mut doc, parent, c, 0, false, "", mut hlevel, 0)
+            }
+        }
+        c = dom.next(c)
+    }
+    // Then emit direct `<sec>` children that have content.
+    c = dom.first(sec)
+    while c != docling.xml.NONE {
+        if dom.name(c) == jn.sec && abstract_section_has_content(dom, jn, c, depth + 1) {
+            let stitle = abstract_section_title(dom, jn, c)
+            if stitle.len() > 0 {
+                let clamped = if level > 100 { 100u32 } else { level }
+                let h = doc.heading(stitle.view_of(), clamped, parent)
+                add_abstract_content(dom, names, jn, mut doc, h, c, level + 1, mut hlevel, depth + 1)
+            } else {
+                add_abstract_content(dom, names, jn, mut doc, parent, c, level, mut hlevel, depth + 1)
+            }
+        }
+        c = dom.next(c)
+    }
+}
+
+priv fn add_abstracts(
+    dom: docling.xml.Dom,
+    names: docling.xml.Names,
+    jn: JatsNames,
+    mut doc: docling.doc.Doc,
+    root: u32,
+    mut hlevel: u32,
+) {
+    let n = dom.len()
+    let a = dom.find_from(0, n, jn.abstract_tag)
+    while a != docling.xml.NONE {
+        if abstract_section_has_content(dom, jn, a, 0) {
+            let stitle = abstract_section_title(dom, jn, a)
+            let htext: [u8] = if stitle.len() > 0 { stitle.view_of() } else { "Abstract" }
+            let ah = doc.heading(htext, hlevel + 1, root)
+            add_abstract_content(dom, names, jn, mut doc, ah, a, hlevel + 2, mut hlevel, 0)
+        }
+        a = dom.find_from(a + 1, n, jn.abstract_tag)
+    }
+}
+
+priv fn add_statements(
+    dom: docling.xml.Dom,
+    names: docling.xml.Names,
+    jn: JatsNames,
+    mut doc: docling.doc.Doc,
+    root: u32,
+    mut hlevel: u32,
+) {
+    let meta = find_metadata(dom, jn)
+    if meta == docling.xml.NONE { return }
+    // Collect direct matches in source order:
+    // permissions/copyright-statement | permissions/license/license-p | funding-group/funding-statement | author-notes/fn
+    let c = dom.first(meta)
+    while c != docling.xml.NONE {
+        let nm = dom.name(c)
+        if nm == jn.permissions {
+            let p = dom.first(c)
+            while p != docling.xml.NONE {
+                let pnm = dom.name(p)
+                if pnm == jn.copyright_statement {
+                    let segs = walk_linear(dom, names, jn, mut doc, root, p, 0, false, "", mut hlevel, 0)
+                    emit_inline(mut doc, root, move segs, .Furniture, false)
+                } else if pnm == jn.license {
+                    let lp = dom.first(p)
+                    while lp != docling.xml.NONE {
+                        if dom.name(lp) == jn.license_p {
+                            let segs = walk_linear(dom, names, jn, mut doc, root, lp, 0, false, "", mut hlevel, 0)
+                            emit_inline(mut doc, root, move segs, .Furniture, false)
+                        }
+                        lp = dom.next(lp)
+                    }
+                }
+                p = dom.next(p)
+            }
+        } else if nm == jn.funding_group {
+            let f = dom.first(c)
+            while f != docling.xml.NONE {
+                if dom.name(f) == jn.funding_statement {
+                    let segs = walk_linear(dom, names, jn, mut doc, root, f, 0, false, "", mut hlevel, 0)
+                    emit_inline(mut doc, root, move segs, .Furniture, false)
+                }
+                f = dom.next(f)
+            }
+        } else if nm == jn.author_notes {
+            let f = dom.first(c)
+            while f != docling.xml.NONE {
+                if dom.name(f) == jn.fn_tag {
+                    let merged: Vec<InlineSegment> = []
+                    let raw_segs = walk_inline_formula(dom, names, jn, f, 0, false, "", true, 0)
+                    extend_segments(mut merged, move raw_segs)
+                    as_footnote_segments(mut merged)
+                    emit_inline(mut doc, root, move merged, .Furniture, false)
+                }
+                f = dom.next(f)
+            }
+        }
+        c = dom.next(c)
+    }
+}
+
+// =========================================================================
+// Inline formula, footnotes, figures, tables, citations, equations, code
+// =========================================================================
+
+priv fn is_math_element(names: docling.xml.Names, name_id: u32) -> bool {
+    let t = names.text(name_id)
+    // In lxml: `tag.endswith("}math")` — matches namespaced MathML (`mml:math` or `*:math`), NOT bare `math`.
+    let colon = std.bytes.find_byte(t, 0, t.len(), ':')
+    if colon >= t.len() { return false }
+    eq_bytes(t[colon + 1..t.len()], "math")
+}
+
+priv fn walk_inline_formula(
+    dom: docling.xml.Dom,
+    names: docling.xml.Names,
+    jn: JatsNames,
+    node: u32,
+    fmt: u8,
+    has_link: bool,
+    hyperlink: [u8],
+    resolve_ext_links: bool,
+    depth: u32,
+) -> Vec<InlineSegment> {
+    let segments: Vec<InlineSegment> = []
+    if depth >= docling.MAX_DEPTH { return segments }
+    let nm = dom.name(node)
+    let cur_fmt = merge_formatting(fmt, names.text(nm))
+    let cur_has_link = has_link
+    let cur_href = make_bytes(hyperlink)
+    if resolve_ext_links && (nm == jn.ext_link || nm == jn.uri) {
+        if parse_ext_href(dom, jn, node) is .Some(h) {
+            cur_has_link = true
+            cur_href = h
+        }
+    }
+
+    let c = dom.first(node)
+    while c != docling.xml.NONE {
+        if dom.is_text(c) {
+            let norm = normalize_xml_line_breaks(dom.text(c))
+            if norm.len() > 0 {
+                segments.push(InlineSegment {
+                    label: .Text
+                    text: norm
+                    fmt: cur_fmt
+                    has_link: cur_has_link
+                    hyperlink: if cur_has_link { make_bytes(cur_href.view_of()) } else { std.bytes.Bytes.new() }
+                })
+            }
+        } else {
+            let cname = dom.name(c)
+            if is_math_element(names, cname) {
+                // Skip MathML.
+            } else if cname == jn.tex_math {
+                let t = dom.head_text(c)
+                if strip_tex_delimiters(t) is .Some(formula) {
+                    segments.push(InlineSegment {
+                        label: .Formula
+                        text: formula
+                        fmt: 0
+                        has_link: cur_has_link
+                        hyperlink: if cur_has_link { make_bytes(cur_href.view_of()) } else { std.bytes.Bytes.new() }
+                    })
+                }
+            } else {
+                let child_segs = walk_inline_formula(
+                    dom, names, jn, c, cur_fmt, cur_has_link, cur_href.view_of(), resolve_ext_links, depth + 1
+                )
+                if cname == jn.p
+                    && segments.len() > 0
+                    && child_segs.len() > 0
+                    && !ends_with_space(segments[segments.len() - 1].text.view_of())
+                    && !starts_with_space(child_segs[0].text.view_of()) {
+                    segments.push(InlineSegment {
+                        label: .Text
+                        text: make_bytes(" ")
+                        fmt: 0
+                        has_link: false
+                        hyperlink: std.bytes.Bytes.new()
+                    })
+                }
+                for seg in move child_segs { segments.push(move seg) }
+            }
+        }
+        c = dom.next(c)
+    }
+    segments
+}
+
+priv fn add_figure_captions(
+    dom: docling.xml.Dom,
+    jn: JatsNames,
+    mut doc: docling.doc.Doc,
+    parent: u32,
+    node: u32,
+) {
+    let lbl = get_label(dom, jn, node)
+    let cap = std.bytes.Bytes.new()
+    let cap_node = dom.child(node, jn.caption)
+    if cap_node != docling.xml.NONE {
+        let cp = dom.first(cap_node)
+        while cp != docling.xml.NONE {
+            if !dom.is_text(cp) && dom.find(cp, jn.supplementary_material) == docling.xml.NONE {
+                let t = get_text(dom, jn, cp)
+                let tr = docling.text.strip(t.view_of())
+                cap.push_bytes(tr)
+                cap.push_byte(' ')
+            }
+            cp = dom.next(cp)
+        }
+    }
+    let cap_trimmed = docling.text.strip(cap.view_of())
+    let fig_text = std.bytes.Bytes.with_capacity(lbl.len() + 1 + cap_trimmed.len())
+    fig_text.push_bytes(lbl.view_of())
+    if lbl.len() > 0 && cap_trimmed.len() > 0 { fig_text.push_byte(' ') }
+    fig_text.push_bytes(cap_trimmed)
+
+    let cap_id: u32 = if fig_text.len() > 0 {
+        // Upstream calls `doc.add_text(label=CAPTION, text=fig_text)` with parent=None -> BODY.
+        doc.text(.Caption, fig_text.view_of(), docling.doc.BODY)
+    } else {
+        docling.doc.NONE
+    }
+
+    let pic_id = doc.picture(parent)
+    if cap_id != docling.doc.NONE {
+        doc.add_caption(pic_id, cap_id)
+    }
+
+    // Source-authored `<alt-text>` description on `<fig>` (not on `<table-wrap>`).
+    if dom.name(node) == jn.fig {
+        let alt_count: u64 = 0
+        let first_alt: u32 = docling.xml.NONE
+        let c = dom.first(node)
+        while c != docling.xml.NONE {
+            if dom.name(c) == jn.alt_text {
+                if alt_count == 0 { first_alt = c }
+                alt_count += 1
+            }
+            c = dom.next(c)
+        }
+        let desc = if alt_count == 1 { get_node_text(dom, first_alt) } else { std.bytes.Bytes.new() }
+        if desc.len() == 0 && alt_count <= 1 {
+            // Check `graphic | alternatives/graphic`
+            let g_count: u64 = 0
+            let first_g: u32 = docling.xml.NONE
+            let ch = dom.first(node)
+            while ch != docling.xml.NONE {
+                if dom.name(ch) == jn.graphic {
+                    if g_count == 0 { first_g = ch }
+                    g_count += 1
+                } else if dom.name(ch) == jn.alternatives {
+                    let ag = dom.first(ch)
+                    while ag != docling.xml.NONE {
+                        if dom.name(ag) == jn.graphic {
+                            if g_count == 0 { first_g = ag }
+                            g_count += 1
+                        }
+                        ag = dom.next(ag)
+                    }
+                }
+                ch = dom.next(ch)
+            }
+            if g_count == 1 && dom.parent(first_g) == node {
+                let ga_count: u64 = 0
+                let first_ga: u32 = docling.xml.NONE
+                let gc = dom.first(first_g)
+                while gc != docling.xml.NONE {
+                    if dom.name(gc) == jn.alt_text {
+                        if ga_count == 0 { first_ga = gc }
+                        ga_count += 1
+                    }
+                    gc = dom.next(gc)
+                }
+                if ga_count == 1 {
+                    desc = get_node_text(dom, first_ga)
+                }
+            }
+        }
+        if desc.len() > 0 {
+            let m_idx = doc.meta(pic_id)
+            doc.metas[m_idx].description = doc.put(desc.view_of())
+        }
+    }
+}
+
+priv fn has_graphic_child_or_alt(dom: docling.xml.Dom, jn: JatsNames, node: u32) -> bool {
+    if dom.child(node, jn.graphic) != docling.xml.NONE { return true }
+    let c = dom.first(node)
+    while c != docling.xml.NONE {
+        if dom.name(c) == jn.alternatives && dom.child(c, jn.graphic) != docling.xml.NONE {
+            return true
+        }
+        c = dom.next(c)
+    }
+    false
+}
+
+priv fn add_table_footnotes(
+    dom: docling.xml.Dom,
+    names: docling.xml.Names,
+    jn: JatsNames,
+    mut doc: docling.doc.Doc,
+    table_id: u32,
+    wrap_node: u32,
+) {
+    // `table-wrap-foot/fn | table-wrap-foot/fn-group/fn` in document order.
+    let c = dom.first(wrap_node)
+    while c != docling.xml.NONE {
+        if dom.name(c) == jn.table_wrap_foot {
+            let f = dom.first(c)
+            while f != docling.xml.NONE {
+                let fnm = dom.name(f)
+                if fnm == jn.fn_tag {
+                    emit_one_table_footnote(dom, names, jn, mut doc, table_id, f)
+                } else if fnm == jn.fn_group {
+                    let g = dom.first(f)
+                    while g != docling.xml.NONE {
+                        if dom.name(g) == jn.fn_tag {
+                            emit_one_table_footnote(dom, names, jn, mut doc, table_id, g)
+                        }
+                        g = dom.next(g)
+                    }
+                }
+                f = dom.next(f)
+            }
+        }
+        c = dom.next(c)
+    }
+}
+
+priv fn emit_one_table_footnote(
+    dom: docling.xml.Dom,
+    names: docling.xml.Names,
+    jn: JatsNames,
+    mut doc: docling.doc.Doc,
+    table_id: u32,
+    fn_node: u32,
+) {
+    let merged: Vec<InlineSegment> = []
+    let raw = walk_inline_formula(dom, names, jn, fn_node, 0, false, "", true, 0)
+    extend_segments(mut merged, move raw)
+    let trimmed = trim_segment_edges(move merged)
+    if trimmed.len() == 0 { return }
+    as_footnote_segments(mut trimmed)
+    let fn_id = doc.text(.Footnote, "", table_id)
+    let container = if trimmed.len() == 1 {
+        doc.group(.Inline, "group", fn_id)
+    } else {
+        fn_id
+    }
+    emit_inline(mut doc, container, move trimmed, .Body, false)
+    doc.add_footnote(table_id, fn_id)
+}
+
+priv fn add_tables(
+    dom: docling.xml.Dom,
+    names: docling.xml.Names,
+    jn: JatsNames,
+    mut doc: docling.doc.Doc,
+    parent: u32,
+    wrap_node: u32,
+) {
+    let tbl_node = dom.child(wrap_node, jn.table)
+    if tbl_node == docling.xml.NONE {
+        let c = dom.first(wrap_node)
+        while c != docling.xml.NONE {
+            if dom.name(c) == jn.alternatives {
+                let t = dom.child(c, jn.table)
+                if t != docling.xml.NONE { tbl_node = t; break }
+            }
+            c = dom.next(c)
+        }
+    }
+    if tbl_node == docling.xml.NONE {
+        if has_graphic_child_or_alt(dom, jn, wrap_node) {
+            add_figure_captions(dom, jn, mut doc, parent, wrap_node)
+        }
+        return
+    }
+
+    // Label: upstream uses `node.xpath("label")[0].text or ""`
+    let lbl_node = dom.child(wrap_node, jn.label)
+    let lbl: [u8] = if lbl_node != docling.xml.NONE { dom.head_text(lbl_node) } else { "" }
+
+    // Caption
+    let cap = std.bytes.Bytes.new()
+    let cap_node = dom.child(wrap_node, jn.caption)
+    if cap_node != docling.xml.NONE {
+        let cp = dom.first(cap_node)
+        while cp != docling.xml.NONE {
+            if !dom.is_text(cp) && dom.find(cp, jn.supplementary_material) == docling.xml.NONE {
+                let t = get_text(dom, jn, cp)
+                let tr = docling.text.strip(t.view_of())
+                cap.push_bytes(tr)
+                cap.push_byte(' ')
+            }
+            cp = dom.next(cp)
+        }
+    }
+    let cap_trimmed = docling.text.strip(cap.view_of())
+    let tbl_text = std.bytes.Bytes.with_capacity(lbl.len() + 1 + cap_trimmed.len())
+    tbl_text.push_bytes(lbl)
+    if lbl.len() > 0 && cap_trimmed.len() > 0 { tbl_text.push_byte(' ') }
+    tbl_text.push_bytes(cap_trimmed)
+
+    let cap_id: u32 = if tbl_text.len() > 0 {
+        doc.text(.Caption, tbl_text.view_of(), docling.doc.BODY)
+    } else {
+        docling.doc.NONE
+    }
+    let table_id = doc.open_table(parent)
+    if cap_id != docling.xml.NONE {
+        doc.add_caption(table_id, cap_id)
+    }
+    if !parse_jats_table(dom, names, jn, tbl_node, mut doc, table_id) {
+        doc.remove(table_id)
+        return
+    }
+    add_table_footnotes(dom, names, jn, mut doc, table_id, wrap_node)
+}
+
+priv fn add_footnote_group(
+    dom: docling.xml.Dom,
+    names: docling.xml.Names,
+    jn: JatsNames,
+    mut doc: docling.doc.Doc,
+    parent: u32,
+    node: u32,
+    hlevel: u32,
+) {
+    let fn_nodes: Vec<u32> = []
+    let c = dom.first(node)
+    while c != docling.xml.NONE {
+        if dom.name(c) == jn.fn_tag {
+            let segs = trim_segment_edges(
+                walk_inline_formula(dom, names, jn, c, 0, false, "", true, 0)
+            )
+            if segs.len() > 0 { fn_nodes.push(c) }
+        }
+        c = dom.next(c)
+    }
+    if fn_nodes.len() == 0 { return }
+
+    let tnode = dom.child(node, jn.title)
+    let tbuf = if tnode != docling.xml.NONE { get_node_text(dom, tnode) } else { std.bytes.Bytes.new() }
+    let title_text: [u8] = if tbuf.len() > 0 { tbuf.view_of() } else { "Footnotes" }
+    let h = doc.heading(title_text, hlevel + 1, parent)
+    let grp = doc.group(.List, "footnotes", h)
+    for fi in 0..fn_nodes.len() {
+        let segs = trim_segment_edges(
+            walk_inline_formula(dom, names, jn, fn_nodes[fi], 0, false, "", true, 0)
+        )
+        as_footnote_segments(mut segs)
+        let li = doc.list_item("", false, "", grp)
+        emit_inline(mut doc, li, move segs, .Body, true)
+    }
+}
+
+priv fn parse_element_citation(dom: docling.xml.Dom, jn: JatsNames, node: u32) -> std.bytes.Bytes {
+    let cf = CitationFields {
+        author_names: std.bytes.Bytes.new()
+        title: std.bytes.Bytes.new()
+        source: std.bytes.Bytes.new()
+        year: std.bytes.Bytes.new()
+        volume: std.bytes.Bytes.new()
+        page: std.bytes.Bytes.new()
+        pub_id: std.bytes.Bytes.new()
+        publisher_name: std.bytes.Bytes.new()
+        publisher_loc: std.bytes.Bytes.new()
+    }
+    let end = dom.end(node)
+
+    // `.//name` in citation order (surname, given-names)
+    let nm = dom.find_from(node + 1, end, jn.name)
+    while nm != docling.xml.NONE {
+        let s = parse_structured_name(dom, jn, nm, true)
+        if s.len() > 0 {
+            if cf.author_names.len() > 0 { cf.author_names.push_str(", ") }
+            cf.author_names.push_bytes(s.view_of())
+        }
+        nm = dom.find_from(nm + 1, end, jn.name)
+    }
+    let etal = dom.find_from(node + 1, end, jn.etal)
+    if etal != docling.xml.NONE {
+        let et = dom.head_text(etal)
+        if cf.author_names.len() > 0 { cf.author_names.push_str(", ") }
+        if et.len() > 0 { cf.author_names.push_bytes(et) } else { cf.author_names.push_str("et al.") }
+    }
+
+    // First matching direct title child in priority order.
+    let ttags: [u32; 6] = [jn.article_title, jn.chapter_title, jn.data_title, jn.issue_title, jn.part_title, jn.trans_title]
+    let tnode: u32 = docling.xml.NONE
+    for ti in 0..6 {
+        let ch = dom.child(node, ttags[ti])
+        if ch != docling.xml.NONE { tnode = ch; break }
+    }
+    if tnode != docling.xml.NONE {
+        cf.title = get_text(dom, jn, tnode)
+    } else {
+        cf.title = normalize_whitespace(dom.head_text(node))
+    }
+
+    let s_node = dom.child(node, jn.source)
+    if s_node != docling.xml.NONE { cf.source = normalize_whitespace(dom.head_text(s_node)) }
+    let y_node = dom.child(node, jn.year)
+    if y_node != docling.xml.NONE { cf.year = normalize_whitespace(dom.head_text(y_node)) }
+    let pn_node = dom.child(node, jn.publisher_name)
+    if pn_node != docling.xml.NONE { cf.publisher_name = normalize_whitespace(dom.head_text(pn_node)) }
+    let pl_node = dom.child(node, jn.publisher_loc)
+    if pl_node != docling.xml.NONE { cf.publisher_loc = normalize_whitespace(dom.head_text(pl_node)) }
+    let v_node = dom.child(node, jn.volume)
+    if v_node != docling.xml.NONE { cf.volume = normalize_whitespace(dom.head_text(v_node)) }
+
+    // `pub-id` direct children
+    let c = dom.first(node)
+    while c != docling.xml.NONE {
+        if dom.name(c) == jn.pub_id {
+            let id_type_opt = match dom.attr(c, jn.assigning_authority) {
+                .Some(v) if v.len() > 0 => Option.Some(v),
+                _ => dom.attr(c, jn.pub_id_type),
+            }
+            let id_text = dom.head_text(c)
+            if id_type_opt is .Some(it_raw) && it_raw.len() > 0 && id_text.len() > 0 {
+                let it_nl = std.bytes.Bytes.with_capacity(it_raw.len())
+                push_replace_nl(mut it_nl, it_raw)
+                let it_s = docling.text.strip(it_nl.view_of())
+                let tx_nl = std.bytes.Bytes.with_capacity(id_text.len())
+                push_replace_nl(mut tx_nl, id_text)
+                let tx_s = docling.text.strip(tx_nl.view_of())
+                if cf.pub_id.len() > 0 { cf.pub_id.push_str(", ") }
+                for k in 0..it_s.len() {
+                    let ch = it_s[k]
+                    cf.pub_id.push_byte(if ch >= 'a' && ch <= 'z' { ch - 32 } else { ch })
+                }
+                cf.pub_id.push_str(": ")
+                cf.pub_id.push_bytes(tx_s)
+            }
+        }
+        c = dom.next(c)
+    }
+
+    // Pages: `elocation-id` or `fpage` (+ optional `lpage`)
+    let eloc = dom.child(node, jn.elocation_id)
+    if eloc != docling.xml.NONE {
+        cf.page = normalize_whitespace(dom.head_text(eloc))
+    } else {
+        let fp = dom.child(node, jn.fpage)
+        if fp != docling.xml.NONE {
+            cf.page = normalize_whitespace(dom.head_text(fp))
+            let lp = dom.child(node, jn.lpage)
+            if lp != docling.xml.NONE {
+                let lpt = normalize_whitespace(dom.head_text(lp))
+                if lpt.len() > 0 {
+                    cf.page.push_str("\u{2013}")
+                    cf.page.push_bytes(lpt.view_of())
+                }
+            }
+        }
+    }
+
+    flatten_citation(cf)
+}
+
+priv fn add_mixed_citation(
+    dom: docling.xml.Dom,
+    names: docling.xml.Names,
+    jn: JatsNames,
+    mut doc: docling.doc.Doc,
+    parent: u32,
+    node: u32,
+    mut hlevel: u32,
+    depth: u32,
+) {
+    let segs = trim_segment_edges(
+        walk_linear(dom, names, jn, mut doc, parent, node, 0, false, "", mut hlevel, depth + 1)
+    )
+    let is_list_parent = doc.nodes[parent.to_u64()].kind == .Group && doc.nodes[parent.to_u64()].label == .List
+    if !is_list_parent {
+        emit_inline(mut doc, parent, move segs, .Body, false)
+    } else if segs.len() == 1 && segs[0].label == .Text {
+        let li = doc.list_item(segs[0].text.view_of(), false, "", parent)
+        if segs[0].fmt != 0 { doc.set_fmt(li, segs[0].fmt) }
+        if segs[0].has_link { doc.set_href(li, segs[0].hyperlink.view_of()) }
+    } else {
+        let li = doc.list_item("", false, "", parent)
+        emit_inline(mut doc, li, move segs, .Body, false)
+    }
+}
+
+priv fn add_code_block(dom: docling.xml.Dom, jn: JatsNames, mut doc: docling.doc.Doc, parent: u32, node: u32) {
+    let raw = std.bytes.Bytes.new()
+    dom.push_text(node, mut raw)
+    let rv = raw.view_of()
+    // `.strip("\n")`
+    let s: u64 = 0
+    while s < rv.len() && rv[s] == '\n' { s += 1 }
+    let e = rv.len()
+    while e > s && rv[e - 1] == '\n' { e -= 1 }
+    let code = rv[s..e]
+    if docling.text.strip(code).len() == 0 { return }
+    let hint: [u8] = match dom.attr(node, jn.language) {
+        .Some(v) => v,
+        .None => "",
+    }
+    let lang = docling.language.detect(code, hint)
+    let _ = doc.code(code, lang, parent)
+}
+
+priv fn add_sub_article(
+    dom: docling.xml.Dom,
+    names: docling.xml.Names,
+    jn: JatsNames,
+    mut doc: docling.doc.Doc,
+    parent: u32,
+    node: u32,
+    mut hlevel: u32,
+    depth: u32,
+) {
+    if depth >= docling.MAX_DEPTH { return }
+    // `front-stub/title-group/article-title | front/article-meta/title-group/article-title`
+    let title_node: u32 = docling.xml.NONE
+    let c = dom.first(node)
+    while c != docling.xml.NONE {
+        let nm = dom.name(c)
+        if nm == jn.front_stub {
+            let tg = dom.child(c, jn.title_group)
+            if tg != docling.xml.NONE {
+                let at = dom.child(tg, jn.article_title)
+                if at != docling.xml.NONE { title_node = at; break }
+            }
+        } else if nm == jn.front {
+            let am = dom.child(c, jn.article_meta)
+            if am != docling.xml.NONE {
+                let tg = dom.child(am, jn.title_group)
+                if tg != docling.xml.NONE {
+                    let at = dom.child(tg, jn.article_title)
+                    if at != docling.xml.NONE { title_node = at; break }
+                }
+            }
+        }
+        c = dom.next(c)
+    }
+
+    let heading_text = if title_node != docling.xml.NONE {
+        let raw = get_text(dom, jn, title_node)
+        normalize_whitespace(raw.view_of())
+    } else {
+        std.bytes.Bytes.new()
+    }
+
+    let new_parent = parent
+    let pushed = false
+    if heading_text.len() > 0 {
+        hlevel += 1
+        new_parent = doc.heading(heading_text.view_of(), hlevel, parent)
+        pushed = true
+    }
+
+    let ch = dom.first(node)
+    while ch != docling.xml.NONE {
+        let nm = dom.name(ch)
+        if nm == jn.body || nm == jn.back {
+            let _ = walk_linear(dom, names, jn, mut doc, new_parent, ch, 0, false, "", mut hlevel, 0)
+        }
+        ch = dom.next(ch)
+    }
+    ch = dom.first(node)
+    while ch != docling.xml.NONE {
+        let nm = dom.name(ch)
+        if nm == jn.sub_article || nm == jn.response {
+            add_sub_article(dom, names, jn, mut doc, new_parent, ch, mut hlevel, depth + 1)
+        }
+        ch = dom.next(ch)
+    }
+    if pushed && hlevel > 0 { hlevel -= 1 }
+}
+
+// =========================================================================
+// Main linear walker (`_walk_linear`)
+// =========================================================================
+
+priv fn is_flush_tag(jn: JatsNames, nm: u32) -> bool {
+    nm == jn.ack || nm == jn.sec || nm == jn.list || nm == jn.boxed_text
+        || nm == jn.disp_formula || nm == jn.fig || nm == jn.preformat || nm == jn.code
+}
+
+priv fn walk_linear(
+    dom: docling.xml.Dom,
+    names: docling.xml.Names,
+    jn: JatsNames,
+    mut doc: docling.doc.Doc,
+    parent: u32,
+    node: u32,
+    fmt: u8,
+    has_link: bool,
+    hyperlink: [u8],
+    mut hlevel: u32,
+    depth: u32,
+) -> Vec<InlineSegment> {
+    let inline_segments: Vec<InlineSegment> = []
+    if depth >= docling.MAX_DEPTH { return inline_segments }
+
+    let nname = dom.name(node)
+    let cur_fmt = merge_formatting(fmt, names.text(nname))
+    let cur_has_link = has_link
+    let cur_href = make_bytes(hyperlink)
+    if nname == jn.ext_link || nname == jn.uri {
+        if parse_ext_href(dom, jn, node) is .Some(h) {
+            cur_has_link = true
+            cur_href = h
+        }
+    }
+
+    let c = dom.first(node)
+    while c != docling.xml.NONE {
+        if dom.is_text(c) {
+            append_run(mut inline_segments, dom.text(c), cur_fmt, cur_has_link, cur_href.view_of())
+            c = dom.next(c)
+            continue
+        }
+
+        let cname = dom.name(c)
+        let stop_walk = false
+        let new_parent = parent
+        let sec_pushed = false
+
+        if nname == jn.p && is_flush_tag(jn, cname) {
+            emit_inline(mut doc, parent, std.mem.replace(mut inline_segments, []), .Body, false)
+        }
+
+        if cname == jn.sec || cname == jn.ack {
+            let hbuf = get_heading_text(dom, jn, c)
+            let has_header_node = dom.child(c, jn.title) != docling.xml.NONE || dom.child(c, jn.label) != docling.xml.NONE
+            let htext = if has_header_node {
+                hbuf
+            } else if cname == jn.ack {
+                make_bytes("Acknowledgments")
+            } else {
+                std.bytes.Bytes.new()
+            }
+            if htext.len() > 0 {
+                hlevel += 1
+                new_parent = doc.heading(htext.view_of(), hlevel, parent)
+                sec_pushed = true
+            }
+        } else if cname == jn.list {
+            new_parent = doc.group(.List, "list", parent)
+        } else if cname == jn.list_item {
+            let text_parts = std.bytes.Bytes.new()
+            let nested_lists: Vec<u32> = []
+            let lc = dom.first(c)
+            while lc != docling.xml.NONE {
+                let lnm = dom.name(lc)
+                if lnm == jn.p {
+                    let pt = get_text(dom, jn, lc)
+                    let tr = docling.text.strip(pt.view_of())
+                    if tr.len() > 0 {
+                        if text_parts.len() > 0 { text_parts.push_byte(' ') }
+                        text_parts.push_bytes(tr)
+                    }
+                } else if lnm == jn.list {
+                    nested_lists.push(lc)
+                }
+                lc = dom.next(lc)
+            }
+            let lt_val: [u8] = match dom.attr(node, jn.list_type) {
+                .Some(v) => v,
+                .None => "",
+            }
+            let marker = get_label(dom, jn, c)
+            let li = doc.list_item(
+                text_parts.view_of(),
+                is_ordered_list_type(lt_val),
+                marker.view_of(),
+                parent,
+            )
+            for ni in 0..nested_lists.len() {
+                let ng = doc.group(.List, "list", li)
+                let _ = walk_linear(dom, names, jn, mut doc, ng, nested_lists[ni], 0, false, "", mut hlevel, depth + 1)
+            }
+            stop_walk = true
+        } else if cname == jn.fig {
+            add_figure_captions(dom, jn, mut doc, parent, c)
+            stop_walk = true
+        } else if cname == jn.table_wrap {
+            add_tables(dom, names, jn, mut doc, parent, c)
+            stop_walk = true
+        } else if cname == jn.suplementary_material {
+            stop_walk = true
+        } else if cname == jn.fn_group {
+            add_footnote_group(dom, names, jn, mut doc, parent, c, hlevel)
+            stop_walk = true
+        } else if cname == jn.ref_list && nname != jn.ref_list {
+            let has_header = dom.child(c, jn.title) != docling.xml.NONE || dom.child(c, jn.label) != docling.xml.NONE
+            let hbuf = if has_header { get_heading_text(dom, jn, c) } else { make_bytes("References") }
+            // Upstream: `doc.add_heading(text=text, parent=parent)` -> default level=1.
+            let rh = doc.heading(hbuf.view_of(), 1, parent)
+            new_parent = doc.group(.List, "list", rh)
+        } else if cname == jn.element_citation {
+            let ctext = parse_element_citation(dom, jn, c)
+            if doc.nodes[parent.to_u64()].kind == .Group && doc.nodes[parent.to_u64()].label == .List {
+                let _ = doc.list_item(ctext.view_of(), false, "", parent)
+            } else {
+                let _ = doc.text(.Text, ctext.view_of(), parent)
+            }
+            stop_walk = true
+        } else if cname == jn.mixed_citation {
+            add_mixed_citation(dom, names, jn, mut doc, parent, c, mut hlevel, depth)
+            stop_walk = true
+        } else if cname == jn.tex_math {
+            if strip_tex_delimiters(dom.head_text(c)) is .Some(formula) {
+                let _ = doc.text(.Formula, formula.view_of(), parent)
+            }
+            stop_walk = true
+        } else if cname == jn.preformat || cname == jn.code {
+            add_code_block(dom, jn, mut doc, parent, c)
+            stop_walk = true
+        } else if cname == jn.inline_formula {
+            let fsegs = walk_inline_formula(dom, names, jn, c, cur_fmt, cur_has_link, cur_href.view_of(), false, 0)
+            extend_segments(mut inline_segments, move fsegs)
+            stop_walk = true
+        }
+
+        if !stop_walk {
+            let child_segs = walk_linear(
+                dom, names, jn, mut doc, new_parent, c, cur_fmt, cur_has_link, cur_href.view_of(), mut hlevel, depth + 1
+            )
+            let pnode = dom.parent(node)
+            let skip_backprop = pnode != docling.xml.NONE && dom.name(pnode) == jn.p && is_flush_tag(jn, nname)
+            if !skip_backprop {
+                extend_segments(mut inline_segments, move child_segs)
+            }
+            if sec_pushed && hlevel > 0 { hlevel -= 1 }
+        }
+
+        c = dom.next(c)
+    }
+
+    if nname == jn.p {
+        emit_inline(mut doc, parent, move inline_segments, .Body, false)
+        return []
+    }
+    inline_segments
+}

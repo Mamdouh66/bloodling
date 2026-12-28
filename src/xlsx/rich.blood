@@ -1,0 +1,181 @@
+// SPDX-FileCopyrightText: The Docling Contributors
+// SPDX-License-Identifier: MIT
+/// "Place in Cell" and IMAGE() both cache their image inside the archive.
+/// Never request an external URL.
+namespace docling.xlsx
+
+@derive(Copy)
+priv struct Layout {
+    priv web: bool = false
+    priv position: u32 = NONE
+    priv alt: u32 = NONE
+}
+
+@derive(Copy)
+priv struct RichValue {
+    priv target: u32 = NONE
+    priv description: docling.doc.Span = docling.doc.NO_SPAN
+}
+
+priv struct Rich {
+    priv targets: Vec<str> = []
+    priv values: Vec<RichValue> = []
+    priv by_vm: Vec<u32> = []
+    priv cache: Vec<u32> = []
+}
+
+priv fn image_targets(mut zip: docling.zip.Zip, path: str, web: bool, mut rich: Rich) fails { docling.Error } {
+    if path.is_empty() { return }
+    let x = docling.office.read(mut zip, path)?
+    let rels = docling.office.relations(mut zip, path)?
+    let total: u64 = 0
+    let i = x.child(0, if web { "xlrdwi:webImageSrd" } else { "xlrvr:rel" })
+    while i != NONE {
+        let node = if web { x.child(i, "xlrdwi:blip") } else { i }
+        let target = rels.target(x.attr(node, "r:id"))
+        total += target.len()
+        if total > 16777216 || rich.targets.len() >= 100000 { fail .TooLarge { what: "XLSX image targets" } }
+        rich.targets.push(target.to_owned())
+        rich.cache.push(NONE)
+        i = x.same(i)
+    }
+}
+
+priv fn layouts(x: docling.office.Part) -> Vec<Layout> {
+    let result: Vec<Layout> = []
+    let i = x.child(0, "xlrd:s")
+    while i != NONE {
+        let kind = x.attr(i, "t")
+        let layout = Layout { web: std.bytes.eq(kind, "_webimage") }
+        if layout.web || std.bytes.eq(kind, "_localImage") {
+            let key = x.child(i, "xlrd:k")
+            let index: u32 = 0
+            while key != NONE {
+                let field = x.attr(key, "n")
+                if std.bytes.eq(field, "Text") { layout.alt = index }
+                if (layout.web && std.bytes.eq(field, "WebImageIdentifier")) ||
+                    (!layout.web && std.bytes.eq(field, "_rvRel:LocalImageIdentifier")) { layout.position = index }
+                index += 1
+                key = x.same(key)
+            }
+        }
+        result.push(layout)
+        i = x.same(i)
+    }
+    result
+}
+
+priv fn values(x: docling.office.Part, definitions: [Layout], web_start: u64, mut rich: Rich, mut doc: docling.doc.Doc) {
+    let node = x.child(0, "xlrd:rv")
+    while node != NONE {
+        let id = x.number(node, "s", NONE).to_u64()
+        let value = RichValue {}
+        if id < definitions.len() {
+            let layout = definitions[id]
+            let v = x.child(node, "xlrd:v")
+            let index: u32 = 0
+            while v != NONE {
+                let text = x.text(v)
+                if index == layout.alt && text.len() != 0 { value.description = doc.put(text) }
+                if index == layout.position {
+                    let pos = (unsigned(text) ?? NONE).to_u64()
+                    let at = if layout.web { web_start + pos } else { pos }
+                    if (layout.web || pos < web_start) && at < rich.targets.len() && !rich.targets[at].is_empty() {
+                        value.target = at.to_u32()
+                    }
+                }
+                index += 1
+                v = x.same(v)
+            }
+        }
+        rich.values.push(value)
+        node = x.same(node)
+    }
+}
+
+priv fn vm_index(x: docling.office.Part, mut rich: Rich) {
+    let kind: u32 = 1
+    let item = x.child(x.child(0, "x:metadataTypes"), "x:metadataType")
+    while item != NONE && !std.bytes.eq(x.attr(item, "name"), "XLRICHVALUE") {
+        kind += 1
+        item = x.same(item)
+    }
+    if item == NONE { return }
+    let future: Vec<u32> = []
+    item = x.child(0, "x:futureMetadata")
+    while item != NONE {
+        if std.bytes.eq(x.attr(item, "name"), "XLRICHVALUE") {
+            let block = x.child(item, "x:bk")
+            while block != NONE {
+                future.push(x.number(x.find(block, "xlrd:rvb"), "i", NONE))
+                block = x.same(block)
+            }
+        }
+        item = x.same(item)
+    }
+    rich.by_vm.push(NONE)
+    item = x.child(x.child(0, "x:valueMetadata"), "x:bk")
+    while item != NONE {
+        let record = x.child(item, "x:rc")
+        while record != NONE {
+            let index = x.number(record, "v", NONE).to_u64()
+            if x.number(record, "t", NONE) == kind && index < future.len() {
+                rich.by_vm.push(future[index])
+            } else { rich.by_vm.push(NONE) }
+            record = x.same(record)
+        }
+        item = x.same(item)
+    }
+}
+
+priv fn rich_values(mut zip: docling.zip.Zip, rels: docling.office.Rels, mut doc: docling.doc.Doc) -> Rich fails { docling.Error } {
+    let metadata = rels.by_type("sheetMetadata")
+    let definitions = rels.by_type("rdRichValueStructure")
+    let data = rels.by_type("rdRichValue")
+    let local = rels.by_type("richValueRel")
+    let web = rels.by_type("rdRichValueWebImage")
+    let rich = Rich {}
+    if metadata.is_empty() || definitions.is_empty() || data.is_empty() || (local.is_empty() && web.is_empty()) {
+        return rich
+    }
+    image_targets(mut zip, local, false, mut rich)?
+    let web_start = rich.targets.len()
+    image_targets(mut zip, web, true, mut rich)?
+    let kind = layouts(docling.office.read(mut zip, definitions)?)
+    values(docling.office.read(mut zip, data)?, kind, web_start, mut rich, mut doc)
+    vm_index(docling.office.read(mut zip, metadata)?, mut rich)
+    rich
+}
+
+priv fn attach_images(mut zip: docling.zip.Zip, mut doc: docling.doc.Doc, page: Page, pending: [Pending],
+    mut rich: Rich) fails { docling.Error } {
+    for p in pending {
+        if p.vm.to_u64() >= rich.by_vm.len() { continue }
+        let index = rich.by_vm[p.vm.to_u64()].to_u64()
+        if index >= rich.values.len() { continue }
+        let value = rich.values[index]
+        if value.target == NONE { continue }
+        if doc.nodes.len() > 1000000 { fail .TooLarge { what: "Excel image references" } }
+        let at = value.target.to_u64()
+        let id = if rich.cache[at] == NONE {
+            let pic = picture(mut zip, rich.targets[at], mut doc, p.parent, page.layer, prov(page, p.rect), true)?
+            rich.cache[at] = pic
+            pic
+        } else {
+            let pic = doc.picture(p.parent)
+            doc.set_layer(pic, page.layer)
+            doc.add_prov(pic, prov(page, p.rect))
+            let image = doc.nodes[rich.cache[at].to_u64()].image
+            doc.nodes[pic.to_u64()].image = image
+            pic
+        }
+        if value.description.is_some() {
+            let meta = doc.meta(id)
+            doc.metas[meta].description = value.description
+        }
+        if p.cell != NONE {
+            doc.cells[p.cell.to_u64()].rich = id
+            doc.cells[p.cell.to_u64()].text = docling.doc.EMPTY
+        }
+    }
+}

@@ -1,0 +1,278 @@
+/// The elements that make items of their own: headings, paragraphs, figures, code, and so on.
+namespace docling.html
+
+/// Handle a block element (`_handle_block`). The new items go to the end of `Conv.added`.
+priv fn block(mut c: Conv, d: Dom, id: u32) {
+    let n = d.nodes[id.to_u64()]
+    let base = c.added.len()
+    if (TAG_FLAGS[n.tag.to_u64()] & F_HEADING) != 0 { heading(mut c, d, id); return }
+    match n.tag {
+        T_UL | T_OL => list(mut c, d, id),
+        T_DL => description_list(mut c, d, id),
+        T_P | T_ADDRESS | T_SUMMARY => paragraph(mut c, d, id),
+        T_TABLE => table(mut c, d, id),
+        T_FIGURE => figure(mut c, d, id),
+        T_PRE => code_block(mut c, d, id),
+        T_STAMP | T_SIGNATURE => stamp(mut c, d, id),
+        T_FOOTER => {
+            let layer = c.layer
+            c.layer = .Furniture
+            let g = add_group(mut c, .Section, "footer")
+            open_level(mut c, g)
+            walk(mut c, d, id, n.first, NONE, NO_TAG)
+            close_level(mut c)
+            c.layer = layer
+            c.added.truncate(base)
+        },
+        T_DETAILS => {
+            let g = add_group(mut c, .Section, "details")
+            open_level(mut c, g)
+            walk(mut c, d, id, n.first, NONE, NO_TAG)
+            close_level(mut c)
+            c.added.truncate(base)
+            c.added.push(g)
+        },
+        _ => {},
+    }
+}
+
+priv fn heading(mut c: Conv, d: Dom, id: u32) {
+    let n = d.nodes[id.to_u64()]
+    c.layer = .Body
+    read_runs(mut c, d, id, Reading {})
+    keep_all(mut c)
+    let r = single(mut c)
+    let depth = heading_level(n.tag)
+    let item: u32 = 0
+    if depth == 1 {
+        for i in 0..c.parents.len() { c.parents[i] = NONE }
+        c.level = 0
+        let orig = span_of(r)
+        let text = clean_span(mut c, orig)
+        let (layer, fmt) = (c.layer, fmt_bits(r.fmt))
+        item = c.doc.add(docling.doc.Node { kind: .Text, label: .Title, layer, fmt, text, orig: text, href: r.link }, docling.doc.BODY)
+    } else {
+        let level = depth - 1
+        while c.level < level {
+            // Fill the levels in between with groups.
+            let name = "header-${c.level + 1}"
+            let g = add_group(mut c, .Section, name)
+            open_level(mut c, g)
+        }
+        if c.level > level {
+            for i in (level + 2).to_u64()..c.parents.len() { c.parents[i] = NONE }
+            c.level = level
+        }
+        let under = parent(c)
+        item = add_item(mut c, .SectionHeader, r, under)
+        c.doc.nodes[item.to_u64()].level = level.to_u32()
+    }
+    set_level(mut c, c.level + 1, item)
+    c.level += 1
+    c.added.push(item)
+    if (n.bits & S_IMG) == 0 { return }
+    let k = following(d, id, id)
+    while k != NONE {
+        if is_tag(d, k, T_IMG) {
+            let picture = image(mut c, d, k)
+            c.added.push(picture)
+        }
+        k = following(d, k, id)
+    }
+}
+
+priv fn heading_level(tag: u8) -> i64 {
+    match tag {
+        T_H1 => 1,
+        T_H2 => 2,
+        T_H3 => 3,
+        T_H4 => 4,
+        T_H5 => 5,
+        _ => 6,
+    }
+}
+
+priv fn paragraph(mut c: Conv, d: Dom, id: u32) {
+    read_runs(mut c, d, id, Reading {})
+    flush(mut c, d, false)
+    let bits = d.nodes[id.to_u64()].bits
+    if (bits & (S_IMG | S_INPUT | S_CUSTOM)) == 0 { return }
+    // Upstream makes one search for each of the three.
+    for what in [S_IMG, S_INPUT, S_CUSTOM] {
+        if (bits & what) == 0 { continue }
+        let k = following(d, id, id)
+        while k != NONE {
+            let n = d.nodes[k.to_u64()]
+            if n.kind == K_TAG {
+                if what == S_IMG && n.tag == T_IMG {
+                    let _ = image(mut c, d, k)
+                } else if (what == S_INPUT && n.tag == T_INPUT) || (what == S_CUSTOM && (n.bits & N_CUSTOM) != 0) {
+                    let item = if what == S_INPUT { input(mut c, d, k) } else { custom_checkbox(mut c, d, k) }
+                    if item != NONE { c.added.push(item) }
+                }
+            }
+            k = following(d, k, id)
+        }
+    }
+}
+
+priv fn figure(mut c: Conv, d: Dom, id: u32) {
+    let base = c.added.len()
+    walk(mut c, d, id, d.nodes[id.to_u64()].first, NONE, T_FIGCAPTION)
+    for i in base..c.added.len() {
+        // A picture has taken the caption.
+        if c.doc.nodes[c.added[i].to_u64()].kind is .Picture { return }
+    }
+    if (c.marks[id.to_u64()] & M_CAPTIONED) != 0 { return }
+    let tag = child_tag(d, id, T_FIGCAPTION)
+    if tag == NONE { return }
+    let item = caption(mut c, d, tag)
+    if item == NONE || c.added.len() == base { return }
+    let first = c.added[base]
+    if c.doc.nodes[first.to_u64()].kind is .Table { c.doc.add_caption(first, item) }
+}
+
+/// Add a `<caption>` or `<figcaption>` as an item, or return `NONE` if it is empty.
+priv fn caption(mut c: Conv, d: Dom, id: u32) -> u32 {
+    clear_runs(mut c)
+    read_runs(mut c, d, id, Reading {})
+    keep_all(mut c)
+    let r = single(mut c)
+    if r.len == 0 { return NONE }
+    let under = parent(c)
+    add_item(mut c, .Caption, r, under)
+}
+
+/// Add a picture with its caption: the one of the figure, or the alternative text.
+priv fn image(mut c: Conv, d: Dom, id: u32) -> u32 {
+    clear_runs(mut c)
+    let taken = false
+    let figure = find_parent(d, id, T_FIGURE)
+    if figure != NONE && (c.marks[figure.to_u64()] & M_CAPTIONED) == 0 {
+        let tag = child_tag(d, figure, T_FIGCAPTION)
+        if tag != NONE {
+            read_runs(mut c, d, tag, Reading {})
+            c.marks[figure.to_u64()] = c.marks[figure.to_u64()] | M_CAPTIONED
+            taken = true
+        }
+    }
+    let a = d.nodes[id.to_u64()].link
+    let is_alt = c.runs.len() == 0
+    if is_alt {
+        c.text.push_bytes(attr_text(d, id, A_ALT))
+        let len = c.text.len().to_u32()
+        c.runs.push(Run { off: 0, len })
+    }
+    keep_all(mut c)
+    let r = single(mut c)
+    // A caption without text takes the place of the link, but not of the alternative text.
+    if is_alt && !taken && a != NONE && r.len > 0 {
+        let from = c.doc.pool.len()
+        docling.url.normalize(mut c.doc.pool, attr_text(d, a, A_HREF))
+        r.link = since(c, from)
+    }
+    let under = parent(c)
+    let picture = c.doc.picture(under)
+    c.doc.set_layer(picture, c.layer)
+    if c.sources { note_source(mut c, picture, attr_text(d, id, A_SRC)) }
+    if r.len > 0 {
+        let item = add_item(mut c, .Caption, r, picture)
+        c.doc.add_caption(picture, item)
+    }
+    picture
+}
+
+priv fn stamp(mut c: Conv, d: Dom, id: u32) {
+    let under = parent(c)
+    let picture = c.doc.picture(under)
+    c.doc.set_layer(picture, c.layer)
+    let name = c.doc.put(if is_tag(d, id, T_STAMP) { "stamp" } else { "signature" })
+    let meta = c.doc.meta(picture)
+    c.doc.metas[meta].classification = name
+    let orig = text_span(mut c, d, id)
+    let text = clean_span(mut c, orig)
+    let _ = c.doc.add(docling.doc.Node { kind: .Text, label: .Text, layer: .Body, text, orig }, picture)
+}
+
+/// `get_text(..).strip()`
+priv fn text_span(mut c: Conv, d: Dom, id: u32) -> docling.doc.Span {
+    let from = c.doc.pool.len()
+    push_text(mut c.doc.pool, d, id)
+    let all = since(c, from)
+    let s = trim_span(c, all)
+    // Do not keep the space after the text in the pool.
+    c.doc.pool.truncate(if s.len == 0 { from } else { s.off.to_u64() + s.len.to_u64() })
+    s
+}
+
+/// `<pre>` is code, with all its spaces and newlines.
+priv fn code_block(mut c: Conv, d: Dom, id: u32) {
+    read_runs(mut c, d, id, Reading { verbatim: true })
+    for i in 0..c.runs.len() { c.runs[i].code = false }
+    merge_runs(mut c, d)
+    let n = c.runs.len()
+    if n == 0 { return }
+    let hint = language_hint(d, id)
+    c.kept.clear()
+    for i in 0..n {
+        let r = c.runs[i].clone()
+        let (a, b) = (r.off.to_u64(), r.off.to_u64() + r.len.to_u64())
+        if i == 0 { while a < b && c.text.byte(a) == '\n' { a += 1 } }
+        if i + 1 == n { b = a + docling.text.trim_end(c.text.view_range(a, b)).len() }
+        let from = c.doc.pool.len()
+        push_unmarked(mut c.doc.pool, c.text.view_range(a, b))
+        let s = since(c, from)
+        // `edge` is not needed any more, so `formula` can say that the run is nothing but breaks.
+        r.formula = s.len > 0 && s.len.to_u64() != b - a && docling.text.is_blank(c.doc.get(s))
+        c.kept.push(Run { off: s.off, len: s.len, ..r })
+    }
+    let group = open_inline(mut c, d, false)
+    for i in 0..n {
+        let r = c.kept[i].clone()
+        if r.len == 0 { continue }
+        let under = parent(c)
+        if r.formula {
+            if i > 0 && i + 1 < n {
+                let (text, layer) = (c.doc.put("\n"), c.layer)
+                let _ = c.doc.add(docling.doc.Node { kind: .Text, label: .Text, layer, text, orig: text }, under)
+            }
+            continue
+        }
+        let item = add_item(mut c, .Code, r, under)
+        let lang = docling.language.detect(c.doc.get(c.doc.nodes[item.to_u64()].text), hint)
+        if lang.len() > 0 { c.doc.nodes[item.to_u64()].lang = c.doc.put(lang) }
+        if group == NONE { c.added.push(item) }
+    }
+    if group != NONE {
+        drop_level(mut c)
+        c.added.push(group)
+    }
+    c.kept.clear()
+    clear_runs(mut c)
+}
+
+/// The class that names the language of a code block: one with a `language-` prefix if there is one,
+/// else the first other one that is a language, in sorted order (`_code_language_hint`).
+priv fn language_hint(d: Dom, id: u32) -> [u8] {
+    let best = d.src[0..0]
+    let best_prefixed = false
+    let k = id
+    while k != NONE {
+        if (k == id || is_tag(d, k, T_CODE)) && has_attr(d, k, A_CLASS) {
+            let classes = attr_text(d, k, A_CLASS)
+            let at: u64 = 0
+            while true {
+                let w = next_word(classes, mut at)
+                if w.len() == 0 { break }
+                if docling.language.from_hint(w).len() == 0 { continue }
+                let prefixed = starts_with_any_case(w, "language-") || starts_with_any_case(w, "lang-")
+                if best.len() == 0 || (prefixed && !best_prefixed) || (prefixed == best_prefixed && w.cmp(best) is .Less) {
+                    best = w
+                    best_prefixed = prefixed
+                }
+            }
+        }
+        k = following(d, k, id)
+    }
+    best
+}

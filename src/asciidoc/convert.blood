@@ -1,0 +1,1011 @@
+/// AsciiDoc converter (`docling.asciidoc`), porting `docling/backend/asciidoc_backend.py`.
+namespace docling.asciidoc
+
+pub struct Options {
+    pub capture_comments: bool = true
+}
+
+/// Convert raw AsciiDoc bytes into a `DoclingDocument`.
+pub fn convert(data: [u8], info: docling.Info) -> docling.doc.Doc fails { docling.Error } {
+    convert_with_options(data, info, Options {})?
+}
+
+/// Convert raw AsciiDoc bytes with explicit options.
+pub fn convert_with_options(data: [u8], info: docling.Info, opts: Options) -> docling.doc.Doc fails { docling.Error } {
+    let decoded = decode_text(data)?
+    let text = decoded.view_of()
+
+    let stem = info.stem()
+    let doc_name = if stem.len() > 0 { stem } else { "file" }
+    let fname = if info.filename.len() > 0 { info.filename.clone() } else { "file" }
+
+    let doc = docling.doc.Doc.new(doc_name)
+    doc.origin = .Some(docling.doc.Origin {
+        mime: "text/asciidoc"
+        hash: 0
+        filename: fname
+    })
+
+    // Split into line ranges matching Python `text.split("\n")`.
+    let lines = split_lines(text)
+    let blocks = collect_blocks(text, lines)
+    parse_blocks(mut doc, blocks, opts)
+    doc
+}
+
+// =========================================================================
+// Line splitting and block iteration (`_iter_blocks`)
+// =========================================================================
+
+priv fn split_lines(text: [u8]) -> Vec<Range> {
+    let lines: Vec<Range> = []
+    let start: u64 = 0
+    while true {
+        let nl = std.bytes.find_byte(text, start, text.len(), '\n')
+        lines.push(Range { s: start, e: nl })
+        if nl == text.len() { break }
+        start = nl + 1
+    }
+    lines
+}
+
+priv enum Block {
+    Line { text: std.bytes.Bytes }
+    Literal { text: std.bytes.Bytes, has_lang: bool, lang: std.bytes.Bytes }
+    Comment { text: std.bytes.Bytes }
+}
+
+priv fn is_all_byte(s: [u8], ch: u8, min_len: u64) -> bool {
+    if s.len() < min_len { return false }
+    for i in 0..s.len() {
+        if s[i] != ch { return false }
+    }
+    true
+}
+
+priv fn is_comment_block_delim(stripped: [u8]) -> bool { is_all_byte(stripped, '/', 4) }
+
+priv fn is_listing_delim(stripped: [u8]) -> bool { is_all_byte(stripped, '-', 4) }
+
+priv fn is_verbatim_delim(stripped: [u8]) -> bool {
+    is_all_byte(stripped, '-', 4) || is_all_byte(stripped, '.', 4)
+}
+
+priv fn is_line_comment(line: [u8]) -> bool {
+    line.len() >= 2 && line[0] == '/' && line[1] == '/' && (line.len() == 2 || line[2] != '/')
+}
+
+/// Return content delimiter index 0..5 (`====`, `****`, `____`, `--`, `++++`), or 255.
+priv fn content_delim_id(stripped: [u8]) -> u8 {
+    if slice_eq(stripped, "====") { return 0 }
+    if slice_eq(stripped, "****") { return 1 }
+    if slice_eq(stripped, "____") { return 2 }
+    if slice_eq(stripped, "--") { return 3 }
+    if slice_eq(stripped, "++++") { return 4 }
+    255
+}
+
+/// Match `_BLOCK_METADATA_RE = \[.*\]|//.*` (fullmatch on a single line).
+priv fn matches_block_metadata_re(s: [u8]) -> bool {
+    if s.len() >= 2 && s[0] == '[' && s[s.len() - 1] == ']' { return true }
+    if s.len() >= 2 && s[0] == '/' && s[1] == '/' { return true }
+    false
+}
+
+/// Match `_SETEXT_TITLE_RE = (?!\.).*[^\W_].*` (fullmatch).
+priv fn matches_setext_title_re(s: [u8]) -> bool {
+    if s.len() == 0 || s[0] == '.' { return false }
+    let i: u64 = 0
+    while i < s.len() {
+        let st = decode_cp(s, i, s.len())
+        if docling.unicode.is_alnum(st.cp) { return true }
+        i = st.next
+    }
+    false
+}
+
+priv fn is_setext_section_title(text: [u8], lines: Vec<Range>, idx: u64) -> bool {
+    let t_raw = text[lines[idx].s..lines[idx].e]
+    let u_raw = text[lines[idx + 1].s..lines[idx + 1].e]
+    let t_rt = rtrim_range(t_raw, 0, t_raw.len())
+    let title = t_raw[0..t_rt.e]
+    let u_rt = rtrim_range(u_raw, 0, u_raw.len())
+    let underline = u_raw[0..u_rt.e]
+
+    let prev_ok = if idx == 0 {
+        true
+    } else {
+        let p_raw = text[lines[idx - 1].s..lines[idx - 1].e]
+        let p_tr = trim_range(p_raw, 0, p_raw.len())
+        let prev = p_raw[p_tr.s..p_tr.e]
+        prev.len() == 0 || matches_block_metadata_re(prev)
+    }
+    if !prev_ok { return false }
+
+    let t_tr = trim_range(title, 0, title.len())
+    if matches_block_metadata_re(title[t_tr.s..t_tr.e]) { return false }
+    if !matches_setext_title_re(title) { return false }
+    if !is_all_byte(underline, '-', 1) { return false }
+
+    let tlen = docling.text.count_chars(title)
+    let ulen = underline.len()
+    let diff = if tlen >= ulen { tlen - ulen } else { ulen - tlen }
+    diff < 2
+}
+
+/// Match `_SOURCE_ATTR_RE = ^\[source(?:,\s*([\w+#.-]+))?[^\]]*\]$`.
+/// Returns `(matched, has_lang, lang_range)`.
+priv fn match_source_attr(stripped: [u8]) -> (bool, bool, Range) {
+    let empty = Range { s: 0, e: 0 }
+    if stripped.len() < 8 || !slice_starts_with(stripped, "[source") || stripped[stripped.len() - 1] != ']' {
+        return (false, false, empty)
+    }
+    // No `]` allowed inside `[^\]]*`.
+    for i in 7..stripped.len() - 1 {
+        if stripped[i] == ']' { return (false, false, empty) }
+    }
+    let pos: u64 = 7
+    if pos < stripped.len() - 1 && stripped[pos] == ',' {
+        let j = pos + 1
+        while j < stripped.len() - 1 {
+            let st = decode_cp(stripped, j, stripped.len() - 1)
+            if docling.text.is_space(st.cp) { j = st.next } else { break }
+        }
+        let lstart = j
+        while j < stripped.len() - 1 {
+            let st = decode_cp(stripped, j, stripped.len() - 1)
+            let cp = st.cp
+            if docling.unicode.is_word(cp) || cp == '+' || cp == '#' || cp == '.' || cp == '-' {
+                j = st.next
+            } else {
+                break
+            }
+        }
+        if j > lstart {
+            return (true, true, Range { s: lstart, e: j })
+        }
+    }
+    (true, false, empty)
+}
+
+priv fn rstrip_crlf(s: [u8]) -> [u8] {
+    let e = s.len()
+    while e > 0 && (s[e - 1] == '\r' || s[e - 1] == '\n') { e -= 1 }
+    s[0..e]
+}
+
+priv fn make_comment_bytes(raw: [u8]) -> Option<std.bytes.Bytes> {
+    let tr = trim_range(raw, 0, raw.len())
+    if tr.s == tr.e { return .None }
+    .Some(make_bytes(raw[tr.s..tr.e]))
+}
+
+priv fn collect_blocks(text: [u8], lines: Vec<Range>) -> Vec<Block> {
+    let n = lines.len()
+    // Precompute the last line index of each of the 5 content delimiters in O(N) so
+    // `_has_matching_closer` is O(1) instead of O(N^2).
+    let last_delim: [u64; 5] = [0u64; 5]
+    let has_delim: [bool; 5] = [false; 5]
+    for k in 0..n {
+        let raw = text[lines[k].s..lines[k].e]
+        let tr = trim_range(raw, 0, raw.len())
+        let did = content_delim_id(raw[tr.s..tr.e])
+        if did < 5 {
+            last_delim[did.to_u64()] = k
+            has_delim[did.to_u64()] = true
+        }
+    }
+
+    let blocks: Vec<Block> = []
+    let in_verbatim = false
+    let verb_delim = std.bytes.Bytes.new()
+    let verb_has_lang = false
+    let verb_lang = std.bytes.Bytes.new()
+    let verb_buf = std.bytes.Bytes.new()
+    let verb_has_lines = false
+
+    let in_comment = false
+    let comm_delim = std.bytes.Bytes.new()
+    let comm_buf = std.bytes.Bytes.new()
+    let comm_has_lines = false
+
+    let open_content: Vec<u8> = []
+
+    let i: u64 = 0
+    while i < n {
+        let line = text[lines[i].s..lines[i].e]
+        let tr = trim_range(line, 0, line.len())
+        let stripped = line[tr.s..tr.e]
+
+        if in_verbatim {
+            if slice_eq(stripped, verb_delim.view_of()) {
+                blocks.push(.Literal {
+                    text: std.mem.replace(mut verb_buf, std.bytes.Bytes.new())
+                    has_lang: verb_has_lang
+                    lang: std.mem.replace(mut verb_lang, std.bytes.Bytes.new())
+                })
+                in_verbatim = false
+                verb_has_lang = false
+                verb_has_lines = false
+            } else {
+                if verb_has_lines { verb_buf.push_byte('\n') }
+                verb_buf.push_bytes(rstrip_crlf(line))
+                verb_has_lines = true
+            }
+            i += 1
+            continue
+        }
+
+        if in_comment {
+            if slice_eq(stripped, comm_delim.view_of()) {
+                if make_comment_bytes(comm_buf.view_of()) is .Some(cb) {
+                    blocks.push(.Comment { text: cb })
+                }
+                comm_buf.clear()
+                in_comment = false
+                comm_has_lines = false
+            } else {
+                if comm_has_lines { comm_buf.push_byte('\n') }
+                comm_buf.push_bytes(rstrip_crlf(line))
+                comm_has_lines = true
+            }
+            i += 1
+            continue
+        }
+
+        if is_comment_block_delim(stripped) {
+            in_comment = true
+            comm_delim = make_bytes(stripped)
+            comm_buf.clear()
+            comm_has_lines = false
+            i += 1
+            continue
+        }
+
+        if is_line_comment(line) {
+            let cbuf = std.bytes.Bytes.new()
+            let first = true
+            while i < n {
+                let cl = text[lines[i].s..lines[i].e]
+                if !is_line_comment(cl) { break }
+                let after = rstrip_crlf(cl)[2..rstrip_crlf(cl).len()]
+                let ctr = trim_range(after, 0, after.len())
+                if !first { cbuf.push_byte('\n') }
+                cbuf.push_bytes(after[ctr.s..ctr.e])
+                first = false
+                i += 1
+            }
+            if make_comment_bytes(cbuf.view_of()) is .Some(cb) {
+                blocks.push(.Comment { text: cb })
+            }
+            continue
+        }
+
+        if is_verbatim_delim(stripped) {
+            in_verbatim = true
+            verb_delim = make_bytes(stripped)
+            verb_has_lang = false
+            verb_lang.clear()
+            verb_buf.clear()
+            verb_has_lines = false
+            i += 1
+            continue
+        }
+
+        let did = content_delim_id(stripped)
+        if open_content.len() > 0 && did == open_content[open_content.len() - 1] {
+            let _ = try open_content.pop()
+            blocks.push(.Line { text: std.bytes.Bytes.new() })
+            i += 1
+            continue
+        }
+
+        if did < 5 {
+            if has_delim[did.to_u64()] && last_delim[did.to_u64()] > i {
+                open_content.push(did)
+            }
+            blocks.push(.Line { text: std.bytes.Bytes.new() })
+            i += 1
+            continue
+        }
+
+        if open_content.len() == 0 && i + 1 < n && is_setext_section_title(text, lines, i) {
+            let syn = std.bytes.Bytes.with_capacity(stripped.len() + 3)
+            syn.push_str("== ")
+            syn.push_bytes(stripped)
+            blocks.push(.Line { text: syn })
+            i += 2
+            continue
+        }
+
+        let (src_ok, src_has_lang, src_lang_r) = match_source_attr(stripped)
+        if src_ok && i + 1 < n {
+            let nxt = text[lines[i + 1].s..lines[i + 1].e]
+            let ntr = trim_range(nxt, 0, nxt.len())
+            let nstrip = nxt[ntr.s..ntr.e]
+            if is_listing_delim(nstrip) {
+                in_verbatim = true
+                verb_delim = make_bytes(nstrip)
+                verb_has_lang = src_has_lang
+                verb_lang = if src_has_lang { make_bytes(stripped[src_lang_r.s..src_lang_r.e]) } else { std.bytes.Bytes.new() }
+                verb_buf.clear()
+                verb_has_lines = false
+                i += 2
+                continue
+            }
+        }
+
+        blocks.push(.Line { text: make_bytes(line) })
+        i += 1
+    }
+
+    if in_verbatim {
+        blocks.push(.Literal {
+            text: verb_buf
+            has_lang: verb_has_lang
+            lang: verb_lang
+        })
+    }
+    if in_comment {
+        if make_comment_bytes(comm_buf.view_of()) is .Some(cb) {
+            blocks.push(.Comment { text: cb })
+        }
+    }
+
+    blocks
+}
+
+// =========================================================================
+// Line classifiers & parsers
+// =========================================================================
+
+/// Match `^\[\[.+\]\]$` or `^\[[^\[\]]+\]$` or `^:[\w.-]+:(\s.*)?$`.
+priv fn is_block_metadata(s: [u8]) -> bool {
+    if s.len() >= 5 && s[0] == '[' && s[1] == '[' && s[s.len() - 2] == ']' && s[s.len() - 1] == ']' {
+        return true
+    }
+    if s.len() >= 3 && s[0] == '[' && s[s.len() - 1] == ']' {
+        let ok = true
+        for i in 1..s.len() - 1 {
+            if s[i] == '[' || s[i] == ']' { ok = false; break }
+        }
+        if ok { return true }
+    }
+    if s.len() >= 3 && s[0] == ':' {
+        let i: u64 = 1
+        while i < s.len() {
+            let st = decode_cp(s, i, s.len())
+            let cp = st.cp
+            if docling.unicode.is_word(cp) || cp == '.' || cp == '-' {
+                i = st.next
+            } else {
+                break
+            }
+        }
+        if i > 1 && i < s.len() && s[i] == ':' {
+            if i + 1 == s.len() { return true }
+            let st = decode_cp(s, i + 1, s.len())
+            if docling.text.is_space(st.cp) { return true }
+        }
+    }
+    false
+}
+
+/// Match `^\[(?:[^\]]*,)?\s*start\s*=\s*"?(\d+)"?\s*(?:,[^\]]*)?\]$`.
+priv fn parse_list_start_attr(s: [u8]) -> Option<u64> {
+    if s.len() < 9 || s[0] != '[' || s[s.len() - 1] != ']' { return .None }
+    for i in 1..s.len() - 1 {
+        if s[i] == ']' { return .None }
+    }
+    let inner = s[1..s.len() - 1]
+    // Check each comma-separated segment.
+    let seg_start: u64 = 0
+    while true {
+        let comma = std.bytes.find_byte(inner, seg_start, inner.len(), ',')
+        let seg = inner[seg_start..comma]
+        let tr = trim_range(seg, 0, seg.len())
+        let a = seg[tr.s..tr.e]
+        if a.len() >= 7 && slice_starts_with(a, "start") {
+            let j = ltrim_range(a, 5, a.len()).s
+            if j < a.len() && a[j] == '=' {
+                j = ltrim_range(a, j + 1, a.len()).s
+                if j < a.len() && a[j] == '"' { j += 1 }
+                let dstart = j
+                while j < a.len() && is_ascii_digit(a[j]) { j += 1 }
+                let dend = j
+                if dend > dstart {
+                    if j < a.len() && a[j] == '"' { j += 1 }
+                    if j == a.len() {
+                        return parse_u64_ascii(a[dstart..dend])
+                    }
+                }
+            }
+        }
+        if comma == inner.len() { break }
+        seg_start = comma + 1
+    }
+    .None
+}
+
+priv fn is_title(line: [u8]) -> bool {
+    line.len() >= 2 && line[0] == '=' && line[1] == ' '
+}
+
+priv fn strip_closing_marker(text: [u8], marker_len: u64) -> [u8] {
+    if text.len() <= marker_len { return text }
+    let mstart = text.len() - marker_len
+    for i in mstart..text.len() {
+        if text[i] != '=' { return text }
+    }
+    let j = mstart
+    let had_space = false
+    while j > 0 && (text[j - 1] == ' ' || text[j - 1] == '\t') {
+        had_space = true
+        j -= 1
+    }
+    if had_space { text[0..j] } else { text }
+}
+
+priv fn is_section_header(line: [u8]) -> bool {
+    let i: u64 = 0
+    while i < line.len() && line[i] == '=' { i += 1 }
+    if i < 2 || i >= line.len() { return false }
+    let st = decode_cp(line, i, line.len())
+    docling.text.is_space(st.cp)
+}
+
+/// Returns `(level, text_slice)` for a section header line.
+priv fn parse_section_header(line: [u8]) -> (u32, [u8]) {
+    let eqs: u64 = 0
+    while eqs < line.len() && line[eqs] == '=' { eqs += 1 }
+    let j = eqs
+    while j < line.len() {
+        let st = decode_cp(line, j, line.len())
+        if docling.text.is_space(st.cp) { j = st.next } else { break }
+    }
+    let tr = trim_range(line, j, line.len())
+    let cleaned = strip_closing_marker(line[tr.s..tr.e], eqs)
+    let level: u32 = if eqs > 1 { (eqs - 1).to_u32() } else { 1u32 }
+    (level, cleaned)
+}
+
+priv struct ParsedListItem {
+    pub matched: bool
+    pub marker_s: u64
+    pub marker_e: u64
+    pub text_s: u64
+    pub text_e: u64
+    pub numbered: bool
+    pub indent: u64
+}
+
+/// Match `^(\s*)(\*+|-|\.+|\d+\.|[a-zA-Z]\.)\s+(.*)`.
+priv fn parse_list_item(line: [u8]) -> ParsedListItem {
+    let none_item = ParsedListItem {
+        matched: false
+        marker_s: 0
+        marker_e: 0
+        text_s: 0
+        text_e: 0
+        numbered: false
+        indent: 0
+    }
+    let i: u64 = 0
+    let indent_chars: u64 = 0
+    while i < line.len() {
+        let st = decode_cp(line, i, line.len())
+        if docling.text.is_space(st.cp) {
+            indent_chars += 1
+            i = st.next
+        } else {
+            break
+        }
+    }
+    if i >= line.len() { return none_item }
+
+    let mstart = i
+    let mend = i
+    let numbered = false
+    let star_or_dot = false
+    let b = line[i]
+    if b == '*' {
+        while mend < line.len() && line[mend] == '*' { mend += 1 }
+        star_or_dot = true
+    } else if b == '-' {
+        mend = i + 1
+    } else if b == '.' {
+        while mend < line.len() && line[mend] == '.' { mend += 1 }
+        numbered = true
+        star_or_dot = true
+    } else if is_ascii_digit(b) {
+        while mend < line.len() && is_ascii_digit(line[mend]) { mend += 1 }
+        if mend >= line.len() || line[mend] != '.' { return none_item }
+        mend += 1
+        numbered = true
+    } else if is_ascii_alpha(b) {
+        if i + 1 >= line.len() || line[i + 1] != '.' { return none_item }
+        mend = i + 2
+        numbered = true
+    } else {
+        return none_item
+    }
+
+    // Must be followed by `\s+`.
+    if mend >= line.len() { return none_item }
+    let sp = mend
+    while sp < line.len() {
+        let st = decode_cp(line, sp, line.len())
+        if docling.text.is_space(st.cp) { sp = st.next } else { break }
+    }
+    if sp == mend { return none_item }
+
+    let tr = trim_range(line, sp, line.len())
+    let indent = indent_chars + if star_or_dot { (mend - mstart) - 1 } else { 0 }
+    ParsedListItem {
+        matched: true
+        marker_s: mstart
+        marker_e: mend
+        text_s: tr.s
+        text_e: tr.e
+        numbered
+        indent
+    }
+}
+
+priv fn is_list_item(line: [u8]) -> bool { parse_list_item(line).matched }
+
+priv fn is_picture(line: [u8]) -> bool { slice_starts_with(line, "image::") }
+
+priv fn is_caption(line: [u8]) -> bool {
+    if line.len() < 2 || line[0] != '.' { return false }
+    let st = decode_cp(line, 1, line.len())
+    !docling.text.is_space(st.cp)
+}
+
+// =========================================================================
+// Main parser state machine (`_parse`)
+// =========================================================================
+
+priv fn ensure_level(mut parents: Vec<u32>, mut indents: Vec<i64>, mut list_kinds: Vec<u8>, level: u64) {
+    let cap = level + 2
+    while parents.len() < cap { parents.push(docling.doc.NONE) }
+    while indents.len() < cap { indents.push(-1) }
+    while list_kinds.len() < cap { list_kinds.push(0) }
+}
+
+priv fn get_current_level(parents: Vec<u32>) -> u64 {
+    for k in 1..parents.len() {
+        if parents[k] == docling.doc.NONE {
+            return k - 1
+        }
+    }
+    0
+}
+
+priv fn get_current_parent(parents: Vec<u32>) -> u32 {
+    for k in 1..parents.len() {
+        if parents[k] == docling.doc.NONE {
+            let p = parents[k - 1]
+            return if p == docling.doc.NONE { docling.doc.BODY } else { p }
+        }
+    }
+    docling.doc.BODY
+}
+
+priv fn close_list_if_needed(
+    doc: docling.doc.Doc,
+    line: [u8],
+    in_list: bool,
+    mut parents: Vec<u32>,
+    last_list_item: u32,
+    list_continuation: bool,
+    is_continuation_block: bool,
+) -> (bool, u32, bool) {
+    let tr = trim_range(line, 0, line.len())
+    let stripped = line[tr.s..tr.e]
+    if !in_list
+        || is_list_item(line)
+        || stripped.len() == 0
+        || slice_eq(stripped, "+")
+        || (list_continuation && (is_continuation_block || is_picture(line))) {
+        return (in_list, last_list_item, list_continuation)
+    }
+
+    let level = get_current_level(parents)
+    while true {
+        let p = parents[level]
+        if p != docling.doc.NONE
+            && doc.nodes[p.to_u64()].kind == .Group
+            && doc.nodes[p.to_u64()].label == .List {
+            parents[level] = docling.doc.NONE
+            if level == 0 { break }
+            level -= 1
+        } else {
+            break
+        }
+    }
+    (false, docling.doc.NONE, false)
+}
+
+priv fn wrap_item(mut doc: docling.doc.Doc, item_id: u32, line: [u8]) -> bool {
+    if item_id == docling.doc.NONE { return false }
+    let tr = trim_range(line, 0, line.len())
+    let stripped = line[tr.s..tr.e]
+    if stripped.len() == 0
+        || slice_eq(stripped, "+")
+        || is_block_metadata(stripped)
+        || is_list_item(line)
+        || is_title(line)
+        || is_section_header(line)
+        || is_table_line(line)
+        || is_picture(line)
+        || is_caption(line) {
+        return false
+    }
+    let old_span = doc.nodes[item_id.to_u64()].text
+    let old_bytes = make_bytes(doc.get(old_span))
+    let lines: Vec<std.bytes.Bytes> = []
+    lines.push(old_bytes)
+    lines.push(make_bytes(stripped))
+    let joined = join_lines(lines)
+    doc.set_text(item_id, joined.view_of())
+    doc.set_orig(item_id, joined.view_of())
+    true
+}
+
+priv fn flush_caption_as_paragraph(
+    mut doc: docling.doc.Doc,
+    mut caption_data: Vec<std.bytes.Bytes>,
+    parent: u32,
+) {
+    if caption_data.len() == 0 { return }
+    flush_text_data(mut doc, mut caption_data, parent, true)
+    caption_data.clear()
+}
+
+priv fn flush_blank_line(
+    mut doc: docling.doc.Doc,
+    mut caption_data: Vec<std.bytes.Bytes>,
+    mut text_data: Vec<std.bytes.Bytes>,
+    parent: u32,
+) {
+    flush_text_data(mut doc, mut text_data, parent, false)
+    if caption_data.len() > 0 {
+        flush_caption_as_paragraph(mut doc, mut caption_data, parent)
+    }
+}
+
+priv fn list_kind_byte(item: ParsedListItem, line: [u8]) -> u8 {
+    if item.numbered { '.' } else { line[item.marker_s] }
+}
+
+priv fn compute_list_marker(
+    item: ParsedListItem,
+    line: [u8],
+    list_parent: u32,
+    mut next_list_numbers: Map<u32, u64>,
+) -> std.bytes.Bytes {
+    if item.numbered && list_parent != docling.doc.NONE {
+        if next_list_numbers.lookup(list_parent) is .Some(num) {
+            next_list_numbers.insert(list_parent, if num < std.u64.MAX { num + 1 } else { num })
+            let b = std.bytes.Bytes.new()
+            b.push_u64(num)
+            b.push_byte('.')
+            return b
+        }
+    }
+    let marker = line[item.marker_s..item.marker_e]
+    if marker.len() >= 2 {
+        let all_d = true
+        for i in 0..marker.len() - 1 {
+            if !is_ascii_digit(marker[i]) { all_d = false; break }
+        }
+        if all_d { return make_bytes(marker) }
+    }
+    std.bytes.Bytes.new()
+}
+
+/// Open a nested list for an item that is indented more than the list at `level`, or close lists for one that is indented less.
+priv fn nest_list(mut doc: docling.doc.Doc, indent: i64, level: u64, last_list_item: u32, kind: u8,
+    mut parents: Vec<u32>, mut indents: Vec<i64>, mut list_kinds: Vec<u8>) {
+    if indent > indents[level] {
+        let next_lvl = if level + 1 > docling.MAX_DEPTH.to_u64() { docling.MAX_DEPTH.to_u64() } else { level + 1 }
+        ensure_level(mut parents, mut indents, mut list_kinds, next_lvl)
+        let parent_for_nested = if last_list_item == docling.doc.NONE { docling.doc.BODY } else { last_list_item }
+        parents[next_lvl] = doc.group(.List, "list", parent_for_nested)
+        indents[next_lvl] = indent
+        list_kinds[next_lvl] = kind
+    } else if indent < indents[level] {
+        let cur = level
+        while cur > 0 && indent < indents[cur] {
+            if indents[cur - 1] < 0 { break }
+            parents[cur] = docling.doc.NONE
+            indents[cur] = -1
+            cur -= 1
+        }
+    }
+}
+
+/// `_match_list_kind` upstream: an item of another kind belongs to an outer list of its kind, or starts a nested one.
+priv fn match_list_kind(mut doc: docling.doc.Doc, indent: i64, last_list_item: u32, kind: u8,
+    mut parents: Vec<u32>, mut indents: Vec<i64>, mut list_kinds: Vec<u8>) {
+    let cur_level = get_current_level(parents)
+    if list_kinds[cur_level] != kind {
+        let found_outer = false
+        if cur_level > 0 {
+            let outer = cur_level - 1
+            while true {
+                if list_kinds[outer] != 0 && indents[outer] == indent {
+                    if list_kinds[outer] == kind {
+                        for closed in outer + 1..=cur_level {
+                            parents[closed] = docling.doc.NONE
+                            indents[closed] = -1
+                        }
+                        found_outer = true
+                        break
+                    }
+                    if outer == 0 { break }
+                    outer -= 1
+                } else {
+                    break
+                }
+            }
+        }
+        if !found_outer {
+            let next_lvl = if cur_level + 1 > docling.MAX_DEPTH.to_u64() { docling.MAX_DEPTH.to_u64() } else { cur_level + 1 }
+            ensure_level(mut parents, mut indents, mut list_kinds, next_lvl)
+            let parent_for_nested = if last_list_item == docling.doc.NONE { docling.doc.BODY } else { last_list_item }
+            parents[next_lvl] = doc.group(.List, "list", parent_for_nested)
+            indents[next_lvl] = indent
+            list_kinds[next_lvl] = kind
+        }
+    }
+}
+
+/// A heading below the nearest heading of a higher level.
+priv fn add_section(mut doc: docling.doc.Doc, line: [u8], mut parents: Vec<u32>, mut indents: Vec<i64>, mut list_kinds: Vec<u8>) {
+    let (raw_level, htext) = parse_section_header(line)
+    let slot = if raw_level > docling.MAX_DEPTH { docling.MAX_DEPTH.to_u64() } else { raw_level.to_u64() }
+    ensure_level(mut parents, mut indents, mut list_kinds, slot)
+    let ancestor: u32 = docling.doc.BODY
+    let k = slot
+    while k > 0 {
+        k -= 1
+        if parents[k] != docling.doc.NONE {
+            ancestor = parents[k]
+            break
+        }
+    }
+    let hid = doc.heading(htext, raw_level, ancestor)
+    parents[slot] = hid
+    for m in slot + 1..parents.len() {
+        parents[m] = docling.doc.NONE
+    }
+}
+
+/// The caption that was read last, as a node for the element after it, or `NONE`.
+priv fn take_caption(mut doc: docling.doc.Doc, mut caption: Vec<std.bytes.Bytes>) -> u32 {
+    if caption.len() == 0 { return docling.doc.NONE }
+    let id = build_caption(mut doc, caption)
+    caption.clear()
+    id
+}
+
+/// A table with its caption. An empty table is left out, and its caption too.
+priv fn add_captioned_table(mut doc: docling.doc.Doc, rows: Vec<Vec<TableCellSource>>, caption: Vec<std.bytes.Bytes>, parent: u32, cols: Option<u32>) {
+    let id = if rows.len() > 0 && caption.len() > 0 { build_caption(mut doc, caption) } else { docling.doc.NONE }
+    add_table_if_nonempty(mut doc, rows, id, parent, cols)
+}
+
+/// The first list after other text.
+priv fn open_list(mut doc: docling.doc.Doc, indent: i64, level: u64, p: u32, kind: u8,
+    mut parents: Vec<u32>, mut indents: Vec<i64>, mut list_kinds: Vec<u8>) -> u32 {
+    let lg = doc.group(.List, "list", p)
+    let next_lvl = if level + 1 > docling.MAX_DEPTH.to_u64() { docling.MAX_DEPTH.to_u64() } else { level + 1 }
+    ensure_level(mut parents, mut indents, mut list_kinds, next_lvl)
+    parents[next_lvl] = lg
+    indents[next_lvl] = indent
+    for lk in 0..list_kinds.len() { list_kinds[lk] = 0 }
+    list_kinds[next_lvl] = kind
+    lg
+}
+
+priv fn parse_blocks(mut doc: docling.doc.Doc, blocks: Vec<Block>, opts: Options) {
+    let in_list = false
+    let in_table = false
+    let in_delimited_table = false
+
+    let text_data: Vec<std.bytes.Bytes> = []
+    let table_data: Vec<Vec<TableCellSource>> = []
+    let caption_data: Vec<std.bytes.Bytes> = []
+    let last_list_item: u32 = docling.doc.NONE
+    let list_continuation = false
+    let item_text_open = false
+
+    let parents: Vec<u32> = Vec.filled(10, docling.doc.NONE)
+    let indents: Vec<i64> = Vec.filled(10, -1i64)
+    let list_kinds: Vec<u8> = Vec.filled(10, 0u8)
+
+    let pending_list_start: Option<u64> = .None
+    let next_list_numbers: Map<u32, u64> = Map.new()
+    let pending_table_cols: Option<u32> = .None
+    let table_cols: Option<u32> = .None
+
+    for bi in 0..blocks.len() {
+        match blocks[bi] {
+            .Comment { text } => {
+                pending_list_start = .None
+                if opts.capture_comments {
+                    let parent = if in_list && last_list_item != docling.doc.NONE {
+                        last_list_item
+                    } else {
+                        get_current_parent(parents)
+                    }
+                    let cid = doc.text(.Text, text.view_of(), parent)
+                    doc.set_layer(cid, .Notes)
+                }
+                // `item_text_open` stays true across comments.
+            },
+            .Literal { text, has_lang, lang } => {
+                pending_list_start = .None
+                let (nl, nli, nlc) = close_list_if_needed(
+                    doc, "<literal-block>", in_list, mut parents, last_list_item, list_continuation, true
+                )
+                in_list = nl
+                last_list_item = nli
+                list_continuation = nlc
+
+                flush_text_data(mut doc, mut text_data, get_current_parent(parents), false)
+
+                let cap_id = take_caption(mut doc, mut caption_data)
+
+                let detected = if has_lang {
+                    docling.language.detect(text.view_of(), lang.view_of())
+                } else {
+                    ""
+                }
+
+                let parent = if in_list && last_list_item != docling.doc.NONE {
+                    last_list_item
+                } else {
+                    get_current_parent(parents)
+                }
+                let code_id = doc.code(text.view_of(), detected, parent)
+                if cap_id != docling.doc.NONE {
+                    doc.add_caption(code_id, cap_id)
+                }
+                list_continuation = false
+                item_text_open = false
+            },
+            .Line { text } => {
+                let line = text.view_of()
+                let tr = trim_range(line, 0, line.len())
+                let stripped = line[tr.s..tr.e]
+
+                item_text_open = item_text_open && wrap_item(mut doc, last_list_item, line)
+                if item_text_open || (in_delimited_table && continue_table(mut table_data, line)) {
+                    continue
+                }
+
+                let (nl, nli, nlc) = close_list_if_needed(
+                    doc, line, in_list, mut parents, last_list_item, list_continuation, false
+                )
+                in_list = nl
+                last_list_item = nli
+                list_continuation = nlc
+
+                if is_block_metadata(stripped) {
+                    if parse_list_start_attr(stripped) is .Some(st) {
+                        pending_list_start = .Some(st)
+                    }
+                    if table_column_count(stripped) is .Some(tc) {
+                        pending_table_cols = .Some(tc)
+                    }
+                    continue
+                }
+
+                let list_start = pending_list_start
+                let block_table_cols = pending_table_cols
+                if stripped.len() > 0 && !is_caption(line) {
+                    pending_list_start = .None
+                    pending_table_cols = .None
+                }
+
+                if is_title(line) {
+                    let ttr = trim_range(line, 2, line.len())
+                    let tclean = strip_closing_marker(line[ttr.s..ttr.e], 1)
+                    let tid = doc.text(.Title, tclean, docling.doc.BODY)
+                    parents[0] = tid
+                } else if is_section_header(line) {
+                    flush_text_data(mut doc, mut text_data, get_current_parent(parents), false)
+                    add_section(mut doc, line, mut parents, mut indents, mut list_kinds)
+                } else if parse_list_item(line).matched {
+                    let item = parse_list_item(line)
+                    let level = get_current_level(parents)
+                    let kind = list_kind_byte(item, line)
+
+                    if !in_list {
+                        in_list = true
+                        let p = if parents[level] == docling.doc.NONE { docling.doc.BODY } else { parents[level] }
+                        if caption_data.len() > 0 {
+                            flush_text_data(mut doc, mut caption_data, p, true)
+                            caption_data.clear()
+                        }
+                        let lg = open_list(mut doc, item.indent.to_i64(), level, p, kind, mut parents, mut indents, mut list_kinds)
+                        if list_start is .Some(st) {
+                            next_list_numbers.insert(lg, st)
+                        }
+                    } else {
+                        nest_list(mut doc, item.indent.to_i64(), level, last_list_item, kind, mut parents, mut indents, mut list_kinds)
+                    }
+                    match_list_kind(mut doc, item.indent.to_i64(), last_list_item, kind, mut parents, mut indents, mut list_kinds)
+
+                    let list_parent = get_current_parent(parents)
+                    let marker = compute_list_marker(item, line, list_parent, mut next_list_numbers)
+                    last_list_item = doc.list_item(
+                        line[item.text_s..item.text_e],
+                        item.numbered,
+                        marker.view_of(),
+                        list_parent,
+                    )
+                    list_continuation = false
+                    item_text_open = true
+                } else if in_list && slice_eq(stripped, "+") {
+                    list_continuation = true
+                } else if slice_eq(stripped, "|===") {
+                    if in_table {
+                        add_captioned_table(mut doc, table_data, caption_data, get_current_parent(parents), table_cols)
+                        caption_data.clear()
+                        in_table = false
+                        in_delimited_table = false
+                        table_data.clear()
+                        table_cols = .None
+                    } else {
+                        in_table = true
+                        in_delimited_table = true
+                        table_cols = block_table_cols
+                    }
+                } else if is_table_line(line) {
+                    in_table = true
+                    table_data.push(parse_table_cells(line))
+                } else if in_table {
+                    add_captioned_table(mut doc, table_data, caption_data, get_current_parent(parents), .None)
+                    caption_data.clear()
+                    in_table = false
+                    table_data.clear()
+                } else if is_picture(line) {
+                    let cap_id = take_caption(mut doc, mut caption_data)
+                    let parent = if in_list && last_list_item != docling.doc.NONE {
+                        last_list_item
+                    } else {
+                        get_current_parent(parents)
+                    }
+                    let pid = doc.picture(parent)
+                    if cap_id != docling.doc.NONE {
+                        doc.add_caption(pid, cap_id)
+                    }
+                    list_continuation = false
+                } else if is_caption(line) && caption_data.len() == 0 {
+                    caption_data.push(make_bytes(line[1..line.len()]))
+                } else if stripped.len() > 0 && caption_data.len() > 0 {
+                    let parent = get_current_parent(parents)
+                    flush_text_data(mut doc, mut text_data, parent, false)
+                    flush_caption_as_paragraph(mut doc, mut caption_data, parent)
+                    text_data.push(make_bytes(stripped))
+                } else if stripped.len() == 0 {
+                    flush_blank_line(mut doc, mut caption_data, mut text_data, get_current_parent(parents))
+                } else {
+                    text_data.push(make_bytes(stripped))
+                }
+            },
+        }
+    }
+
+    flush_text_data(mut doc, mut text_data, get_current_parent(parents), false)
+
+    if in_table {
+        add_captioned_table(mut doc, table_data, caption_data, get_current_parent(parents), table_cols)
+    } else if caption_data.len() > 0 {
+        flush_caption_as_paragraph(mut doc, mut caption_data, get_current_parent(parents))
+    }
+}

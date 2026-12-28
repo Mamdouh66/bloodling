@@ -1,0 +1,64 @@
+// SPDX-FileCopyrightText: The Docling Contributors
+// SPDX-License-Identifier: MIT
+namespace docling.pptx
+
+priv fn span(attr: [u8], limit: u32) -> u32 {
+    let s = docling.text.strip(attr)
+    let n: u32 = 0
+    for c in s {
+        if c < '0' || c > '9' { return 1 }
+        if n < limit { n = n * 10 + (c - '0').to_u32() }
+    }
+    if n == 0 { return 1 }
+    if n > limit { return limit }
+    n
+}
+
+priv fn table(mut d: docling.doc.Doc, x: docling.office.Part, id: u32, parent: u32, box: docling.doc.Prov) fails { docling.Error } {
+    let first = x.child(id, "a:tr")
+    let row = first
+    let nr: u32 = 0
+    let nc: u32 = 0
+    while row != NONE {
+        let n: u32 = 0
+        let cell = x.child(row, "a:tc")
+        while cell != NONE {
+            n += 1
+            cell = x.same(cell)
+        }
+        if n > nc { nc = n }
+        nr += 1
+        row = x.same(row)
+    }
+    if nr.to_u64() * nc.to_u64() > docling.doc.MAX_GRID { fail .TooLarge { what: "PowerPoint table grid" } }
+    let cells: Vec<docling.doc.Cell> = []
+    let buf = std.bytes.Bytes.new()
+    let work: u64 = 0
+    row = first
+    let r: u32 = 0
+    while row != NONE {
+        let c: u32 = 0
+        let cell = x.child(row, "a:tc")
+        while cell != NONE {
+            buf.clear()
+            frame_text(mut buf, x, x.child(cell, "a:txBody"))
+            let text = docling.text.strip(buf)
+            if text.len() > 0 {
+                let rows = span(x.attr(cell, "rowSpan"), if nr-r > 65534 { 65534 } else { nr-r })
+                let cols = span(x.attr(cell, "gridSpan"), if nc-c > 1000 { 1000 } else { nc-c })
+                work += rows.to_u64() * cols.to_u64()
+                if work > 20000000 { fail .TooLarge { what: "overlapping PowerPoint table cells" } }
+                cells.push(docling.doc.Cell { row: r, col: c, row_end: r+rows, col_end: c+cols,
+                    row_span: rows, col_span: cols, flags: if r == 0 { docling.doc.COL_HEADER } else { 0 }, text: d.put(text) })
+            }
+            c += 1
+            cell = x.same(cell)
+        }
+        r += 1
+        row = x.same(row)
+    }
+    if cells.len() != 0 {
+        let node = d.table(cells, nr, nc, parent)
+        d.add_prov(node, box)
+    }
+}

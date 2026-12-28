@@ -1,0 +1,813 @@
+/// ODF table parsing (`table:table`, `table:table-row`, `table:table-cell`, `table:covered-table-cell`),
+/// repetition budgets, aggressive trailing-empty stripping, cell value decoding, rich cells,
+/// and ODS disconnected-table flood-fill.
+namespace docling.odf
+
+pub const DEFAULT_MAX_REPEATED_CELLS: u64 = 100_000
+
+/// Expanded cell descriptor referencing a DOM cell node in `dom`.
+@derive(Copy)
+pub struct ExpandedCell {
+    pub node: u32
+    pub covered: bool
+    pub col_start: u64
+    pub repeat: u64
+}
+
+pub struct ExpandedRow {
+    pub node: u32
+    pub row_start: u64
+    pub repeat: u64
+    pub cells: Vec<ExpandedCell>
+    pub total_cols: u64
+}
+
+/// Collect direct/grouped `<table:table-row>` nodes under a `<table:table>` (`_ODF_TABLE_ROWS_XPATH`).
+pub fn collect_table_rows(dom: docling.xml.Dom, on: OdfNames, deleted: [bool], table: u32) -> Vec<u32> {
+    let rows: Vec<u32> = []
+    let c = dom.first(table)
+    while c != docling.xml.NONE {
+        if !is_deleted(deleted, c) {
+            let nm = dom.name(c)
+            if nm == on.table_row {
+                rows.push(c)
+            } else if nm == on.table_rows || nm == on.table_header_rows || nm == on.table_row_group {
+                let r = dom.first(c)
+                while r != docling.xml.NONE {
+                    if !is_deleted(deleted, r) && dom.name(r) == on.table_row {
+                        rows.push(r)
+                    }
+                    r = dom.next(r)
+                }
+            }
+        }
+        c = dom.next(c)
+    }
+    rows
+}
+
+priv fn parse_repeat_attr(dom: docling.xml.Dom, node: u32, attr: u32) -> u64 {
+    match dom.attr(node, attr) {
+        .Some(v) => {
+            let tr = docling.text.strip(v)
+            if tr.len() == 0 { return 1 }
+            if tr[0] == '-' { return 0 }
+            let acc: u64 = 0
+            for i in 0..tr.len() {
+                if tr[i] < '0' || tr[i] > '9' { return 1 }
+                if acc > 10_000_000 { return 10_000_000 }
+                acc = acc * 10 + (tr[i] - '0').to_u64()
+            }
+            acc
+        },
+        .None => 1u64,
+    }
+}
+
+/// Decode `Cell.value` string fallback when a cell has no `text:p` child text.
+priv fn cell_typed_value(dom: docling.xml.Dom, on: OdfNames, deleted: [bool], cell: u32) -> Option<std.bytes.Bytes> {
+    typed_value(dom, on, deleted, cell, 0)
+}
+
+priv fn typed_value(dom: docling.xml.Dom, on: OdfNames, deleted: [bool], cell: u32, depth: u32) -> Option<std.bytes.Bytes> {
+    let vtype: [u8] = match dom.attr(cell, on.office_value_type) {
+        .Some(v) => v,
+        .None => "",
+    }
+    if vtype == b"float" || vtype == b"percentage" || vtype == b"currency"
+        || (vtype.len() == 0 && dom.attr(cell, on.office_value) is .Some(_)) {
+        if dom.attr(cell, on.office_value) is .Some(val_str) {
+            return number_text(val_str)
+        }
+        return .None
+    }
+    if vtype == b"boolean" {
+        if dom.attr(cell, on.office_boolean_value) is .Some(bv) {
+            return .Some(make_bytes(if bv == b"true" { "True" } else { "False" }))
+        }
+        return .None
+    }
+    if vtype == b"date" {
+        if dom.attr(cell, on.office_date_value) is .Some(dv) {
+            return .Some(date_text(dv))
+        }
+        return .None
+    }
+    if vtype == b"time" {
+        if dom.attr(cell, on.office_time_value) is .Some(tv) {
+            return .Some(duration_text(tv) ?? make_bytes(tv))
+        }
+        return .None
+    }
+    if vtype == b"string" {
+        if dom.attr(cell, on.office_string_value) is .Some(sv) {
+            return .Some(make_bytes(sv))
+        }
+        let out = std.bytes.Bytes.new()
+        let first = true
+        let c = dom.first(cell)
+        while c != docling.xml.NONE {
+            if !is_deleted(deleted, c) && dom.name(c) == on.text_p {
+                if !first { out.push_byte('\n') }
+                first = false
+                push_odf_inner_text(dom, on, deleted, c, false, depth + 1, mut out)
+            }
+            c = dom.next(c)
+        }
+        return .Some(out)
+    }
+    .None
+}
+
+/// Whether the value of a cell is a number or a truth value for Python.
+priv fn is_numeric_cell(dom: docling.xml.Dom, on: OdfNames, cell: u32) -> bool {
+    let kind = dom.attr(cell, on.office_value_type) ?? return true
+    kind == b"float" || kind == b"percentage" || kind == b"currency" || kind == b"boolean"
+}
+
+/// How much text the copies of repeated rows and cells may add to a table inside a paragraph.
+priv const MAX_COPIED_TEXT: u64 = 1 << 16
+
+/// odfdo's `str(table)`: a line for each row, with the values separated by spaces and texts in quotation marks.
+priv fn push_table_text(dom: docling.xml.Dom, on: OdfNames, deleted: [bool], table: u32, depth: u32, mut out: std.bytes.Bytes) {
+    if depth >= docling.MAX_DEPTH { return }
+    let budget: u64 = DEFAULT_MAX_REPEATED_CELLS
+    let rows = expand_table(dom, on, deleted, table, false, mut budget, true)
+    let width: u64 = 0
+    let c = dom.find_from(table + 1, dom.end(table), on.table_column)
+    while c != docling.xml.NONE {
+        if dom.parent(c) == table { width += std.num.min(parse_repeat_attr(dom, c, on.table_cols_repeated), MAX_COPIED_TEXT) }
+        c = dom.find_from(c + 1, dom.end(table), on.table_column)
+    }
+    for row in rows.view_of() { width = std.num.max(width, row.total_cols) }
+    let copied: u64 = 0
+    for row in rows.view_of() {
+        let start = out.len()
+        for ec in row.cells.view_of() {
+            let at = out.len()
+            if at > start { out.push_byte(' ') }
+            push_quoted(dom, on, deleted, ec.node, depth, mut out)
+            let one = make_bytes(out.view_range(at, out.len()))
+            if at == start && one.len() > 0 { one = joined(one.view_of()) }
+            for _ in 1..ec.repeat {
+                copied += one.len()
+                if copied > MAX_COPIED_TEXT { break }
+                out.push_bytes(one.view_of())
+            }
+        }
+        for _ in row.total_cols..width {
+            copied += 3
+            if copied > MAX_COPIED_TEXT { break }
+            if out.len() > start { out.push_byte(' ') }
+            out.push_str("\"\"")
+        }
+        out.push_byte('\n')
+        let line = make_bytes(out.view_range(start, out.len()))
+        for _ in 1..row.repeat {
+            copied += line.len()
+            if copied > MAX_COPIED_TEXT { break }
+            out.push_bytes(line.view_of())
+        }
+    }
+}
+
+priv fn joined(s: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(' ')
+    out.push_bytes(s)
+    out
+}
+
+/// The value of a cell as Python's `csv` writes it for odfdo.
+priv fn push_quoted(dom: docling.xml.Dom, on: OdfNames, deleted: [bool], cell: u32, depth: u32, mut out: std.bytes.Bytes) {
+    let value = typed_value(dom, on, deleted, cell, depth) ?? {
+        out.push_str("\"\"")
+        return
+    }
+    if is_numeric_cell(dom, on, cell) {
+        out.push_bytes(value.view_of())
+        return
+    }
+    out.push_byte('"')
+    let text = docling.text.strip(value.view_of())
+    // Each table in a table doubles the escapes of the one in it, so a long text stays as it is.
+    if text.len() > MAX_COPIED_TEXT * 8 {
+        out.push_bytes(text)
+        out.push_byte('"')
+        return
+    }
+    for b in text {
+        if b == '"' || b == '\\' { out.push_byte('\\') }
+        out.push_byte(b)
+    }
+    out.push_byte('"')
+}
+
+/// odfdo's `Cell.is_empty(aggressive=True)`: no value, no child element, and no part of a merged range.
+priv fn cell_is_empty_aggressive(dom: docling.xml.Dom, on: OdfNames, deleted: [bool], cell: u32) -> bool {
+    if dom.name(cell) == on.table_covered_cell { return false }
+    if dom.attr(cell, on.table_cols_spanned) is .Some(_) || dom.attr(cell, on.table_rows_spanned) is .Some(_) { return false }
+    if cell_typed_value(dom, on, deleted, cell) is .Some(_) { return false }
+    let c = dom.first(cell)
+    while c != docling.xml.NONE {
+        if !dom.is_text(c) && !is_deleted(deleted, c) { return false }
+        c = dom.next(c)
+    }
+    true
+}
+
+/// Build the expanded row/cell representation for a table, optionally applying `rstrip(aggressive=True)`
+/// and a shared `repeat_budget` (for ODS sheets).
+pub fn expand_table(
+    dom: docling.xml.Dom,
+    on: OdfNames,
+    deleted: [bool],
+    table: u32,
+    do_rstrip: bool,
+    mut budget_remaining: u64,
+    use_budget: bool,
+) -> Vec<ExpandedRow> {
+    let raw_rows = collect_table_rows(dom, on, deleted, table)
+
+    // Step 1: Collect cells per row and optionally rstrip trailing empty cells and trailing empty rows.
+    let row_cells: Vec<Vec<u32>> = []
+    for ri in 0..raw_rows.len() {
+        let r = raw_rows[ri]
+        let cs: Vec<u32> = []
+        let c = dom.first(r)
+        while c != docling.xml.NONE {
+            if !is_deleted(deleted, c) {
+                let nm = dom.name(c)
+                if nm == on.table_cell || nm == on.table_covered_cell {
+                    cs.push(c)
+                }
+            }
+            c = dom.next(c)
+        }
+        if do_rstrip {
+            while cs.len() > 0 && cell_is_empty_aggressive(dom, on, deleted, cs[cs.len() - 1]) {
+                let _ = try cs.pop()
+            }
+        }
+        row_cells.push(move cs)
+    }
+
+    let kept_rows = raw_rows.len()
+    if do_rstrip {
+        while kept_rows > 0 && row_cells[kept_rows - 1].len() == 0 {
+            kept_rows -= 1
+        }
+    }
+
+    // Step 2: Apply repeat counts (and optional `_OdfRepeatBudget`).
+    let out: Vec<ExpandedRow> = []
+    let cur_row: u64 = 0
+    for ri in 0..kept_rows {
+        let rnode = raw_rows[ri]
+        let cells_out: Vec<ExpandedCell> = []
+        let cur_col: u64 = 0
+        for ci in 0..row_cells[ri].len() {
+            let cnode = row_cells[ri][ci]
+            let decl = parse_repeat_attr(dom, cnode, on.table_cols_repeated)
+            let rep = if use_budget && decl > 1 {
+                let add = std.num.min(decl - 1, budget_remaining)
+                budget_remaining -= add
+                1 + add
+            } else if decl > 10_000 {
+                // Safety cap for non-ODS tables too.
+                10_000u64
+            } else {
+                decl
+            }
+            if rep > 0 {
+                cells_out.push(ExpandedCell {
+                    node: cnode
+                    covered: dom.name(cnode) == on.table_covered_cell
+                    col_start: cur_col
+                    repeat: rep
+                })
+                cur_col += rep
+            }
+        }
+        let decl_r = parse_repeat_attr(dom, rnode, on.table_rows_repeated)
+        let row_cost = if cur_col > 1 { cur_col } else { 1u64 }
+        let rep_r = if use_budget && decl_r > 1 {
+            let add = std.num.min(decl_r - 1, budget_remaining / row_cost)
+            budget_remaining -= add * row_cost
+            1 + add
+        } else if decl_r > 10_000 {
+            10_000u64
+        } else {
+            decl_r
+        }
+        if rep_r > 0 {
+            out.push(ExpandedRow {
+                node: rnode
+                row_start: cur_row
+                repeat: rep_r
+                cells: cells_out
+                total_cols: cur_col
+            })
+            cur_row += rep_r
+        }
+    }
+    out
+}
+
+// =========================================================================
+// Cell text, rich detection, and bounds (`_odf_cell_text`, `_odf_cell_is_rich`)
+// =========================================================================
+
+pub fn element_text_lines(
+    dom: docling.xml.Dom,
+    on: OdfNames,
+    deleted: [bool],
+    node: u32,
+    depth: u32,
+) -> Vec<std.bytes.Bytes> {
+    let lines: Vec<std.bytes.Bytes> = []
+    if depth >= docling.MAX_DEPTH || is_deleted(deleted, node) { return lines }
+    let nm = dom.name(node)
+    if nm == on.text_list {
+        let c = dom.first(node)
+        while c != docling.xml.NONE {
+            if !is_deleted(deleted, c) && dom.name(c) == on.text_list_item {
+                let sub = element_text_lines(dom, on, deleted, c, depth + 1)
+                for l in move sub { lines.push(move l) }
+            }
+            c = dom.next(c)
+        }
+        return lines
+    }
+    if nm == on.text_list_item {
+        let c = dom.first(node)
+        while c != docling.xml.NONE {
+            if !dom.is_text(c) && !is_deleted(deleted, c) {
+                let sub = element_text_lines(dom, on, deleted, c, depth + 1)
+                for l in move sub { lines.push(move l) }
+            }
+            c = dom.next(c)
+        }
+        if lines.len() > 0 { return lines }
+        let rec = odf_text_recursive(dom, on, deleted, node, true)
+        return clean_text_lines(rec.view_of())
+    }
+    if nm == on.text_h || nm == on.text_p {
+        let rec = odf_text_recursive(dom, on, deleted, node, true)
+        return clean_text_lines(rec.view_of())
+    }
+    let c = dom.first(node)
+    while c != docling.xml.NONE {
+        if !dom.is_text(c) && !is_deleted(deleted, c) {
+            let sub = element_text_lines(dom, on, deleted, c, depth + 1)
+            for l in move sub { lines.push(move l) }
+        }
+        c = dom.next(c)
+    }
+    if lines.len() > 0 { return lines }
+    let rec = odf_text_recursive(dom, on, deleted, node, true)
+    clean_text_lines(rec.view_of())
+}
+
+pub fn list_has_renderable_content(
+    dom: docling.xml.Dom,
+    on: OdfNames,
+    deleted: [bool],
+    list_node: u32,
+    flatten_nested: bool,
+    depth: u32,
+) -> bool {
+    if depth >= docling.MAX_DEPTH || is_deleted(deleted, list_node) { return false }
+    let c = dom.first(list_node)
+    while c != docling.xml.NONE {
+        if !is_deleted(deleted, c) && dom.name(c) == on.text_list_item {
+            let (txt, nested) = list_item_content(dom, on, deleted, c, flatten_nested)
+            if txt.len() > 0 { return true }
+            for ni in 0..nested.len() {
+                if list_has_renderable_content(dom, on, deleted, nested[ni], flatten_nested, depth + 1) {
+                    return true
+                }
+            }
+        }
+        c = dom.next(c)
+    }
+    false
+}
+
+pub fn list_item_content(
+    dom: docling.xml.Dom,
+    on: OdfNames,
+    deleted: [bool],
+    item_node: u32,
+    flatten_nested: bool,
+) -> (std.bytes.Bytes, Vec<u32>) {
+    let text_parts: Vec<std.bytes.Bytes> = []
+    let nested: Vec<u32> = []
+    let c = dom.first(item_node)
+    while c != docling.xml.NONE {
+        if !is_deleted(deleted, c) {
+            let nm = dom.name(c)
+            if nm == on.text_list {
+                nested.push(c)
+            } else if nm == on.text_p || nm == on.text_h {
+                let rec = odf_text_recursive(dom, on, deleted, c, false)
+                let ls = clean_text_lines(rec.view_of())
+                for l in move ls { text_parts.push(move l) }
+            }
+        }
+        c = dom.next(c)
+    }
+    if text_parts.len() == 0 && (flatten_nested || nested.len() == 0) {
+        let rec = odf_text_recursive(dom, on, deleted, item_node, false)
+        let ls = clean_text_lines(rec.view_of())
+        for l in move ls { text_parts.push(move l) }
+    }
+    let joined = std.bytes.Bytes.new()
+    for i in 0..text_parts.len() {
+        if i > 0 { joined.push_byte(' ') }
+        joined.push_bytes(text_parts[i].view_of())
+    }
+    (joined, nested)
+}
+
+priv fn cell_has_rich_content(dom: docling.xml.Dom, on: OdfNames, deleted: [bool], cell: u32) -> bool {
+    if collect_descendant_images(dom, on, deleted, cell).len() > 0 { return true }
+    let non_empty_paras: u64 = 0
+    let c = dom.first(cell)
+    while c != docling.xml.NONE {
+        if !is_deleted(deleted, c) && !dom.is_text(c) {
+            let nm = dom.name(c)
+            if nm == on.text_list {
+                if list_has_renderable_content(dom, on, deleted, c, true, 0) { return true }
+            } else if nm == on.text_h {
+                let rec = odf_text_recursive(dom, on, deleted, c, true)
+                if clean_text_lines(rec.view_of()).len() > 0 { return true }
+            } else if nm == on.text_p {
+                let rec = odf_text_recursive(dom, on, deleted, c, true)
+                if clean_text_lines(rec.view_of()).len() > 0 { non_empty_paras += 1 }
+                if collect_descendant_images(dom, on, deleted, c).len() > 0 { return true }
+            } else if nm == on.table_table {
+                let empty_b: u64 = 0
+                let sub_rows = expand_table(dom, on, deleted, c, false, mut empty_b, false)
+                for ri in 0..sub_rows.len() {
+                    for ci in 0..sub_rows[ri].cells.len() {
+                        let sc = sub_rows[ri].cells[ci]
+                        if sc.covered || cell_has_content(dom, on, deleted, sc.node) { return true }
+                    }
+                }
+            }
+        }
+        c = dom.next(c)
+    }
+    let has_value = cell_typed_value(dom, on, deleted, cell).is_some()
+    non_empty_paras > 1 || (!has_value && non_empty_paras > 0)
+}
+
+priv fn cell_child_text(dom: docling.xml.Dom, on: OdfNames, deleted: [bool], cell: u32) -> std.bytes.Bytes {
+    let lines: Vec<std.bytes.Bytes> = []
+    let c = dom.first(cell)
+    while c != docling.xml.NONE {
+        if !is_deleted(deleted, c) && !dom.is_text(c) {
+            let ls = element_text_lines(dom, on, deleted, c, 0)
+            for l in move ls { lines.push(move l) }
+        }
+        c = dom.next(c)
+    }
+    let out = std.bytes.Bytes.new()
+    for i in 0..lines.len() {
+        if i > 0 { out.push_byte('\n') }
+        out.push_bytes(lines[i].view_of())
+    }
+    out
+}
+
+pub fn cell_text(dom: docling.xml.Dom, on: OdfNames, deleted: [bool], cell: u32) -> std.bytes.Bytes {
+    let ct = cell_child_text(dom, on, deleted, cell)
+    if cell_has_rich_content(dom, on, deleted, cell) {
+        let imgs = collect_descendant_images(dom, on, deleted, cell)
+        return strip_image_ref_text(dom, on, ct.view_of(), imgs.view_of())
+    }
+    if ct.len() > 0 { return ct }
+    if cell_typed_value(dom, on, deleted, cell) is .Some(v) { return v }
+    // Check if cell has any element children.
+    let c = dom.first(cell)
+    while c != docling.xml.NONE {
+        if !dom.is_text(c) && !is_deleted(deleted, c) { return std.bytes.Bytes.new() }
+        c = dom.next(c)
+    }
+    let rec = odf_text_recursive(dom, on, deleted, cell, false)
+    let ls = clean_text_lines(rec.view_of())
+    let out = std.bytes.Bytes.new()
+    for i in 0..ls.len() {
+        if i > 0 { out.push_byte('\n') }
+        out.push_bytes(ls[i].view_of())
+    }
+    out
+}
+
+pub fn cell_has_content(dom: docling.xml.Dom, on: OdfNames, deleted: [bool], cell: u32) -> bool {
+    cell_text(dom, on, deleted, cell).len() > 0 || collect_descendant_images(dom, on, deleted, cell).len() > 0
+}
+
+pub fn cell_is_rich(dom: docling.xml.Dom, ctx: OdfCtx, deleted: [bool], cell: u32) -> bool {
+    if cell_has_rich_content(dom, ctx.on, deleted, cell) { return true }
+    let c = dom.first(cell)
+    while c != docling.xml.NONE {
+        if !is_deleted(deleted, c) && (dom.name(c) == ctx.on.text_p || dom.name(c) == ctx.on.text_h) {
+            let runs = odf_text_runs(dom, ctx, deleted, c, 0, false, "", 0)
+            for i in 0..runs.len() {
+                if runs[i].fmt != 0 || runs[i].has_link { return true }
+            }
+        }
+        c = dom.next(c)
+    }
+    false
+}
+
+/// Find true data bounds `(found, min_row, max_row, min_col, max_col)` over expanded rows.
+pub fn find_true_data_bounds(
+    dom: docling.xml.Dom,
+    on: OdfNames,
+    deleted: [bool],
+    rows: [ExpandedRow],
+) -> (bool, u64, u64, u64, u64) {
+    let found = false
+    let min_row: u64 = 0
+    let max_row: u64 = 0
+    let min_col: u64 = 0
+    let max_col: u64 = 0
+    let last_row: u64 = 0
+    let last_col: u64 = 0
+    let span_max_row: u64 = 0
+    let span_max_col: u64 = 0
+
+    for ri in 0..rows.len() {
+        let r_rep = rows[ri].repeat
+        if r_rep == 0 { continue }
+        let r_start = rows[ri].row_start
+        let r_end = r_start + r_rep - 1
+        if r_end > last_row { last_row = r_end }
+        if rows[ri].total_cols > 0 && rows[ri].total_cols - 1 > last_col { last_col = rows[ri].total_cols - 1 }
+        for ci in 0..rows[ri].cells.len() {
+            let ec = rows[ri].cells[ci]
+            if ec.repeat == 0 { continue }
+            let c_end = ec.col_start + ec.repeat - 1
+            if ec.covered || cell_has_content(dom, on, deleted, ec.node) {
+                if !found {
+                    found = true
+                    min_row = r_start
+                    min_col = ec.col_start
+                    max_row = r_end
+                    max_col = c_end
+                } else {
+                    if r_start < min_row { min_row = r_start }
+                    if ec.col_start < min_col { min_col = ec.col_start }
+                    if r_end > max_row { max_row = r_end }
+                    if c_end > max_col { max_col = c_end }
+                }
+            }
+            if !ec.covered {
+                let rs = match dom.attr(ec.node, on.table_rows_spanned) {
+                    .Some(v) => parse_odf_span(v).to_u64(),
+                    .None => 1u64,
+                }
+                let cs = match dom.attr(ec.node, on.table_cols_spanned) {
+                    .Some(v) => parse_odf_span(v).to_u64(),
+                    .None => 1u64,
+                }
+                if rs > 1 || cs > 1 {
+                    if !found {
+                        found = true
+                        min_row = r_start
+                        min_col = ec.col_start
+                    } else {
+                        if r_start < min_row { min_row = r_start }
+                        if ec.col_start < min_col { min_col = ec.col_start }
+                    }
+                    if r_end + rs - 1 > span_max_row { span_max_row = r_end + rs - 1 }
+                    if c_end + cs - 1 > span_max_col { span_max_col = c_end + cs - 1 }
+                }
+            }
+        }
+    }
+    if !found { return (false, 0, 0, 0, 0) }
+    let smr = std.num.min(span_max_row, last_row)
+    let smc = std.num.min(span_max_col, last_col)
+    if smr > max_row { max_row = smr }
+    if smc > max_col { max_col = smc }
+    (true, min_row, max_row, min_col, max_col)
+}
+
+/// Extract plain `TableData` (used for embedded charts' `local-table`).
+pub fn extract_table_data_only(
+    dom: docling.xml.Dom,
+    on: OdfNames,
+    deleted: [bool],
+    table: u32,
+    mut doc: docling.doc.Doc,
+) -> Option<u32> {
+    let budget: u64 = DEFAULT_MAX_REPEATED_CELLS
+    let rows = expand_table(dom, on, deleted, table, false, mut budget, true)
+    let (_, min_row, max_row, min_col, max_col) = find_true_data_bounds(dom, on, deleted, rows.view_of())
+    let height = (max_row - min_row + 1).to_u32()
+    let width = (max_col - min_col + 1).to_u32()
+    if height == 0 || width == 0 { return .None }
+
+    let cells: Vec<docling.doc.Cell> = []
+    for ri in 0..rows.len() {
+        let r_start = rows[ri].row_start
+        let r_rep = rows[ri].repeat
+        let n_cells = rows[ri].cells.len()
+        // A repeated row shows the same text each time.
+        let texts: Vec<docling.doc.Span> = []
+        for ec in rows[ri].cells {
+            texts.push(if ec.covered { docling.doc.EMPTY } else { doc.put(cell_text(dom, on, deleted, ec.node).view_of()) })
+        }
+        for r_off in 0..r_rep {
+            let row_idx = r_start + r_off
+            if row_idx < min_row || row_idx > max_row { continue }
+            for ci in 0..n_cells {
+                let ec = rows[ri].cells[ci]
+                if ec.covered { continue }
+                let rs_raw = match dom.attr(ec.node, on.table_rows_spanned) {
+                    .Some(v) => parse_odf_span(v).to_u64(),
+                    .None => 1u64,
+                }
+                let cs_raw = match dom.attr(ec.node, on.table_cols_spanned) {
+                    .Some(v) => parse_odf_span(v).to_u64(),
+                    .None => 1u64,
+                }
+                let tspan = texts[ci]
+                for c_off in 0..ec.repeat {
+                    let col_idx = ec.col_start + c_off
+                    if col_idx < min_col || col_idx > max_col { continue }
+                    let rs = std.num.min(rs_raw, max_row - row_idx + 1).to_u32()
+                    let cs = std.num.min(cs_raw, max_col - col_idx + 1).to_u32()
+                    let adj_r = (row_idx - min_row).to_u32()
+                    let adj_c = (col_idx - min_col).to_u32()
+                    cells.push(docling.doc.Cell {
+                        row: adj_r
+                        row_end: adj_r + rs
+                        col: adj_c
+                        col_end: adj_c + cs
+                        row_span: rs
+                        col_span: cs
+                        text: tspan
+                        flags: if adj_r == 0 { docling.doc.COL_HEADER } else { 0u8 }
+                    })
+                }
+            }
+        }
+    }
+    .Some(doc.table_data(cells.view_of(), height, width))
+}
+
+/// Find disconnected data table regions `(min_row, max_row, min_col, max_col)` in an ODS sheet
+/// using 4-connected flood-fill with `gap_tolerance` and blank merged separator row exclusion.
+pub fn find_ods_table_regions(
+    dom: docling.xml.Dom,
+    on: OdfNames,
+    deleted: [bool],
+    rows: [ExpandedRow],
+    gap_tolerance: u64,
+) -> Vec<(u64, u64, u64, u64)> {
+    let regions: Vec<(u64, u64, u64, u64)> = []
+    let (found, omin_r, omax_r, omin_c, omax_c) = find_true_data_bounds(dom, on, deleted, rows)
+    if !found { return regions }
+
+    // Map occupied cells in `[omin_r..=omax_r] x [omin_c..=omax_c]`.
+    let nrows = omax_r - omin_r + 1
+    let ncols = omax_c - omin_c + 1
+    if nrows > 10_000_000 / std.num.max(ncols, 1) {
+        // Fallback single region if sparse bounds are gigantic.
+        regions.push((omin_r, omax_r, omin_c, omax_c))
+        return regions
+    }
+    let grid: Vec<bool> = Vec.filled(nrows * ncols, false)
+    let row_has_val: Vec<bool> = Vec.filled(nrows, false)
+    let blank_spans: Vec<(u64, u64, u64, u64)> = []
+    let last_row: u64 = 0
+    let last_col: u64 = 0
+
+    for ri in 0..rows.len() {
+        let r_start = rows[ri].row_start
+        let r_rep = rows[ri].repeat
+        let n_cells = rows[ri].cells.len()
+        if r_rep > 0 && r_start + r_rep - 1 > last_row { last_row = r_start + r_rep - 1 }
+        if rows[ri].total_cols > 0 && rows[ri].total_cols - 1 > last_col { last_col = rows[ri].total_cols - 1 }
+        let values: Vec<bool> = []
+        // A covered cell can have content of its own.
+        for ec in rows[ri].cells { values.push(cell_has_content(dom, on, deleted, ec.node)) }
+        for r_off in 0..r_rep {
+            let r = r_start + r_off
+            if r < omin_r || r > omax_r { continue }
+            for ci in 0..n_cells {
+                let ec = rows[ri].cells[ci]
+                let has_val = values[ci]
+                let rs = if !ec.covered && !has_val {
+                    match dom.attr(ec.node, on.table_rows_spanned) {
+                        .Some(v) => parse_odf_span(v).to_u64(),
+                        .None => 1u64,
+                    }
+                } else {
+                    1u64
+                }
+                let cs = if !ec.covered && !has_val {
+                    match dom.attr(ec.node, on.table_cols_spanned) {
+                        .Some(v) => parse_odf_span(v).to_u64(),
+                        .None => 1u64,
+                    }
+                } else {
+                    1u64
+                }
+                for c_off in 0..ec.repeat {
+                    let c = ec.col_start + c_off
+                    if c < omin_c || c > omax_c { continue }
+                    if has_val {
+                        row_has_val[r - omin_r] = true
+                        grid[(r - omin_r) * ncols + (c - omin_c)] = true
+                    } else if ec.covered {
+                        grid[(r - omin_r) * ncols + (c - omin_c)] = true
+                    } else if rs > 1 || cs > 1 {
+                        blank_spans.push((r, r + rs - 1, c, c + cs - 1))
+                    }
+                }
+            }
+        }
+    }
+
+    // Clear blank merged separator rows. Huge spans on top of each other would take forever: a sheet that
+    // needs more than this many steps keeps the rest of them.
+    let steps: u64 = 200_000_000
+    for si in 0..blank_spans.len() {
+        let (first_r, last_r, first_c, last_c) = blank_spans[si]
+        let top = std.num.max(first_r, omin_r)
+        let bottom = std.num.min(std.num.min(last_r, last_row), omax_r)
+        let left = std.num.max(first_c, omin_c)
+        let right = std.num.min(std.num.min(last_c, last_col), omax_c)
+        if top > bottom || left > right { continue }
+        let cost = (bottom - top + 1) * (right - left + 2)
+        if cost > steps { break }
+        steps -= cost
+        let any_val = for rr in top..=bottom { if row_has_val[rr - omin_r] { break true } } else { false }
+        if any_val { continue }
+        for rr in top..=bottom {
+            for cc in left..=right { grid[(rr - omin_r) * ncols + (cc - omin_c)] = false }
+        }
+    }
+
+    // Row-major flood fill.
+    let visited: Vec<bool> = Vec.filled(nrows * ncols, false)
+    let drs: [i64; 4] = [0, 0, 1, -1]
+    let dcs: [i64; 4] = [1, -1, 0, 0]
+    let queue_r: Vec<u64> = []
+    let queue_c: Vec<u64> = []
+
+    for lr in 0..nrows {
+        for lc in 0..ncols {
+            let idx = lr * ncols + lc
+            if !grid[idx] || visited[idx] { continue }
+            visited[idx] = true
+            queue_r.clear()
+            queue_c.clear()
+            queue_r.push(lr)
+            queue_c.push(lc)
+            let qhead: u64 = 0
+            let min_r = lr
+            let max_r = lr
+            let min_c = lc
+            let max_c = lc
+
+            while qhead < queue_r.len() {
+                let cr = queue_r[qhead]
+                let cc = queue_c[qhead]
+                qhead += 1
+                if cr < min_r { min_r = cr }
+                if cr > max_r { max_r = cr }
+                if cc < min_c { min_c = cc }
+                if cc > max_c { max_c = cc }
+
+                for d in 0..4 {
+                    for step in 1..=gap_tolerance + 1 {
+                        let nr_i = cr.to_i64() + drs[d] * step.to_i64()
+                        let nc_i = cc.to_i64() + dcs[d] * step.to_i64()
+                        if nr_i < 0 || nc_i < 0 { break }
+                        let nr = nr_i.to_u64()
+                        let nc = nc_i.to_u64()
+                        if nr >= nrows || nc >= ncols { break }
+                        let nidx = nr * ncols + nc
+                        if visited[nidx] { break }
+                        if grid[nidx] {
+                            visited[nidx] = true
+                            queue_r.push(nr)
+                            queue_c.push(nc)
+                            break
+                        }
+                    }
+                }
+            }
+            regions.push((omin_r + min_r, omin_r + max_r, omin_c + min_c, omin_c + max_c))
+        }
+    }
+    regions
+}

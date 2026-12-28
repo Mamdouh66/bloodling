@@ -1,0 +1,211 @@
+/// Tables.
+namespace docling.docx
+
+/// The children with this name, also those wrapped in custom XML or content controls.
+priv fn Conv.unwrapped(c: Conv, d: docling.xml.Dom, node: u32, name: u32, mut out: Vec<u32>) {
+    let k = d.first(node)
+    while k != docling.xml.NONE {
+        let n = d.name(k)
+        if n == name {
+            out.push(k)
+        } else if n == c.t.custom_xml {
+            c.unwrapped(d, k, name, mut out)
+        } else if n == c.t.sdt {
+            let content = d.child(k, c.t.sdt_content)
+            if content != docling.xml.NONE { c.unwrapped(d, content, name, mut out) }
+        }
+        k = d.next(k)
+    }
+}
+
+/// A number below `node/holder`, or `fallback`.
+priv fn small(d: docling.xml.Dom, node: u32, holder: u32, name: u32, val: u32, fallback: i64) -> i64 {
+    let h = d.child(node, holder)
+    if h == docling.xml.NONE { return fallback }
+    let n = parse_int(d.child_attr(h, name, val) ?? "")
+    if n == NO || n < 0 { fallback } else { std.num.min(n, docling.doc.MAX_GRID.to_i64() + 1) }
+}
+
+@derive(Copy)
+priv struct Row { first: u64, end: u64, before: i64 }
+
+fn Conv.table(mut c: Conv, x: Part, node: u32, mut refs: Vec<u32>) fails { docling.Error } {
+    let d = x.dom
+    let trs: Vec<u32> = []
+    c.unwrapped(d, node, c.t.tr, mut trs)
+    let grid = d.child(node, c.t.tbl_grid)
+    let cols: i64 = 0
+    if grid != docling.xml.NONE {
+        let g = d.child(grid, c.t.grid_col)
+        while g != docling.xml.NONE {
+            cols += 1
+            g = d.next_named(g, c.t.grid_col)
+        }
+    }
+    let rows: Vec<Row> = []
+    let tcs: Vec<u32> = []
+    for tr in trs {
+        let first = tcs.len()
+        c.unwrapped(d, tr, c.t.tc, mut tcs)
+        let before = small(d, tr, c.t.trpr, c.t.grid_before, c.t.val, 0)
+        let width = before + small(d, tr, c.t.trpr, c.t.grid_after, c.t.val, 0)
+        for i in first..tcs.len() { width += small(d, tcs[i], c.t.tcpr, c.t.grid_span, c.t.val, 1) }
+        cols = std.num.max(cols, width)
+        rows.push(Row { first, end: tcs.len(), before })
+    }
+    if rows.len() == 1 && cols == 1 {
+        // A frame around content, not a table.
+        if tcs.len() == 0 { return }
+        c.lists.forget()
+        c.force_code = true
+        c.walk(x, tcs[0], mut refs)?
+        c.force_code = true
+        return
+    }
+    if rows.len() > 0 && cols > (docling.doc.MAX_GRID / rows.len()).to_i64() {
+        fail docling.Error.TooLarge { what: "a table with more than 1,000,000 positions" }
+    }
+    c.end_list_at_table()
+    let table = c.doc.open_table(or_body(c.lists.parent(c.lists.level() - 1)))
+    c.doc.set_layer(table, c.layer)
+    refs.push(table)
+    let cells: Vec<docling.doc.Cell> = []
+    // The cell that covers each column, for vertical merges.
+    let open: Vec<u32> = std.Vec.filled(cols.to_u64(), NONE)
+    let w = Para.new()
+    for r in 0..rows.len() {
+        let col = rows[r].before
+        for i in rows[r].first..rows[r].end {
+            if col >= cols { break }
+            let tc = tcs[i]
+            let span = small(d, tc, c.t.tcpr, c.t.grid_span, c.t.val, 1)
+            let above = open[col.to_u64()]
+            if above != NONE && c.continues(d, tc) {
+                cells[above.to_u64()].row_end = r.to_u32() + 1
+                cells[above.to_u64()].row_span = r.to_u32() + 1 - cells[above.to_u64()].row
+                col += span
+                continue
+            }
+            let text = c.cell_text(mut w, x, tc)
+            let rich = NONE
+            if c.is_rich(d, tc) {
+                let saved = c.lists.clone()
+                c.lists.forget()
+                let inner: Vec<u32> = []
+                c.walk(x, tc, mut inner)?
+                c.lists = saved
+                if inner.len() > 0 { rich = c.group_cell(table, inner, col, r) }
+            }
+            open[col.to_u64()] = cells.len().to_u32()
+            cells.push(docling.doc.Cell {
+                row: r.to_u32(), row_end: r.to_u32() + 1, col: col.to_u32(), col_end: (col + span).to_u32(), col_span: span.to_u32(),
+                text, flags: if r == 0 { docling.doc.COL_HEADER } else { 0 }, rich,
+            })
+            col += span
+        }
+    }
+    c.doc.fill_table(table, cells, rows.len().to_u32(), cols.to_u32())
+}
+
+/// Whether a cell goes on from the one above it.
+priv fn Conv.continues(c: Conv, d: docling.xml.Dom, tc: u32) -> bool {
+    let pr = d.child(tc, c.t.tcpr)
+    if pr == docling.xml.NONE { return false }
+    let m = d.child(pr, c.t.v_merge)
+    m != docling.xml.NONE && std.bytes.eq(d.attr(m, c.t.val) ?? "continue", "continue")
+}
+
+/// The text of the paragraphs that are direct children of the cell.
+priv fn Conv.cell_text(mut c: Conv, mut w: Para, x: Part, tc: u32) -> docling.doc.Span {
+    let d = x.dom
+    w.clear()
+    let first = true
+    let math = false
+    let p = d.child(tc, c.t.p)
+    while p != docling.xml.NONE {
+        let a = Around { style: NONE, mark_bold: false, style_bold: false, style_vanish: UNSET, show_all: true }
+        let skip = false
+        if c.hides {
+            a = c.around(d, p, c.style_of(d, p))
+            // `show_all` is set for paragraphs that are hidden as a whole.
+            skip = a.show_all
+        }
+        if !skip {
+            if !first { w.buf.push_byte('\n') }
+            first = false
+            c.read_runs(mut w, x, p, a, false)
+        }
+        p = d.next_named(p, c.t.p)
+    }
+    w.len = w.buf.len()
+    if d.find(tc, c.t.math) != docling.xml.NONE { c.read_equations(mut w, d, tc) }
+    if w.eqs.len() == 0 { return c.doc.put(w.buf.view_range(0, w.len)) }
+    let out = std.bytes.Bytes.new()
+    let s = w.math.view_of()
+    let i: u64 = 0
+    while i < s.len() {
+        if s[i] == '<' && (s[i..].starts_with("<eq>") || s[i..].starts_with("</eq>")) {
+            out.push_byte('$')
+            i += if s[i + 1] == '/' { 5u64 } else { 4u64 }
+            continue
+        }
+        out.push_byte(s[i])
+        i += 1
+    }
+    c.doc.put(out)
+}
+
+/// Whether a cell holds more than one plain, unformatted paragraph.
+priv fn Conv.is_rich(c: Conv, d: docling.xml.Dom, tc: u32) -> bool {
+    let first = NONE
+    let k = d.first(tc)
+    while k != docling.xml.NONE {
+        let n = d.name(k)
+        if n == c.t.p {
+            if first != NONE { return true }
+            first = k
+        } else if n != c.t.tcpr && n != docling.xml.TEXT {
+            return true
+        }
+        k = d.next(k)
+    }
+    if first == NONE { return false }
+    let mask = c.scan(d, first)
+    if mask & (HAS_BLIP | HAS_DRAWING) != 0 { return true }
+    if mask & HAS_BOX != 0 && c.has_box_text(d, first) { return true }
+    let r = d.child(first, c.t.r)
+    while r != docling.xml.NONE {
+        if run_format(d, c.t, r, false) != docling.doc.PLAIN { return true }
+        r = d.next_named(r, c.t.r)
+    }
+    let style = c.style_of(d, first)
+    if style == NONE || !c.styles.items[style.to_u64()].code { return false }
+    let text = std.bytes.Bytes.new()
+    push_plain(mut text, d, c.t, first)
+    docling.text.strip_start(text) < text.len()
+}
+
+/// Whether there is a text box or shape text below `node`.
+fn Conv.has_box_text(c: Conv, d: docling.xml.Dom, node: u32) -> bool {
+    for i in node + 1..d.end(node) {
+        let n = d.name(i)
+        if n == c.t.txbx_content { return true }
+        if n == c.t.p && (d.inside(i, c.t.textbox) || d.inside(i, c.t.wps_txbx) || d.inside(i, c.t.wrap)) { return true }
+        if n == c.t.at && d.inside(i, c.t.tx_body) { return true }
+        if n == c.t.body_pr && d.find(docling.xml.ROOT, c.t.at) != docling.xml.NONE { return true }
+    }
+    false
+}
+
+/// Move what a cell contains into a group below the table.
+priv fn Conv.group_cell(mut c: Conv, table: u32, inner: [u32], col: i64, row: u64) -> u32 {
+    let g = c.add_group(.Unspecified, "rich_cell_group_${c.doc.count(.Table)}_${col}_$row", table)
+    for r in inner {
+        let id = r
+        let parent = c.doc.nodes[id.to_u64()].parent
+        if c.is_label(parent, .Inline) { id = parent }
+        if c.doc.nodes[id.to_u64()].parent == g { continue }
+        c.doc.move_to(id, g)
+    }
+    g
+}

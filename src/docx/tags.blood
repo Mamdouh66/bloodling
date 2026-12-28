@@ -1,0 +1,96 @@
+/// The XML names that the Word converter compares with, as numbers.
+namespace docling.docx
+
+/// What a subtree contains, as bits. One scan of a paragraph answers all the "is there a ..." questions.
+const HAS_BLIP: u32 = 1
+const HAS_DRAWING: u32 = 2
+const HAS_IMAGEDATA: u32 = 4
+/// `w:txbxContent`, `v:textbox`, `wps:txbx`, `w10:wrap`, `a:bodyPr` or `a:txBody`.
+const HAS_BOX: u32 = 8
+const HAS_MATH: u32 = 16
+const HAS_CHECKBOX: u32 = 32
+const HAS_COMMENT: u32 = 64
+const HAS_TEXT: u32 = 128
+const HAS_SYM: u32 = 256
+const HAS_VANISH: u32 = 512
+const HAS_ALTERNATE: u32 = 1024
+
+@derive(Copy)
+struct Tags {
+    // Body level
+    body: u32, p: u32, tbl: u32, sdt: u32, sdt_content: u32, alternate: u32, choice: u32, fallback: u32, needs_attr: u32,
+    // Paragraphs
+    ppr: u32, pstyle: u32, num_pr: u32, num_id: u32, ilvl: u32, ind: u32, left: u32, start_attr: u32, outline: u32, sect_pr: u32,
+    // Runs
+    r: u32, rpr: u32, rstyle: u32, hyperlink: u32, smart_tag: u32, custom_xml: u32, ins: u32, fld_simple: u32, rid: u32, anchor: u32,
+    b: u32, i: u32, u: u32, strike: u32, vert_align: u32, vanish: u32, fonts: u32, ascii: u32,
+    t: u32, tab: u32, br: u32, cr: u32, no_break_hyphen: u32, ptab: u32, sym: u32, char_attr: u32, font: u32, val: u32, kind: u32,
+    // Tables
+    tbl_grid: u32, grid_col: u32, tr: u32, trpr: u32, grid_before: u32, grid_after: u32, tc: u32, tcpr: u32, grid_span: u32, v_merge: u32,
+    // Styles and numbering
+    style: u32, style_id: u32, default: u32, name: u32, based_on: u32,
+    num: u32, abstract_num: u32, abstract_num_id: u32, lvl: u32, lvl_override: u32, start_override: u32, start: u32,
+    num_fmt: u32, lvl_text: u32, num_style_link: u32,
+    // Drawings
+    blip: u32, embed: u32, drawing: u32, imagedata: u32, txbx_content: u32, textbox: u32, wps_txbx: u32, wrap: u32, body_pr: u32, tx_body: u32,
+    ap: u32, at: u32,
+    // Charts
+    chart: u32, plot_area: u32, title: u32, ser: u32, cat: u32, xval: u32, yval: u32, cval: u32, tx: u32, cv: u32, pt: u32, idx: u32,
+    num_cache: u32, str_cache: u32, num_lit: u32, str_lit: u32, multi_ref: u32, multi_cache: u32, clvl: u32,
+    // Math and controls
+    math: u32, checkbox: u32, checked: u32, w14_val: u32,
+    // Sections, notes, comments
+    header_ref: u32, footer_ref: u32, title_pg: u32, even_odd: u32, footnote: u32, endnote: u32, comment: u32,
+    comment_start: u32, comment_end: u32, comment_ref: u32, id: u32, author: u32, initials: u32, date: u32,
+}
+
+fn Tags.new(mut n: docling.xml.Names) -> Tags {
+    Tags {
+        body: n.id("w:body"), p: n.id("w:p"), tbl: n.id("w:tbl"), sdt: n.id("w:sdt"), sdt_content: n.id("w:sdtContent"),
+        alternate: n.id("mc:AlternateContent"), choice: n.id("mc:Choice"), fallback: n.id("mc:Fallback"), needs_attr: n.id("Requires"),
+        ppr: n.id("w:pPr"), pstyle: n.id("w:pStyle"), num_pr: n.id("w:numPr"), num_id: n.id("w:numId"), ilvl: n.id("w:ilvl"),
+        ind: n.id("w:ind"), left: n.id("w:left"), start_attr: n.id("w:start"), outline: n.id("w:outlineLvl"), sect_pr: n.id("w:sectPr"),
+        r: n.id("w:r"), rpr: n.id("w:rPr"), rstyle: n.id("w:rStyle"), hyperlink: n.id("w:hyperlink"), smart_tag: n.id("w:smartTag"),
+        custom_xml: n.id("w:customXml"), ins: n.id("w:ins"), fld_simple: n.id("w:fldSimple"), rid: n.id("r:id"), anchor: n.id("w:anchor"),
+        b: n.id("w:b"), i: n.id("w:i"), u: n.id("w:u"), strike: n.id("w:strike"), vert_align: n.id("w:vertAlign"), vanish: n.id("w:vanish"),
+        fonts: n.id("w:rFonts"), ascii: n.id("w:ascii"),
+        t: n.id("w:t"), tab: n.id("w:tab"), br: n.id("w:br"), cr: n.id("w:cr"), no_break_hyphen: n.id("w:noBreakHyphen"),
+        ptab: n.id("w:ptab"), sym: n.id("w:sym"), char_attr: n.id("w:char"), font: n.id("w:font"), val: n.id("w:val"), kind: n.id("w:type"),
+        tbl_grid: n.id("w:tblGrid"), grid_col: n.id("w:gridCol"), tr: n.id("w:tr"), trpr: n.id("w:trPr"),
+        grid_before: n.id("w:gridBefore"), grid_after: n.id("w:gridAfter"), tc: n.id("w:tc"), tcpr: n.id("w:tcPr"),
+        grid_span: n.id("w:gridSpan"), v_merge: n.id("w:vMerge"),
+        style: n.id("w:style"), style_id: n.id("w:styleId"), default: n.id("w:default"), name: n.id("w:name"), based_on: n.id("w:basedOn"),
+        num: n.id("w:num"), abstract_num: n.id("w:abstractNum"), abstract_num_id: n.id("w:abstractNumId"), lvl: n.id("w:lvl"),
+        lvl_override: n.id("w:lvlOverride"), start_override: n.id("w:startOverride"), start: n.id("w:start"),
+        num_fmt: n.id("w:numFmt"), lvl_text: n.id("w:lvlText"), num_style_link: n.id("w:numStyleLink"),
+        blip: n.id("a:blip"), embed: n.id("r:embed"), drawing: n.id("w:drawing"), imagedata: n.id("v:imagedata"),
+        txbx_content: n.id("w:txbxContent"), textbox: n.id("v:textbox"), wps_txbx: n.id("wps:txbx"), wrap: n.id("w10:wrap"),
+        body_pr: n.id("a:bodyPr"), tx_body: n.id("a:txBody"), ap: n.id("a:p"), at: n.id("a:t"),
+        chart: n.id("c:chart"), plot_area: n.id("c:plotArea"), title: n.id("c:title"), ser: n.id("c:ser"), cat: n.id("c:cat"),
+        xval: n.id("c:xVal"), yval: n.id("c:yVal"), cval: n.id("c:val"), tx: n.id("c:tx"), cv: n.id("c:v"), pt: n.id("c:pt"), idx: n.id("idx"),
+        num_cache: n.id("c:numCache"), str_cache: n.id("c:strCache"), num_lit: n.id("c:numLit"), str_lit: n.id("c:strLit"),
+        multi_ref: n.id("c:multiLvlStrRef"), multi_cache: n.id("c:multiLvlStrCache"), clvl: n.id("c:lvl"),
+        math: n.id("m:oMath"), checkbox: n.id("w14:checkbox"), checked: n.id("w14:checked"), w14_val: n.id("w14:val"),
+        header_ref: n.id("w:headerReference"), footer_ref: n.id("w:footerReference"), title_pg: n.id("w:titlePg"),
+        even_odd: n.id("w:evenAndOddHeaders"), footnote: n.id("w:footnote"), endnote: n.id("w:endnote"), comment: n.id("w:comment"),
+        comment_start: n.id("w:commentRangeStart"), comment_end: n.id("w:commentRangeEnd"), comment_ref: n.id("w:commentReference"),
+        id: n.id("w:id"), author: n.id("w:author"), initials: n.id("w:initials"), date: n.id("w:date"),
+    }
+}
+
+/// The feature bit of each name, indexed by name.
+fn Tags.features(t: Tags, names: docling.xml.Names) -> Vec<u32> {
+    let f: Vec<u32> = std.Vec.filled(names.count(), 0u32)
+    f[t.blip.to_u64()] = HAS_BLIP
+    f[t.drawing.to_u64()] = HAS_DRAWING
+    f[t.imagedata.to_u64()] = HAS_IMAGEDATA
+    for x in [t.txbx_content, t.textbox, t.wps_txbx, t.wrap, t.body_pr, t.tx_body] { f[x.to_u64()] = HAS_BOX }
+    f[t.math.to_u64()] = HAS_MATH
+    f[t.checkbox.to_u64()] = HAS_CHECKBOX
+    for x in [t.comment_start, t.comment_end, t.comment_ref] { f[x.to_u64()] = HAS_COMMENT }
+    f[t.t.to_u64()] = HAS_TEXT
+    f[t.sym.to_u64()] = HAS_SYM
+    f[t.vanish.to_u64()] = HAS_VANISH
+    f[t.alternate.to_u64()] = HAS_ALTERNATE
+    f
+}

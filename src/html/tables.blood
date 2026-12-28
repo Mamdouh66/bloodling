@@ -1,0 +1,356 @@
+/// `<table>`: the grid, its cells, and cells that hold more than text.
+namespace docling.html
+
+/// The most cells a grid can have, as in upstream's settings.
+priv const MAX_CELLS: u64 = 1_000_000
+
+/// A row that takes part in the grid.
+@derive(Copy)
+priv struct Row {
+    priv id: u32
+    /// The row of the grid its cells start in.
+    priv at: u32
+    /// All its cells are `<th>`.
+    priv heads: bool
+    /// All its cells are `<th>` that span several rows. They share the grid row of the row below.
+    priv side: bool
+}
+
+/// Cells of a row that is being laid out. It lets nested tables use the same buffers.
+priv struct Grid {
+    priv rows: Vec<Row>
+    priv height: u32
+    priv width: u32 = 0
+}
+
+/// The value of a `colspan` or `rowspan`: at least 1, at most `limit`.
+priv fn span_attr(d: Dom, id: u32, name: u8, limit: u32) -> u32 {
+    if !has_attr(d, id, name) { return 1 }
+    let s = attr_text(d, id, name)
+    if s.len() == 0 || !std.text.is_ascii_digit(s[0]) { return 1 }
+    let n: u32 = 0
+    for b in s {
+        if !std.text.is_ascii_digit(b) { break }
+        n = n * 10 + (b - '0').to_u32()
+        if n > limit { return limit }
+    }
+    if n == 0 { 1 } else { n }
+}
+
+@inline
+priv fn is_cell(d: Dom, id: u32) -> bool { is_tag(d, id, T_TD) || is_tag(d, id, T_TH) }
+
+/// The next row after `k`, or the first one if `k` is `NONE`. Rows are children of the table or of a
+/// `<thead>`, `<tbody>` or `<tfoot>` that is.
+priv fn next_row(d: Dom, table: u32, k: u32) -> u32 {
+    let i = d.nodes[table.to_u64()].first
+    if k != NONE {
+        i = d.nodes[k.to_u64()].next
+        let up = d.nodes[k.to_u64()].parent
+        if i == NONE && up != table { i = d.nodes[up.to_u64()].next }
+    }
+    while i != NONE {
+        if is_tag(d, i, T_TR) { return i }
+        let n = d.nodes[i.to_u64()]
+        if has(d, i, F_SECTION_ROWS) && n.parent == table && n.first != NONE { i = n.first; continue }
+        i = n.next
+        if i == NONE && n.parent != table { i = d.nodes[n.parent.to_u64()].next }
+    }
+    NONE
+}
+
+/// `_table_rows`
+priv fn lay_rows(d: Dom, table: u32) -> Grid {
+    let g = Grid { rows: [], height: 0 }
+    let full: u32 = 0
+    let tr = next_row(d, table, NONE)
+    while tr != NONE {
+        let k = d.nodes[tr.to_u64()].first
+        while k != NONE && !is_cell(d, k) { k = d.nodes[k.to_u64()].next }
+        if k != NONE { full += 1 }
+        tr = next_row(d, table, tr)
+    }
+    let height: u32 = 0
+    let empty: u32 = 0
+    let covered: u32 = 0
+    let run: u32 = 0
+    tr = next_row(d, table, NONE)
+    while tr != NONE {
+        let id = tr
+        tr = next_row(d, table, tr)
+        let heads = true
+        let side = true
+        let tallest: u32 = 0
+        let k = d.nodes[id.to_u64()].first
+        while k != NONE {
+            if is_cell(d, k) {
+                let h = span_attr(d, k, A_ROWSPAN, 65534)
+                if h > tallest { tallest = h }
+                if is_tag(d, k, T_TD) { heads = false; side = false } else if h == 1 { side = false }
+            }
+            k = d.nodes[k.to_u64()].next
+        }
+        if tallest == 0 {
+            // A row without cells counts only while a cell above it reaches down into it.
+            if covered > height && empty < (if full == 0 { 1 } else { full }) {
+                empty += 1
+                height += 1
+                run = 0
+            }
+            continue
+        }
+        let at = height
+        if side {
+            run += 1
+            at = height + run - 1
+            tallest -= 1
+        } else {
+            if run > 0 { at = height + run - 1 }
+            height += 1
+            run = 0
+        }
+        if at + tallest > covered { covered = at + tallest }
+        g.rows.push(Row { id, at, heads, side })
+    }
+    for r in g.rows { if r.at + 1 > height { height = r.at + 1 } }
+    g.height = height
+    g
+}
+
+/// The number of columns: the smallest one in which no cell starts past the end (`table_width`).
+priv fn measure(d: Dom, g: Grid) -> u32 {
+    let limit = (MAX_CELLS / (if g.height == 0 { 1 } else { g.height.to_u64() })).to_u32()
+    if limit == 0 { limit = 1 }
+    // Rows can share a grid row, and then their cells follow each other. A row header after several others
+    // can go back up.
+    let rows = g.rows.clone()
+    rows.sort_by(|a, b| a.at.cmp(b.at))
+    let widest: u64 = 0
+    let last_start: u64 = 0
+    let any = false
+    let col: u64 = 0
+    for i in 0..rows.len() {
+        if i == 0 || rows[i].at != rows[i - 1].at { col = 0 }
+        let k = d.nodes[rows[i].id.to_u64()].first
+        while k != NONE {
+            if is_cell(d, k) {
+                if col > last_start { last_start = col }
+                any = true
+                col += span_attr(d, k, A_COLSPAN, 1000).to_u64()
+            }
+            k = d.nodes[k.to_u64()].next
+        }
+        if col > widest { widest = col }
+    }
+    if !any { return 0 }
+    if widest > last_start + 1 { widest = last_start + 1 }
+    let width = if widest > limit.to_u64() { limit } else { widest.to_u32() }
+    let covered: Vec<u32> = []
+    while true {
+        covered.clear()
+        let needed = last_start_column(d, rows, width, limit, mut covered) + 1
+        if needed > limit { needed = limit }
+        if needed <= width { return width }
+        width = needed
+    }
+    width
+}
+
+/// The last column that a cell starts in if the table has `width` columns. It stops at `limit`.
+priv fn last_start_column(d: Dom, rows: [Row], width: u32, limit: u32, mut covered: Vec<u32>) -> u32 {
+    let last: u32 = 0
+    let col: u32 = 0
+    for i in 0..rows.len() {
+        let row = rows[i]
+        if i == 0 || row.at != rows[i - 1].at { col = 0 }
+        let k = d.nodes[row.id.to_u64()].first
+        while k != NONE {
+            if is_cell(d, k) {
+                while col.to_u64() < covered.len() && covered[col.to_u64()] > row.at { col += 1 }
+                if col > last { last = col }
+                if last >= limit { return last }
+                let h = span_attr(d, k, A_ROWSPAN, 65534) - (if row.side { 1 } else { 0 })
+                let w = span_attr(d, k, A_COLSPAN, 1000)
+                let reach = if width > last + 1 { width } else { last + 1 }
+                if col + w < reach { reach = col + w }
+                while covered.len() < reach.to_u64() { covered.push(0) }
+                for j in col.to_u64()..reach.to_u64() {
+                    if covered[j] < row.at + h { covered[j] = row.at + h }
+                }
+                col += w
+            }
+            k = d.nodes[k.to_u64()].next
+        }
+    }
+    last
+}
+
+/// A slot of the grid that has a text, and so moves the cells after it to the right.
+priv const G_FILLED: u8 = 1
+/// A slot that a cell of the result covers.
+priv const G_CLAIMED: u8 = 2
+
+/// The first `<caption>`. It can be in a row group, too, because upstream takes those apart first.
+priv fn caption_of(d: Dom, table: u32) -> u32 {
+    let k = d.nodes[table.to_u64()].first
+    while k != NONE {
+        if is_tag(d, k, T_CAPTION) { return k }
+        if has(d, k, F_SECTION_ROWS) {
+            let inside = child_tag(d, k, T_CAPTION)
+            if inside != NONE { return inside }
+        }
+        k = d.nodes[k.to_u64()].next
+    }
+    NONE
+}
+
+priv fn table(mut c: Conv, d: Dom, id: u32) {
+    let g = lay_rows(d, id)
+    g.width = measure(d, g)
+    let tag = caption_of(d, id)
+    let title = if tag == NONE { NONE } else { caption(mut c, d, tag) }
+    let under = parent(c)
+    let item = c.doc.open_table(under)
+    c.doc.set_layer(item, c.layer)
+    if title != NONE { c.doc.add_caption(item, title) }
+    c.added.push(item)
+    let width = g.width.to_u64()
+    let height = g.height.to_u64()
+    let grid: Vec<u8> = Vec.filled<u8>(width * height, 0)
+    let cells: Vec<docling.doc.Cell> = Vec.with_capacity<docling.doc.Cell>(g.rows.len() * 2)
+    for i in 0..g.rows.len() {
+        let row = g.rows[i]
+        let section = (d.nodes[row.id.to_u64()].bits & N_ROW_SECTION) != 0
+        let col: u64 = 0
+        let k = d.nodes[row.id.to_u64()].first
+        while k != NONE && !is_over(c) {
+            if is_cell(d, k) {
+                let cell = read_cell(mut c, d, k, item, row, col)
+                let line = row.at.to_u64() * width
+                while col < width && grid[line + col] != 0 && (grid[line + col] & G_FILLED) != 0 { col += 1 }
+                put_cell(mut cell, mut grid, g.height, g.width, col.to_u32())
+                if section || (d.nodes[k.to_u64()].bits & N_ROW_SECTION) != 0 {
+                    cell.flags = cell.flags | docling.doc.ROW_SECTION
+                }
+                cells.push(cell)
+            }
+            k = d.nodes[k.to_u64()].next
+        }
+    }
+    c.doc.fill_table(item, cells, g.height, g.width)
+}
+
+/// Make the cell of the result: its text, its spans as they are written, and the group with its content
+/// if it has more than text.
+priv fn read_cell(mut c: Conv, d: Dom, id: u32, table: u32, row: Row, col: u64) -> docling.doc.Cell {
+    let rich = NONE
+    if is_rich(mut c, d, id) { rich = rich_content(mut c, d, id, table, row.at, col) }
+    let s = text_span(mut c, d, id)
+    let text = clean_span(mut c, s)
+    let head = is_tag(d, id, T_TH)
+    let (of_col, of_row) = (row.heads && !row.side, row.side || (!row.heads && head))
+    if head && has_attr(d, id, A_SCOPE) {
+        let scope = attr_text(d, id, A_SCOPE)
+        let n = scope.len()
+        if (n == 3 && scope.eq_ignore_ascii_case(0, 3, "col")) || (n == 8 && scope.eq_ignore_ascii_case(0, 8, "colgroup")) {
+            of_col = true
+            of_row = false
+        } else if (n == 3 && scope.eq_ignore_ascii_case(0, 3, "row")) || (n == 8 && scope.eq_ignore_ascii_case(0, 8, "rowgroup")) {
+            of_col = false
+            of_row = true
+        }
+    }
+    docling.doc.Cell {
+        row: row.at
+        row_end: row.at
+        col: 0
+        col_end: 0
+        row_span: span_attr(d, id, A_ROWSPAN, 65534) - (if row.side { 1 } else { 0 })
+        col_span: span_attr(d, id, A_COLSPAN, 1000)
+        text
+        flags: (if of_col { docling.doc.COL_HEADER } else { 0 }) | (if of_row { docling.doc.ROW_HEADER } else { 0 })
+        rich
+    }
+}
+
+/// Put a cell in the grid at `col`, and cut its spans so that it covers no slot of another cell.
+priv fn put_cell(mut cell: docling.doc.Cell, mut grid: Vec<u8>, height: u32, width: u32, col: u32) {
+    let at = cell.row
+    let h = min_u32(cell.row_span, if height > at + 1 { height - at } else { 1 })
+    let w = min_u32(cell.col_span, if width > col + 1 { width - col } else { 1 })
+    if at < height && col < width {
+        for r in at..at + h {
+            let line = r.to_u64() * width.to_u64()
+            for j in line + col.to_u64()..line + (col + w).to_u64() { grid[j] = grid[j] | G_FILLED }
+        }
+        let line = at.to_u64() * width.to_u64() + col.to_u64()
+        let free: u32 = 1
+        while free < w && (grid[line + free.to_u64()] & G_CLAIMED) == 0 { free += 1 }
+        w = free
+        let tall: u32 = 1
+        while tall < h && is_free(grid, line + tall.to_u64() * width.to_u64(), w) { tall += 1 }
+        h = tall
+        for r in 0..h {
+            let from = line + r.to_u64() * width.to_u64()
+            for j in from..from + w.to_u64() { grid[j] = grid[j] | G_CLAIMED }
+        }
+    }
+    cell.row_span = h
+    cell.col_span = w
+    cell.row_end = at + h
+    cell.col = col
+    cell.col_end = col + w
+}
+
+priv fn is_free(grid: [u8], from: u64, n: u32) -> bool {
+    for j in from..from + n.to_u64() { if (grid[j] & G_CLAIMED) != 0 { return false } }
+    true
+}
+
+@inline
+priv fn min_u32(a: u32, b: u32) -> u32 { if a < b { a } else { b } }
+
+/// Whether a cell has more than one plain text (`_is_rich_table_cell`).
+priv fn is_rich(mut c: Conv, d: Dom, id: u32) -> bool {
+    let n = d.nodes[id.to_u64()]
+    if (n.bits & S_SEMANTIC) != 0 { return true }
+    let texts: u32 = 0
+    let blocks: u32 = 0
+    let k = n.first
+    while k != NONE {
+        let s = d.nodes[k.to_u64()]
+        if s.kind != K_TAG { texts += 1 } else if s.tag == T_P || s.tag == T_DIV || s.tag == T_LI { blocks += 1 }
+        k = s.next
+    }
+    if blocks > 1 { return true }
+    if (n.bits & S_TAG) == 0 { return texts > 1 }
+    clear_runs(mut c)
+    read_runs(mut c, d, id, Reading {})
+    let (count, one) = count_kept(c)
+    clear_runs(mut c)
+    if count != 1 { return true }
+    let extra = (n.bits & (S_INPUT | S_IMG | S_CUSTOM)) != 0
+    if one is .Some(r) { return extra || r.fmt != 0 || r.link.is_some() || r.code || r.formula }
+    extra
+}
+
+/// Convert the content of a cell into a group below the table. Return the group, or `NONE` if there is
+/// no content.
+priv fn rich_content(mut c: Conv, d: Dom, id: u32, table: u32, row: u32, col: u64) -> u32 {
+    let level = c.level
+    let saved = c.saved.len()
+    c.saved.append_copy(c.parents)
+    let count = c.parents.len()
+    let base = c.added.len()
+    walk(mut c, d, id, d.nodes[id.to_u64()].first, NONE, NO_TAG)
+    c.level = level
+    c.parents.clear()
+    for i in saved..saved + count { c.parents.push(c.saved[i]) }
+    c.saved.truncate(saved)
+    if c.added.len() == base { return NONE }
+    let name = "rich_cell_group_${c.doc.count(.Table)}_${col}_${row}"
+    let group = c.doc.group(.Unspecified, name, table)
+    for i in base..c.added.len() { c.doc.move_to(c.added[i], group) }
+    c.added.truncate(base)
+    group
+}

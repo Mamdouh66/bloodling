@@ -1,0 +1,385 @@
+/// `<ul>`, `<ol>` and `<dl>`.
+namespace docling.html
+
+/// What goes before the text of a list item.
+@derive(Copy)
+priv struct Bullet {
+    priv enumerated: bool = false
+    /// The number of the item, or -1 for none.
+    priv number: i64 = -1
+    /// The item can name its own marker in its style.
+    priv styled: bool = false
+}
+
+priv fn open_list(mut c: Conv, ordered: bool, start: i64) -> u32 {
+    let g = if ordered && start >= 0 {
+        add_group(mut c, .List, "ordered list start ${start}")
+    } else {
+        add_group(mut c, .List, if ordered { "ordered list" } else { "list" })
+    }
+    c.added.push(g)
+    open_level(mut c, g)
+    g
+}
+
+/// `<ul>` or `<ol>`. Children that are no `<li>` go before the list if they come first, and else split it
+/// in two; a nested list belongs to the item before it.
+priv fn list(mut c: Conv, d: Dom, id: u32) {
+    let ordered = is_tag(d, id, T_OL)
+    let start: i64 = if ordered { list_start(attr_text(d, id, A_START)) } else { -1 }
+    let k = d.nodes[id.to_u64()].first
+    let first = k
+    while k != NONE && !is_tag(d, k, T_LI) { k = d.nodes[k.to_u64()].next }
+    walk(mut c, d, id, first, k, NO_TAG)
+    if !ordered && is_wrapper_list(d, id) {
+        let base = c.added.len()
+        while k != NONE {
+            if is_tag(d, k, T_LI) {
+                let sub = d.nodes[k.to_u64()].first
+                while sub != NONE {
+                    if has(d, sub, F_LIST) { block(mut c, d, sub) }
+                    sub = d.nodes[sub.to_u64()].next
+                }
+            }
+            k = d.nodes[k.to_u64()].next
+        }
+        c.added.truncate(base)
+        return
+    }
+    let group = open_list(mut c, ordered, start)
+    let count: i64 = 0
+    let before = NONE
+    while k != NONE && !is_over(c) {
+        let next = d.nodes[k.to_u64()].next
+        if is_tag(d, k, T_LI) {
+            if group == NONE {
+                if ordered && start < 0 { start = 1 }
+                group = open_list(mut c, ordered, if start < 0 { -1 } else { start + count })
+            }
+            let bullet = Bullet { enumerated: ordered, number: if start < 0 { -1 } else { start + count }, styled: true }
+            let item = list_item(mut c, d, k, group, bullet)
+            if item != NONE {
+                count += 1
+                before = item
+            }
+        } else if d.nodes[k.to_u64()].kind == K_TAG || !is_ignored_text(d, k) {
+            let base = c.added.len()
+            if before != NONE && (is_tag(d, k, T_UL) || is_tag(d, k, T_OL)) {
+                open_level(mut c, before)
+                walk(mut c, d, id, k, next, NO_TAG)
+                close_level(mut c)
+                c.added.truncate(base)
+            } else {
+                if group != NONE { close_level(mut c) }
+                let under = parent(c).to_u64()
+                let last = c.doc.nodes[under].last
+                walk(mut c, d, id, k, next, NO_TAG)
+                if group != NONE && c.doc.nodes[under].last == last {
+                    // Nothing came of it, so the list stays open.
+                    open_level(mut c, group)
+                } else {
+                    group = NONE
+                    before = NONE
+                }
+            }
+        }
+        k = next
+    }
+    if group != NONE { close_level(mut c) }
+}
+
+/// Whether a list skips a node: it is a comment or blank.
+@inline
+priv fn is_ignored_text(d: Dom, id: u32) -> bool {
+    let kind = d.nodes[id.to_u64()].kind
+    kind == K_COMMENT || kind == K_CDATA || docling.text.is_blank(text_of(d, id))
+}
+
+/// `_parse_ol_start`, with -1 for none.
+priv fn list_start(s: [u8]) -> i64 {
+    let i: u64 = 0
+    while i < s.len() && (s[i] == ' ' || s[i] == '\t' || s[i] == '\n' || s[i] == '\r' || s[i] == '\x0C') { i += 1 }
+    if i < s.len() && s[i] == '+' { i += 1 }
+    if i >= s.len() || !std.text.is_ascii_digit(s[i]) { return -1 }
+    let n: i64 = 0
+    while i < s.len() && std.text.is_ascii_digit(s[i]) {
+        n = n * 10 + (s[i] - '0').to_i64()
+        if n > 0x7FFF_FFFF { return -1 }
+        i += 1
+    }
+    n
+}
+
+/// Handle an `<li>` and what is in it. Return the new list item, or `NONE` if its text went elsewhere.
+priv fn list_item(mut c: Conv, d: Dom, li: u32, group: u32, bullet: Bullet) -> u32 {
+    let bits = d.nodes[li.to_u64()].bits
+    let base = c.added.len()
+    let inputs: u32 = 0
+    let customs: u32 = 0
+    let only_checks = true
+    if (bits & (S_INPUT | S_CUSTOM)) != 0 {
+        let k = following(d, li, li)
+        while k != NONE {
+            let n = d.nodes[k.to_u64()]
+            if n.kind == K_TAG {
+                if n.tag == T_INPUT {
+                    inputs += 1
+                    if (n.bits & N_CHECK_INPUT) == 0 { only_checks = false }
+                }
+                if (n.bits & N_CUSTOM) != 0 { customs += 1 }
+            }
+            k = next_in_item(d, k, li)
+        }
+    }
+    if inputs > 0 && customs == 0 && only_checks && (bits & S_BLOCK) == 0 {
+        // A task: the text goes with the checkbox.
+        own_inputs(mut c, d, li, false)
+        c.added.truncate(base)
+        return NONE
+    }
+    let item = add_list_item(mut c, d, li, group, bullet, false)
+    if item == NONE && (bits & S_TAG) != 0 && has_media(d, li) {
+        let marker = bullet_text(mut c, d, li, bullet)
+        item = add_empty_item(mut c, group, bullet, marker)
+    }
+    if (bits & S_TAG) == 0 { return item }
+    if item != NONE || inputs > 0 || customs > 0 {
+        if item != NONE { open_level(mut c, item) }
+        if inputs > 0 { own_inputs(mut c, d, li, false) }
+        if customs > 0 { own_inputs(mut c, d, li, true) }
+        nested_content(mut c, d, li)
+        if item != NONE { close_level(mut c) }
+    } else {
+        let k = following(d, li, li)
+        while k != NONE {
+            if has(d, k, F_LIST) {
+                block(mut c, d, k)
+                k = following_outside(d, k, li)
+            } else {
+                k = following(d, k, li)
+            }
+        }
+    }
+    c.added.truncate(base)
+    item
+}
+
+/// The next node inside `li` that is not in an `<li>` further down.
+@inline
+priv fn next_in_item(d: Dom, id: u32, li: u32) -> u32 {
+    if is_tag(d, id, T_LI) { following_outside(d, id, li) } else { following(d, id, li) }
+}
+
+/// Add the inputs, or the checkboxes made of other elements, that belong to an `<li>`.
+priv fn own_inputs(mut c: Conv, d: Dom, li: u32, custom: bool) {
+    let k = following(d, li, li)
+    while k != NONE {
+        let n = d.nodes[k.to_u64()]
+        if n.kind == K_TAG {
+            if custom {
+                if (n.bits & N_CUSTOM) != 0 { let _ = custom_checkbox(mut c, d, k) }
+            } else if n.tag == T_INPUT {
+                let _ = input(mut c, d, k)
+            }
+        }
+        k = next_in_item(d, k, li)
+    }
+}
+
+/// Whether a table or an image is in an `<li>` but not in a list further down.
+priv fn has_media(d: Dom, li: u32) -> bool {
+    let k = following(d, li, li)
+    while k != NONE {
+        if is_tag(d, k, T_TABLE) || is_tag(d, k, T_IMG) { return true }
+        k = if has(d, k, F_LIST) { following_outside(d, k, li) } else { following(d, k, li) }
+    }
+    false
+}
+
+/// Add the images, lists and tables of a list item, whose text is in the item already.
+priv fn nested_content(mut c: Conv, d: Dom, li: u32) {
+    if (d.nodes[li.to_u64()].bits & S_BLOCK) == 0 { return }
+    let base = c.added.len()
+    let k = following(d, li, li)
+    while k != NONE && !is_over(c) {
+        if is_tag(d, k, T_IMG) {
+            let _ = image(mut c, d, k)
+        } else if has(d, k, F_LIST) || is_tag(d, k, T_TABLE) {
+            block(mut c, d, k)
+            set_level(mut c, c.level + 1, NONE)
+            k = following_outside(d, k, li)
+            continue
+        }
+        k = following(d, k, li)
+    }
+    c.added.truncate(base)
+}
+
+/// The marker of an item: the string in its `list-style-type`, else its number.
+priv fn bullet_text(mut c: Conv, d: Dom, li: u32, bullet: Bullet) -> docling.doc.Span {
+    if bullet.styled && has_attr(d, li, A_STYLE) {
+        let v = css_value(attr_text(d, li, A_STYLE), "list-style-type")
+        if v.len() >= 2 && (v[0] == '\'' || v[0] == '"') && v[v.len() - 1] == v[0] {
+            let own = docling.text.strip(v[1..v.len() - 1])
+            if own.len() > 0 { return c.doc.put(own) }
+        }
+    }
+    if !bullet.enumerated || bullet.number < 0 { return docling.doc.EMPTY }
+    let from = c.doc.pool.len()
+    c.doc.pool.push_u64(bullet.number.to_u64())
+    c.doc.pool.push_byte('.')
+    since(c, from)
+}
+
+/// The value of a property in an inline style, or an empty string.
+priv fn css_value(style: [u8], name: str) -> [u8] {
+    let i: u64 = 0
+    while i < style.len() {
+        let end = style.find_byte(i, style.len(), ';')
+        let colon = style.find_byte(i, end, ':')
+        if colon < end {
+            let key = docling.text.strip(style[i..colon])
+            if key.len() == name.len() && key.eq_ignore_ascii_case(0, key.len(), name) {
+                return docling.text.strip(style[colon + 1..end])
+            }
+        }
+        i = end + 1
+    }
+    style[0..0]
+}
+
+priv fn add_empty_item(mut c: Conv, under: u32, bullet: Bullet, marker: docling.doc.Span) -> u32 {
+    let layer = c.layer
+    c.doc.add(docling.doc.Node { kind: .Text, label: .ListItem, layer, enumerated: bullet.enumerated, marker }, under)
+}
+
+/// Add a list item with the text of an element, without its lists and tables. Return `NONE` if there is
+/// no text (`_add_list_item_with_content`).
+priv fn add_list_item(mut c: Conv, d: Dom, id: u32, under: u32, bullet: Bullet, bold: bool) -> u32 {
+    clear_runs(mut c)
+    read_runs(mut c, d, id, Reading { no_lists: true })
+    merge_runs(mut c, d)
+    keep_all(mut c)
+    let n = c.kept.len()
+    let last = n
+    while last > 0 && is_only_breaks(c, c.kept[last - 1]) { last -= 1 }
+    if last == 0 { c.kept.clear(); return NONE }
+    let marker = bullet_text(mut c, d, id, bullet)
+    if n == 1 && !c.kept[0].formula {
+        let r = c.kept[0].clone()
+        let from = c.doc.pool.len()
+        // Joined runs can have two spaces in a row.
+        let copy = c.doc.get(span_of(r)).to_vec()
+        docling.text.push_collapsed(mut c.doc.pool, copy)
+        let all = since(c, from)
+        all = resolve_breaks(mut c, all)
+        let s = trim_span(c, all)
+        r.off = s.off
+        r.len = s.len
+        let item = add_item(mut c, .ListItem, r, under)
+        let i = item.to_u64()
+        c.doc.nodes[i].enumerated = bullet.enumerated
+        c.doc.nodes[i].marker = marker
+        if bold { c.doc.nodes[i].fmt = c.doc.nodes[i].fmt | docling.doc.PLAIN | docling.doc.BOLD }
+        c.kept.clear()
+        return item
+    }
+    let item = add_empty_item(mut c, under, bullet, marker)
+    open_level(mut c, item)
+    let group = open_inline(mut c, d, false)
+    let first: u64 = 0
+    while first < last && is_only_breaks(c, c.kept[first]) { first += 1 }
+    for i in first..last {
+        let r = c.kept[i].clone()
+        let s = resolve_breaks(mut c, span_of(r))
+        if i == first {
+            let cut = s.len - docling.text.trim_start(c.doc.get(s)).len().to_u32()
+            s = docling.doc.Span { off: s.off + cut, len: s.len - cut }
+        }
+        if i + 1 == last { s.len = docling.text.trim_end(c.doc.get(s)).len().to_u32() }
+        r.off = s.off
+        r.len = s.len
+        if bold { r.fmt = r.fmt | docling.doc.BOLD }
+        let _ = add_run(mut c, r)
+    }
+    if group != NONE { drop_level(mut c) }
+    drop_level(mut c)
+    c.kept.clear()
+    item
+}
+
+/// Whether a kept run is blank once its line breaks are newlines.
+priv fn is_only_breaks(c: Conv, r: Run) -> bool {
+    let s = c.doc.get(span_of(r))
+    let i: u64 = 0
+    while i < s.len() {
+        if s[i] == ' ' { i += 1 } else if s.len() - i >= 3 && s[i..i + 3].eq(BR_MARK) { i += 3 } else { return false }
+    }
+    true
+}
+
+/// `<dl>`: each term is an item in bold, and its descriptions are a list below it.
+priv fn description_list(mut c: Conv, d: Dom, id: u32) {
+    let group = add_group(mut c, .List, "description list")
+    c.added.push(group)
+    let base = c.added.len()
+    open_level(mut c, group)
+    let term = NONE
+    let details = NONE
+    let k = following(d, id, id)
+    while k != NONE && !is_over(c) {
+        if is_tag(d, k, T_DT) {
+            details = NONE
+            term = add_list_item(mut c, d, k, group, Bullet {}, true)
+            if term != NONE { open_level(mut c, term) }
+            let sub = d.nodes[k.to_u64()].first
+            while sub != NONE {
+                if is_tag(d, sub, T_DL) { description_list(mut c, d, sub) }
+                sub = d.nodes[sub.to_u64()].next
+            }
+            if term != NONE { close_level(mut c) }
+        } else if is_tag(d, k, T_DD) {
+            if term != NONE && child_tag(d, k, T_DL) != NONE {
+                details = NONE
+                open_level(mut c, term)
+                nested_content(mut c, d, k)
+                close_level(mut c)
+            } else {
+                if details == NONE && term != NONE {
+                    details = c.doc.group(.List, "descriptions", term)
+                    c.doc.set_layer(details, c.layer)
+                }
+                let under = if details == NONE { group } else { details }
+                let item = add_list_item(mut c, d, k, under, Bullet {}, false)
+                open_level(mut c, if item == NONE { under } else { item })
+                nested_content(mut c, d, k)
+                close_level(mut c)
+            }
+        }
+        // Terms and descriptions can be wrapped in `<div>`s.
+        k = if is_tag(d, k, T_DIV) { following(d, k, id) } else { following_outside(d, k, id) }
+    }
+    c.added.truncate(base)
+    close_level(mut c)
+}
+
+/// Whether a list only wraps other lists: no item has a bullet or text of its own.
+priv fn is_wrapper_list(d: Dom, id: u32) -> bool {
+    let found = false
+    let k = d.nodes[id.to_u64()].first
+    while k != NONE {
+        if is_tag(d, k, T_LI) {
+            found = true
+            if !has_attr(d, k, A_STYLE) { return false }
+            let v = css_value(attr_text(d, k, A_STYLE), "list-style-type")
+            if v.len() != 4 || !v.eq_ignore_ascii_case(0, 4, "none") { return false }
+            let i = following(d, k, k)
+            while i != NONE {
+                if d.nodes[i.to_u64()].kind != K_TAG && !docling.text.is_blank(text_of(d, i)) { return false }
+                i = if has(d, i, F_LIST) { following_outside(d, i, k) } else { following(d, i, k) }
+            }
+        }
+        k = d.nodes[k.to_u64()].next
+    }
+    found
+}

@@ -1,0 +1,345 @@
+/// Writes a document as Markdown, or as plain text, the way docling-core's serializers do.
+///
+/// Upstream builds a string for every part and joins them. Here every part is written straight into
+/// one output buffer. Where upstream drops empty parts, this code writes the separator first and
+/// takes it back if nothing followed. Where upstream wraps finished text (list indentation, emphasis
+/// around stripped text), this code edits the end of the buffer in place.
+namespace docling.markdown
+
+@derive(Copy, Eq)
+pub enum ImageMode {
+    /// `<!-- image -->`
+    Placeholder
+    /// A `data:` URI.
+    Embedded
+}
+
+@derive(Copy)
+pub struct Options {
+    /// Tables without padding.
+    pub compact_tables: bool = false
+    pub images: ImageMode = .Placeholder
+    /// Which content layers to write (`docling.doc.Layer.bit`).
+    pub layers: u8 = 1
+    /// Write `## name` before the content of a spreadsheet's sheet.
+    pub sheet_headings: bool = false
+    /// Plain text: no markers, no escaping.
+    pub plain: bool = false
+    /// Text for chunks: Markdown without escapes and images, and tables as `row, column = value`.
+    pub chunk: bool = false
+    /// A longer output is an error.
+    pub max_bytes: u64 = docling.MAX_OUTPUT
+    /// Escape `&`, `<`, `>` as HTML entities.
+    pub escape_html: bool = true
+    /// Escape `_` as `\_`.
+    pub escape_underscores: bool = true
+}
+
+const VISITED: u8 = docling.doc.VISITED
+const CAPTION: u8 = docling.doc.CAPTION
+const FOOTNOTE: u8 = docling.doc.FOOTNOTE
+const EXCLUDED: u8 = docling.doc.EXCLUDED
+const SATELLITE: u8 = docling.doc.SATELLITE
+
+const NONE: u32 = docling.doc.NONE
+
+struct Md {
+    out: std.bytes.Bytes
+    opts: Options
+    /// One byte of flags for each node.
+    flags: Vec<u8>
+    /// Reused for edits at the end of `out`.
+    scratch: std.bytes.Bytes
+    /// Nesting of `node` calls, bounded by `docling.MAX_DEPTH`.
+    depth: u32
+    /// For chunks: the document items in `out`, in order, and the nodes in the order they were visited.
+    spans: Vec<u32>
+    trail: Vec<u32>
+    /// The numbered list item written last, and its position in its list.
+    last_child: u32
+    last_position: u64
+    /// The output went over the limit. Nothing more is written.
+    over: bool
+    /// Whether the document has carriage returns: 0 if nobody asked yet, 1 for no, 2 for yes.
+    returns: u8 = 0
+}
+
+/// Where a node is being written.
+@derive(Copy)
+struct Ctx {
+    list_level: u64 = 0
+    /// Inside an inline group: runs of one line.
+    inline: bool = false
+    /// Inside a table cell: no headings.
+    cell: bool = false
+    /// Inside a table cell: a nested table is flattened to text.
+    nested: bool = false
+}
+
+/// The document as Markdown.
+pub fn write(d: docling.doc.Doc, opts: Options) -> std.bytes.Bytes fails { docling.Error } {
+    let m = Md.new(d, opts, d.pool.len() + d.pool.len() / 4 + 256)
+    let _ = m.parts(d, docling.doc.BODY, Ctx {}, "\n\n")
+    if m.full() { fail docling.too_long() }
+    m.out
+}
+
+fn Md.new(d: docling.doc.Doc, opts: Options, capacity: u64) -> Md {
+    let m = Md {
+        out: std.bytes.Bytes.with_capacity(capacity)
+        opts
+        flags: docling.doc.marks(d, opts.layers)
+        scratch: std.bytes.Bytes.new()
+        depth: 0
+        spans: []
+        trail: []
+        last_child: NONE
+        last_position: 0
+        over: false
+    }
+    m.flags[0] = VISITED
+    m
+}
+
+/// An output of this size gets room for all that may follow at once. A buffer that doubles near the limit needs three
+/// times the limit while it moves. Memory that is not written to yet costs nothing.
+const LARGE: u64 = 1 << 28
+
+@cold
+fn grow_once(mut out: std.bytes.Bytes, max_bytes: u64) {
+    let most = std.num.min(max_bytes, docling.MAX_OUTPUT) + (1 << 20)
+    // Above half of it the buffer is moved once at most, and often it is complete.
+    if out.len() < most / 2 { out.reserve(most - out.len()) }
+}
+
+/// Whether the output is over the limit. Loops that can repeat a text many times ask this.
+@inline
+fn Md.full(mut m: Md) -> bool {
+    if m.out.len() > LARGE { grow_once(mut m.out, m.opts.max_bytes) }
+    if m.out.len() > m.opts.max_bytes { m.over = true }
+    m.over
+}
+
+/// Start a new chunk.
+fn Md.start(mut m: Md) {
+    m.out.clear()
+    m.spans.clear()
+    m.trail.clear()
+}
+
+@inline
+fn Md.visit(mut m: Md, id: u32) {
+    if m.opts.chunk && !m.has(id, VISITED) { m.trail.push(id) }
+    m.flags[id.to_u64()] = m.flags[id.to_u64()] | VISITED
+}
+
+/// Note that the text of a document item was just written.
+@inline
+fn Md.span(mut m: Md, id: u32) { if m.opts.chunk { m.spans.push(id) } }
+
+@inline
+fn Md.has(m: Md, id: u32, bit: u8) -> bool { m.flags[id.to_u64()] & bit != 0 }
+
+/// Write every part below `root` that nobody has written yet, with `sep` between them. Returns the
+/// first document item written (upstream calls these the spans of a part), or `NONE`.
+fn Md.parts(mut m: Md, d: docling.doc.Doc, root: u32, ctx: Ctx, sep: [u8]) -> u32 {
+    let first = NONE
+    let start = m.out.len()
+    let in_satellite = m.has(root, SATELLITE) || m.has(root, CAPTION)
+    let walk = docling.doc.Walk.new(root, m.opts.layers, false)
+    while walk.next(d) is .Some(s) {
+        if m.has(s.node, VISITED) || (m.has(s.node, SATELLITE) && !in_satellite) { continue }
+        let before = m.out.len()
+        if before > start { m.out.push_bytes(sep) }
+        let at = m.out.len()
+        let span = m.node(d, s.node, ctx)
+        if m.out.len() == at { m.out.truncate(before) } else if first == NONE { first = span }
+    }
+    first
+}
+
+/// Write one node. Returns its first document item.
+fn Md.node(mut m: Md, d: docling.doc.Doc, id: u32, ctx: Ctx) -> u32 {
+    let i = id.to_u64()
+    m.visit(id)
+    if m.depth >= docling.MAX_DEPTH || m.full() { return NONE }
+    m.depth += 1
+    let n = d.nodes[i]
+    let start = m.out.len()
+    let span = match n.kind {
+        .Group => match n.label {
+            .List | .OrderedList => m.list(d, id, ctx),
+            .Inline => m.parts(d, id, Ctx { list_level: ctx.list_level, inline: true, cell: ctx.cell, nested: ctx.nested }, ""),
+            _ => m.group(d, id, ctx),
+        },
+        .Text => if m.flags[i] & (CAPTION | FOOTNOTE | EXCLUDED) != 0 { NONE } else { m.text(d, id, ctx) },
+        .Table => m.table(d, id, ctx),
+        .Picture => m.picture(d, id, ctx),
+        .KeyValue => {
+            m.out.push_str("<!-- missing-key-value-item -->")
+            m.span(id)
+            id
+        },
+        .Form => {
+            m.out.push_str("<!-- missing-form-item -->")
+            m.span(id)
+            id
+        },
+        .Track => if n.image != NONE && n.first == NONE { m.picture(d, id, ctx) } else { m.group(d, id, ctx) },
+        .FieldRegion | .FieldItem | .Body | .Furniture => NONE,
+    }
+    if n.meta != NONE && m.flags[i] & (CAPTION | FOOTNOTE | EXCLUDED) == 0 {
+        let before = m.out.len()
+        m.meta(d, d.metas[n.meta.to_u64()], start)
+        if m.out.len() > before && !(n.kind is .Group) { m.span(id) }
+        if span == NONE { span = id }
+    }
+    m.depth -= 1
+    span
+}
+
+/// Start a new part after `start` if something is there already. Returns the length to go back to if
+/// the part turns out empty.
+@inline
+fn Md.sep(mut m: Md, start: u64, sep: [u8]) -> u64 {
+    let before = m.out.len()
+    if before > start { m.out.push_bytes(sep) }
+    before
+}
+
+fn Md.group(mut m: Md, d: docling.doc.Doc, id: u32, ctx: Ctx) -> u32 {
+    let n = d.nodes[id.to_u64()]
+    // Groups pass neither the list level nor the inline scope on.
+    let inner = Ctx { cell: ctx.cell, nested: ctx.nested }
+    let start = m.out.len()
+    let first = NONE
+    if n.kind is .Track { first = m.captions(d, id, ctx) }
+    if m.opts.sheet_headings && n.label is .Sheet {
+        m.out.push_str("## ")
+        m.out.push_bytes(d.get(n.text))
+    }
+    let before = m.sep(start, "\n\n")
+    let at = m.out.len()
+    let span = m.parts(d, id, inner, "\n\n")
+    if m.out.len() == at { m.out.truncate(before) }
+    if first == NONE { span } else { first }
+}
+
+fn Md.meta(mut m: Md, d: docling.doc.Doc, x: docling.doc.Meta, start: u64) {
+    if x.description.len > 0 {
+        let _ = m.sep(start, "\n\n")
+        m.out.push_bytes(d.get(x.description))
+    }
+    if x.classification.len > 0 {
+        let _ = m.sep(start, "\n\n")
+        docling.doc.push_class_name(mut m.out, d.get(x.classification))
+    }
+    if x.code.is_some() {
+        let _ = m.sep(start,"\n\n")
+        m.out.push_str("confidence=None created_by=None text=")
+        let source = d.get(x.code)
+        let quote: u8 = if source.find_byte(0,source.len(),39) < source.len() && source.find_byte(0,source.len(),34) == source.len() { 34 } else { 39 }
+        m.out.push_byte(quote)
+        for ch in source {
+            if ch == 10 { m.out.push_str("\\n") }
+            else if ch == 13 { m.out.push_str("\\r") }
+            else if ch == 9 { m.out.push_str("\\t") }
+            else {
+                if ch == quote || ch == 92 { m.out.push_byte(92) }
+                m.out.push_byte(ch)
+            }
+        }
+        m.out.push_byte(quote)
+        m.out.push_str(" language=<CodeLanguageLabel.TIKZ: 'Tikz'>")
+    }
+    if x.chart != NONE {
+        let before = m.sep(start, "\n\n")
+        let at = m.out.len()
+        m.table_body(d, x.chart, false)
+        if m.out.len() == at { m.out.truncate(before) }
+    }
+}
+
+fn Md.picture(mut m: Md, d: docling.doc.Doc, id: u32, ctx: Ctx) -> u32 {
+    let n = d.nodes[id.to_u64()]
+    let start = m.out.len()
+    let first = m.captions(d, id, ctx)
+    if !m.has(id, EXCLUDED) && !m.opts.plain && !m.opts.chunk {
+        let _ = m.sep(start, "\n\n")
+        let im = if n.image == NONE { docling.doc.Image { mime: docling.doc.EMPTY, dpi: 0, width: 0.0, height: 0.0 } } else { d.images[n.image.to_u64()] }
+        let can_embed = im.blob != NONE || (im.uri.is_some() && !is_remote_uri(d.get(im.uri)))
+        if m.opts.images is .Embedded && can_embed {
+            m.out.push_str("![Image](")
+            if im.blob != NONE { docling.image.push_data_uri(mut m.out, d.blobs[im.blob.to_u64()]) } else { push_destination(mut m.out, d.get(im.uri)) }
+            m.out.push_byte(')')
+        } else if m.opts.images is .Embedded {
+            // Upstream's words, so that the output stays the same.
+            m.out.push_str("<!-- \u{1F5BC}\u{FE0F}\u{274C} Image not available. Please use `PdfPipelineOptions(generate_picture_images=True)` -->")
+        } else {
+            m.out.push_str("<!-- image -->")
+        }
+    }
+    m.footnotes(d, id, start)
+    if first == NONE { id } else { first }
+}
+
+/// Write the captions of an item, joined with spaces.
+fn Md.captions(mut m: Md, d: docling.doc.Doc, id: u32, ctx: Ctx) -> u32 {
+    let i = d.nodes[id.to_u64()].captions
+    let start = m.out.len()
+    let spans = m.spans.len()
+    let first = NONE
+    while i != NONE {
+        let l = d.links[i.to_u64()]
+        i = l.next
+        let c = d.nodes[l.node.to_u64()]
+        if !(c.kind is .Text) || m.opts.layers & c.layer.bit() == 0 || m.has(l.node, EXCLUDED) { continue }
+        if m.out.len() > start || first != NONE { m.out.push_byte(' ') }
+        let at = m.out.len()
+        m.span(l.node)
+        m.escaped(d.get(c.text), .Keep)
+        if c.first != NONE {
+            let before = m.sep(at, " ")
+            let here = m.out.len()
+            let inner = Ctx { inline: true, cell: ctx.cell, nested: ctx.nested }
+            m.visit(l.node)
+            let _ = m.parts(d, l.node, inner, " ")
+            if m.out.len() == here { m.out.truncate(before) }
+        }
+        if first == NONE { first = l.node }
+    }
+    if m.out.len() == start {
+        m.spans.truncate(spans)
+        return NONE
+    }
+    first
+}
+
+/// Write the footnotes of an item, one paragraph each. An empty one leaves its blank line, as upstream's do.
+fn Md.footnotes(mut m: Md, d: docling.doc.Doc, id: u32, start: u64) {
+    let i = d.nodes[id.to_u64()].footnotes
+    if i == NONE { return }
+    let before = m.sep(start, "\n\n")
+    let at = m.out.len()
+    let spans = m.spans.len()
+    let first = true
+    while i != NONE {
+        let l = d.links[i.to_u64()]
+        i = l.next
+        let c = d.nodes[l.node.to_u64()]
+        if !(c.kind is .Text) || m.has(l.node, EXCLUDED) { continue }
+        if !first { m.out.push_str("\n\n") }
+        first = false
+        m.span(l.node)
+        m.escaped(d.get(c.text), .Keep)
+    }
+    if m.out.len() == at {
+        m.out.truncate(before)
+        m.spans.truncate(spans)
+    }
+}
+
+priv fn is_remote_uri(u: [u8]) -> bool {
+    (u.len() >= 5 && u.eq_ignore_ascii_case(0, 5, "http:"))
+        || (u.len() >= 6 && u.eq_ignore_ascii_case(0, 6, "https:"))
+}

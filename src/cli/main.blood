@@ -1,0 +1,181 @@
+/// The command line tool.
+namespace docling.cli
+
+priv struct Job {
+    path: str
+    /// Output file name without its extension.
+    name: str
+    size: u64
+}
+
+/// What became of one file.
+priv struct Outcome {
+    /// Empty if it worked.
+    error: str
+    /// The outputs, if they go to standard output.
+    printed: Vec<std.bytes.Bytes>
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
+        try {
+            // A replaced character could make this another file's name.
+            for raw in std.os.args_bytes() {
+                if (try std.text.from_utf8_slice(raw.view_of())) is .Err(_) {
+                    say("error: an argument is not valid UTF-8: ${std.text.from_utf8_lossy(raw.view_of())}")
+                    return 2
+                }
+            }
+            let args = std.os.args()
+            let child = args.len() > 0 && args[0] == WORKER
+            if child { let _ = try args.remove(0) }
+            run(cli.parse<Args>(args)?, args, child, docling.latex.pdf_renderer())
+        } catch {
+            u => cli.report(u),
+        }
+    }
+}
+
+priv fn say(text: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln(text) }
+
+/// Compare directory identities so relative paths and symlink aliases work too.
+priv fn nested_output(entries: [std.fs_ops.WalkEntry], output: str) -> str needs { std.sys.Fs } {
+    if output == "-" { return "" }
+    let dest = identity(output) ?? return ""
+    for e in entries {
+        if e.is_dir && identity(e.path) is .Some(id) && id == dest { return "${e.path}/" }
+    }
+    ""
+}
+
+/// Word, Excel and PowerPoint keep a small file like `~$$report.docx` next to an open document.
+priv fn office_lock(path: str) -> bool {
+    docling.file_name(path).starts_with("~$$") && match docling.by_extension(docling.extension(path)) {
+        .Docx | .Pptx | .Xlsx => true,
+        _ => false,
+    }
+}
+
+/// Collect the files that `sources` name. Folders are searched for files with a known extension that `--from` includes.
+/// Those that it leaves out go to `others`.
+priv fn collect(a: Args, wanted: [Wanted], mut others: Vec<str>) -> (Vec<Job>, u64, Omitted) needs { std.sys.Fs, std.sys.Stdio } {
+    let jobs: Vec<Job> = []
+    let left = Omitted {}
+    let bad: u64 = 0
+    for source in a.sources {
+        let stat = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(source)) catch {
+            std.sys.IoError { .. } => {
+                say("error: $source: cannot find this file")
+                bad += 1
+                continue
+            }
+        }
+        if !(stat.kind is .Dir) {
+            jobs.push(Job { path: source.clone(), name: stem(source), size: stat.len })
+            continue
+        }
+        let walk = std.fs_ops.walk_dir_report(source) catch {
+            std.sys.IoError { .. } => {
+                say("error: $source: cannot read this folder")
+                bad += 1
+                continue
+            }
+        }
+        let exclude = nested_output(walk.entries, a.output)
+        for dir in walk.skipped {
+            if !exclude.is_empty() && "$dir/".starts_with(exclude) { continue }
+            say("error: $dir: cannot read this folder")
+            bad += 1
+        }
+        for e in walk.entries {
+            if e.is_dir || (!exclude.is_empty() && e.path.starts_with(exclude)) { continue }
+            if office_lock(e.path) { continue }
+            let ext = docling.extension(e.path)
+            if !may_accept(wanted, e.path) {
+                if !(docling.by_extension(ext) is .Unknown) { others.push(e.path.clone()) }
+                left.total += 1
+                if ext == "pdf" { left.pdf += 1 }
+                if image_extension(ext) { left.images += 1 }
+                continue
+            }
+            // A link to a folder is not a document, whatever its name is.
+            let size = match try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(e.path)) { .Ok(s) => if s.kind is .Dir { continue } else { s.len }, .Err(_) => 0 }
+            jobs.push(Job { path: e.path.clone(), name: stem(e.path), size })
+        }
+    }
+    (jobs, bad, left)
+}
+
+priv fn stem(path: str) -> str { docling.Info { filename: docling.file_name(path).to_owned(), dir: "" }.stem() }
+
+priv fn run(a: Args, args: [str], child: bool, renderer: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.os.Libc, std.sys.Process, std.sys.Signals, std.tasks.Tasks } {
+    if a.sources.len() == 0 {
+        say("error: no input files. Try 'bloodling --help'.")
+        return 2
+    }
+    let formats: Vec<Wanted> = []
+    for name in a.from {
+        let format = docling.Format.from_name(name)
+        if format is .Unknown {
+            say("error: --from $name: this input format is not supported")
+            return 2
+        }
+        formats.push(Wanted { format, odf: if format is .Odf && name != "odf" { name.clone() } else { "" } })
+    }
+    let tokenizer = load_tokenizer(a) catch {
+        e => { say("error: ${message(e)}"); return 2 }
+    }
+    if child {
+        return worker(a, formats, renderer, tokenizer)
+    }
+    let others: Vec<str> = []
+    let (jobs, failed, left) = collect(a, formats, mut others)
+    rename_clashes(mut jobs)
+    let to_stdout = a.output == "-"
+    if !to_stdout {
+        for e in refuse_replacing(a, mut jobs, others) {
+            say("error: $e")
+            failed += 1
+        }
+    }
+    if a.abort && failed > 0 { return 1 }
+    // Large files first, so that no core starts on one when the others are done.
+    let order: Vec<u64> = []
+    for i in 0..jobs.len() { order.push(i) }
+    if !to_stdout {
+        order.sort_by(|x, y| jobs[y].size.cmp(jobs[x].size))
+        match try std.sys.Fs.make_dir_all(a.output) {
+            .Ok(_) => {},
+            .Err(_) => {
+                say("error: ${a.output}: cannot create this folder")
+                return 1
+            },
+        }
+    }
+    let outcomes: Vec<Outcome> = []
+    if jobs.len() == 1 {
+        outcomes.push(one(a, formats, jobs[0], to_stdout, to_stdout, renderer, tokenizer))
+    } else if jobs.len() > 1 {
+        for _ in jobs { outcomes.push(Outcome { error: "", printed: [] }) }
+        let code = supervise(a, args, jobs, order, mut outcomes)
+        if code == 2 { say("error: cannot run the converter process") }
+        if code != 0 { return code }
+    }
+    let done: u64 = 0
+    for k in order {
+        let path = jobs[k].path
+        if outcomes[k].error.len() > 0 {
+            say("error: $path: ${outcomes[k].error}")
+            failed += 1
+            continue
+        }
+        done += 1
+        for out in outcomes[k].printed {
+            match try std.sys.Stdio.write_out(out.view_of()) { .Ok(_) => {}, .Err(_) => return 1 }
+        }
+    }
+    if !a.quiet && !to_stdout && !(done == 0 && failed == 1 && left.total == 0) {
+        say(summary(done, failed, left))
+    }
+    if failed > 0 { 1 } else { 0 }
+}

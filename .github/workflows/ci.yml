@@ -1,0 +1,51 @@
+name: ci
+
+# Run by hand: minutes on private repositories cost money.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            arch: x86_64
+          - runner: ubuntu-24.04-arm
+            arch: arm64
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    env:
+      BLOOD_VERSION: 0.0.25
+      BLOOD_CC: /usr/bin/clang-18
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Clang 18 and Blood
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang-18 lld-18
+          name="blood-${BLOOD_VERSION}-linux-${{ matrix.arch }}.tar.gz"
+          base="https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}"
+          curl -fsSLO "$base/$name"
+          curl -fsSLO "$base/SHA256SUMS.txt"
+          grep "  $name\$" SHA256SUMS.txt | sha256sum -c -
+          mkdir -p "$HOME/.local/blood"
+          tar -xzf "$name" -C "$HOME/.local/blood"
+          rm "$name" SHA256SUMS.txt
+          echo "$HOME/.local/blood" >> "$GITHUB_PATH"
+      - name: Check and test
+        run: |
+          blood pkg fetch
+          blood check
+          blood test
+      - name: Build and convert a file
+        run: |
+          mkdir -p build
+          blood build docling.cli.main -o build/bloodling --release
+          printf '# Title\n\n| a | b |\n|---|---|\n| 1 | 2 |\n' > sample.md
+          build/bloodling sample.md --to json --to html --output build/out
+          grep -q '"schema_name": "DoclingDocument"' build/out/sample.json

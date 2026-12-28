@@ -1,0 +1,147 @@
+// SPDX-FileCopyrightText: The Docling Contributors
+// SPDX-License-Identifier: MIT
+namespace docling.pptx
+
+@derive(Copy)
+pub struct Options {
+    pub max_member_count: u64 = 10_000
+    pub max_file_bytes: u64 = 134_217_728
+    pub max_total_bytes: u64 = 536_870_912
+    pub first_page: u32 = 1
+    pub last_page: u32 = NONE
+}
+
+priv fn template_part(mut zip: docling.zip.Zip, path: str) -> docling.office.Part fails { docling.Error } {
+    if path.is_empty() { return docling.office.parse(b"<empty/>".to_vec())? }
+    docling.office.read(mut zip, path)?
+}
+
+priv fn hide(mut d: docling.doc.Doc, start: u64, furniture: bool) {
+    for i in start..d.nodes.len() {
+        let layer = d.nodes[i].layer
+        if layer == docling.doc.Layer.Body || (furniture && layer == docling.doc.Layer.Furniture) {
+            d.nodes[i].layer = .Invisible
+        }
+    }
+}
+
+priv fn frame(mut zip: docling.zip.Zip, mut d: docling.doc.Doc, x: docling.office.Part, rels: docling.office.Rels,
+    id: u32, parent: u32, box: docling.doc.Prov) fails { docling.Error } {
+    let graphic = x.child(x.child(id, "a:graphic"), "a:graphicData")
+    let tbl = x.child(graphic, "a:tbl")
+    if tbl != NONE { table(mut d, x, tbl, parent, box)? }
+    let c = x.child(graphic, "c:chart")
+    if c != NONE {
+        let path = rels.target(x.attr(c, "r:id")).to_owned()
+        if !path.is_empty() {
+            if zip.read(path)? is .Some(data) {
+                let part = docling.office.parse(data)?
+                chart(mut d, part, parent, box)?
+            }
+        }
+    }
+    if chartex(x, id) != NONE { extended_chart(mut zip, mut d, x, rels, id, parent, box)? }
+}
+
+priv struct Slide {
+    priv parent: u32
+    priv page: docling.doc.Prov
+    priv math: docling.omml.Tags
+}
+
+priv fn walk(mut zip: docling.zip.Zip, mut images: Images, mut d: docling.doc.Doc, x: docling.office.Part, rels: docling.office.Rels,
+    layout: Layout, context: Slide, container: u32, depth: u32) fails { docling.Error } {
+    if depth > docling.MAX_DEPTH { fail .TooLarge { what: "PowerPoint groups" } }
+    let parent = context.parent
+    let ordered = shapes(x, container, layout.bases)
+    for i in 0..ordered.len() {
+        let s = ordered[i]
+        let first = d.nodes.len()
+        let tag = x.name(s.id)
+        let box = bounds(x, s, context.page)
+        if std.bytes.eq(tag, "p:grpSp") {
+            walk(mut zip, mut images, mut d, x, rels, layout, context, s.id, depth + 1)?
+        } else if std.bytes.eq(tag, "p:graphicFrame") {
+            frame(mut zip, mut d, x, rels, s.id, parent, box)?
+        } else if std.bytes.eq(tag, "p:sp") || std.bytes.eq(tag, "p:pic") {
+            picture(mut zip, mut images, mut d, x, rels, s.id, parent, box)?
+            if std.bytes.eq(tag, "p:sp") { text_shape(mut d, x, rels, layout, s, context, box)? }
+        }
+        let nv = x.child(x.first(s.id), "p:cNvPr")
+        if docling.office.truth(x.attr(nv, "hidden")) { hide(mut d, first, false) }
+        if d.pool.len() > 268435456 || d.nodes.len() > 1000000 || d.cells.len() > 10000000 {
+            fail .TooLarge { what: "PowerPoint content" }
+        }
+    }
+}
+
+priv fn slide(mut zip: docling.zip.Zip, mut images: Images, mut d: docling.doc.Doc, x: docling.office.Part, rels: docling.office.Rels,
+    layout: Layout, people: [Author], page: docling.doc.Prov, math: docling.omml.Tags) fails { docling.Error } {
+    let index = page.page - 1
+    let parent = d.group(.Chapter, "slide-$index", docling.doc.BODY)
+    d.add_page(page.page, page.r, page.b)
+    let context = Slide { parent, page, math }
+    walk(mut zip, mut images, mut d, x, rels, layout, context, shape_tree(x), 0)?
+    notes(mut zip, rels.by_type("notesSlide"), mut d, parent, page.page)?
+    for i in 0..rels.items.len() {
+        if rels.items[i].kind == "comments" && !rels.items[i].external {
+            comments(mut zip, rels.items[i].target, mut d, people, page.page)?
+        }
+    }
+    let show = x.attr(0, "show")
+    if std.bytes.eq(show, "0") || std.bytes.eq(show, "false") { hide(mut d, parent.to_u64(), true) }
+}
+
+pub fn convert(data: [u8], info: docling.Info) -> docling.doc.Doc fails { docling.Error } {
+    convert_with(data, info, Options {})?
+}
+
+pub fn convert_with(data: [u8], info: docling.Info, options: Options) -> docling.doc.Doc fails { docling.Error } {
+    let zip = docling.zip.open(data)?
+    docling.office.check_archive(zip, options.max_member_count, options.max_file_bytes, options.max_total_bytes)?
+    let root = docling.office.relations(mut zip, "")?
+    let target = root.by_type("officeDocument")
+    let path = if target.is_empty() { "ppt/presentation.xml" } else { target.to_owned() }
+    let deck = docling.office.read(mut zip, path)?
+    if !std.bytes.eq(deck.name(0), "p:presentation") { fail .Malformed { what: "PowerPoint presentation" } }
+    let size = deck.child(0, "p:sldSz")
+    let w = deck.number(size, "cx", 0).to_f64()
+    let h = deck.number(size, "cy", 0).to_f64()
+    let rels = docling.office.relations(mut zip, path)?
+    let images = image_index(mut zip)?
+    let people = authors(mut zip, rels.by_type("commentAuthors"))?
+    let d = docling.doc.Doc.new(info.stem())
+    d.origin = .Some(docling.doc.Origin { filename: info.filename.clone(), hash: 0,
+        mime: "application/vnd.openxmlformats-officedocument.presentationml.template" })
+    let id = deck.child(deck.child(0, "p:sldIdLst"), "p:sldId")
+    let no: u32 = 0
+    // Adjacent slides often share an entire layout and master. Keep a single
+    // parsed pair, so memory is independent of the number of layouts.
+    let last = ""
+    let cache: Vec<Layout> = []
+    let expanded: u64 = 0
+    while id != NONE {
+        no += 1
+        let current = id
+        id = deck.same(id)
+        let file = rels.target(deck.attr(current, "r:id")).to_owned()
+        let i = zip.find(file) ?? fail docling.Error.Malformed { what: "PowerPoint slide relationship" }
+        expanded += zip.entry(i).size
+        if expanded > 536870912 || no > 100000 { fail .TooLarge { what: "PowerPoint slides" } }
+        if no < options.first_page || no > options.last_page { continue }
+        let part = docling.office.parse(zip.read_at(i)?)?
+        let links = docling.office.relations(mut zip, file)?
+        let base = links.by_type("slideLayout").to_owned()
+        if cache.is_empty() || last != base {
+            cache.clear()
+            let loaded = read_layout(mut zip, base)?
+            cache.push(loaded)
+            last = base.clone()
+        }
+        let page = docling.doc.Prov { page: no, l: 0.0, t: 0.0, r: w, b: h }
+        let math = docling.omml.Tags.new(mut part.names)
+        slide(mut zip, mut images, mut d, part, links, cache[0], people, page, math)?
+    }
+    docling.office.check_content(d)?
+    d
+}

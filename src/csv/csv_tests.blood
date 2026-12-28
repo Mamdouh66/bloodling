@@ -1,0 +1,104 @@
+namespace docling.csv
+
+priv fn read(s: [u8]) -> docling.doc.Doc fails { docling.Error } {
+    convert(s, docling.Info { filename: "products.csv", dir: "" })?
+}
+
+test "CSV header punctuation, quotation marks and ragged rows" {
+    let d = read("Product;Weight (kg, net);Note\nApple;0,2;'n/a'\nPear;0,35;'90s music\n")?
+    assert d.tables[0].cols == 3 && d.tables[0].rows == 3
+    assert d.cells[0].flags == docling.doc.COL_HEADER
+    assert d.cells[3].flags == 0
+    assert std.bytes.eq(d.get(d.cells[1].text), "Weight (kg, net)")
+    assert std.bytes.eq(d.get(d.cells[5].text), "'n/a'")
+    let ragged = read("\nTime (hh:mm:ss),Value\n10:30:00,5\n11:45:00\n\n,\n")?
+    assert ragged.tables[0].cols == 2 && ragged.cells.len() == 7
+    assert ragged.cells[5].row == 3 && ragged.cells[5].text.len == 0
+}
+
+test "CSV multiline and escaped quotes" {
+    let d = read("\n\"first, line\r\nsecond\";value\r\"a\"\"b\";3")?
+    assert d.cells.len() == 4
+    assert std.bytes.eq(d.get(d.cells[0].text), "first, line\nsecond")
+    assert std.bytes.eq(d.get(d.cells[2].text), "a\"b")
+    assert (try read("h,i\n\"oops")).is_err()
+    assert (try read("h,i\n\"a\"x,b")).is_err()
+    assert read("\n\n")?.tables.len() == 0
+}
+
+test "CSV BOM, legacy decoding and Excel hints" {
+    let d = read("\u{feff}\r\nSeP=§ \t\r\na§b\r1,50§2")?
+    assert d.cells.len() == 4
+    assert std.bytes.eq(d.get(d.cells[2].text), "1,50")
+    let win = read(b"a,b\n\x80,\xe9")?
+    assert std.bytes.eq(win.get(win.cells[2].text), "€")
+    let le = read(b"\xff\xfea\x00,\x00=\xd8\x00\xde")?
+    assert std.bytes.eq(le.get(le.cells[1].text), "😀")
+    let be = read(b"\x00\x00\xfe\xff\x00\x00\x00A")?
+    assert std.bytes.eq(be.get(be.cells[0].text), "A")
+    assert (try read(b"\xe2\x82\xac,\xff")).is_err()
+    assert (try read(b"\x81")).is_err()
+    assert (try read(b"\xff\xfe\x00\xd8")).is_err()
+    assert (try read(b"\xff\xfe\x00")).is_err()
+}
+
+test "CSV allows fields longer than Python's default limit" {
+    let s = std.bytes.Bytes.new()
+    s.push_str("a,b\n")
+    s.resize(150000, 'x')
+    let d = read(s)?
+    assert d.cells[2].text.len == 149996
+}
+
+@budget(max_heap_allocs: 0)
+priv fn fields_budget(s: [u8], mut out: std.bytes.Bytes) -> bool {
+    let d = Dialect {}
+    let i: u64 = 0
+    while i < s.len() {
+        if s[i] == d.quote {
+            if !quoted(s, mut i, d, mut out) { return false }
+        } else {
+            let end = plain_end(s, i, d)
+            out.push_bytes(s[i..end])
+            i = end
+        }
+        i += 1
+    }
+    true
+}
+
+test "CSV field decoding reuses the output buffer" {
+    let out = std.bytes.Bytes.with_capacity(128)
+    assert fields_budget("a,b,\"say \"\"x\"\"\"\n1,2,\"3\n4\"", mut out)
+    assert std.bytes.eq(out.view_of(), "absay \"x\"123\n4")
+}
+
+test "CSV declared encodings take precedence over automatic detection" {
+    let info = docling.Info { filename: "words.csv", dir: "" }
+    let russian = convert_with(b"note\n\xf0\xd2\xc9\xd7\xc5\xd4\n", info, Options { encoding: "KOI8-R" })?
+    assert std.bytes.eq(russian.get(russian.cells[1].text), "Привет")
+    let latin = convert_with(b"\xef\xbb\xbfTitle\n", info, Options { encoding: "cp1252" })?
+    assert std.bytes.eq(latin.get(latin.cells[0].text), "ï»¿Title")
+    let le = convert_with(b"\xff\xfeA\x00,\x00B\x00", info, Options { encoding: "utf_16_le" })?
+    assert std.bytes.eq(le.get(le.cells[0].text), "A")
+    let be = convert_with(b"\x00\x00\x00A\x00\x00\x00B", info, Options { encoding: "utf-32be" })?
+    assert std.bytes.eq(be.get(be.cells[0].text), "AB")
+    assert (try convert_with(b"\x80", info, Options { encoding: "utf-8" })).is_err()
+    assert (try convert_with(b"x", info, Options { encoding: "unknown" })).is_err()
+}
+
+test "CSV quoted single columns and incomplete colon samples" {
+    let d = read("\"foo\"\n  bar\n")?
+    assert d.tables[0].cols == 1 && std.bytes.eq(d.get(d.cells[1].text), "  bar")
+    let data: [u8] = "b:|:\"\n"
+    let dialect = sniff(data, data.len()-1)
+    assert dialect.sep == ':' && dialect.quote == '"'
+    assert (try read(data)).is_err()
+}
+
+test "CSV rejects tiny ragged inputs that would create an enormous sparse grid" {
+    let s = ",".repeat(1500)
+    s.push("\n")
+    s.push("x\n".repeat(1500))
+    assert (try read(s)).is_err()
+}

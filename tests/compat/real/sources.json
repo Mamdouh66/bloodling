@@ -1,0 +1,8 @@
+{
+ "poi": {"url": "https://github.com/apache/poi.git", "commit": "71467e94b5b8e0d4365d71fe63848491836ef9ed", "license": "Apache-2.0"},
+ "tika": {"url": "https://github.com/apache/tika.git", "commit": "6a0e9c5b1851b00553a88974b03842c141e352b1", "license": "Apache-2.0"},
+ "libreoffice": {"url": "https://github.com/LibreOffice/core.git", "commit": "238f63fcffa1dc11fbd86c03b1b080caa55b31b6", "license": "MPL-2.0"},
+ "readability": {"url": "https://github.com/mozilla/readability.git", "commit": "ab4027a8b37669745016869a37a504727992b2ba", "license": "Apache-2.0"},
+ "epubcheck": {"url": "https://github.com/w3c/epubcheck.git", "commit": "6000e8e2e9d2625af371bad953993772f0dd8860", "license": "BSD-3-Clause"},
+ "mail": {"url": "https://github.com/mikel/mail.git", "commit": "d645d7b5b7d03218b0bc8971ef041c991a63f5f7", "license": "MIT"}
+}

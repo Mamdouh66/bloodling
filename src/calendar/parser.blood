@@ -1,0 +1,490 @@
+/// iCalendar (RFC 5545) lexer and component tree parser, porting `docling/backend/calendar/parser.py`
+/// and `read_calendar_text` / `holds_calendar` from `calendar_backend.py`.
+namespace docling.calendar
+
+pub struct Param {
+    pub name: std.bytes.Bytes
+    pub value: std.bytes.Bytes
+}
+
+pub struct Property {
+    pub name: std.bytes.Bytes
+    pub params: Vec<Param>
+    pub values: Vec<std.bytes.Bytes>
+}
+
+pub struct Component {
+    pub name: std.bytes.Bytes
+    pub properties: Vec<Property>
+    pub components: Vec<Component>
+}
+
+pub fn make_bytes(s: [u8]) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    b.push_bytes(s)
+    b
+}
+
+pub fn ascii_upper(s: [u8]) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let c = s[i]
+        b.push_byte(if c >= 'a' && c <= 'z' { c - 32 } else { c })
+    }
+    b
+}
+
+pub fn ascii_lower(s: [u8]) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let c = s[i]
+        b.push_byte(if c >= 'A' && c <= 'Z' { c + 32 } else { c })
+    }
+    b
+}
+
+pub fn eq_ci(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        let ca = if a[i] >= 'A' && a[i] <= 'Z' { a[i] + 32 } else { a[i] }
+        let cb = if b[i] >= 'A' && b[i] <= 'Z' { b[i] + 32 } else { b[i] }
+        if ca != cb { return false }
+    }
+    true
+}
+
+pub fn Property.value_view(p: Property) -> [u8] from { p } {
+    if p.values.len() > 0 { p.values[0].view_of() } else { b"" }
+}
+
+pub fn Property.param(p: Property, name: [u8]) -> Option<[u8]> from { p } {
+    for i in 0..p.params.len() {
+        if p.params[i].name.view_of() == name {
+            return .Some(p.params[i].value.view_of())
+        }
+    }
+    .None
+}
+
+pub fn Component.get_idx(c: Component, name: [u8]) -> Option<u64> {
+    for i in 0..c.properties.len() {
+        if c.properties[i].name.view_of() == name { return .Some(i) }
+    }
+    .None
+}
+
+pub fn Component.text(c: Component, name: [u8]) -> [u8] from { c } {
+    match c.get_idx(name) {
+        .Some(i) => c.properties[i].value_view(),
+        .None => b"",
+    }
+}
+
+pub fn Property.duplicate(p: Property) -> Property {
+    let params: Vec<Param> = []
+    for i in 0..p.params.len() {
+        params.push(Param {
+            name: make_bytes(p.params[i].name.view_of())
+            value: make_bytes(p.params[i].value.view_of())
+        })
+    }
+    let values: Vec<std.bytes.Bytes> = []
+    for i in 0..p.values.len() {
+        values.push(make_bytes(p.values[i].view_of()))
+    }
+    Property { name: make_bytes(p.name.view_of()), params, values }
+}
+
+pub fn Component.duplicate(c: Component) -> Component {
+    let props: Vec<Property> = []
+    for i in 0..c.properties.len() { props.push(c.properties[i].duplicate()) }
+    let kids: Vec<Component> = []
+    for i in 0..c.components.len() { kids.push(c.components[i].duplicate()) }
+    Component { name: make_bytes(c.name.view_of()), properties: props, components: kids }
+}
+
+pub fn prop_eq(a: Property, b: Property) -> bool {
+    if a.name.view_of() != b.name.view_of() { return false }
+    if a.params.len() != b.params.len() || a.values.len() != b.values.len() { return false }
+    for i in 0..a.params.len() {
+        if a.params[i].name.view_of() != b.params[i].name.view_of()
+            || a.params[i].value.view_of() != b.params[i].value.view_of() {
+            return false
+        }
+    }
+    for i in 0..a.values.len() {
+        if a.values[i].view_of() != b.values[i].view_of() { return false }
+    }
+    true
+}
+
+pub fn comp_eq(a: Component, b: Component) -> bool {
+    if a.name.view_of() != b.name.view_of() { return false }
+    if a.properties.len() != b.properties.len() || a.components.len() != b.components.len() {
+        return false
+    }
+    for i in 0..a.properties.len() {
+        if !prop_eq(a.properties[i], b.properties[i]) { return false }
+    }
+    for i in 0..a.components.len() {
+        if !comp_eq(a.components[i], b.components[i]) { return false }
+    }
+    true
+}
+
+pub fn comp_list_eq(a: [Component], b: [Component]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if !comp_eq(a[i], b[i]) { return false }
+    }
+    true
+}
+
+/// Remove every RFC 5545 line fold (`\r\n[ \t]`, `\n[ \t]`, `\r[ \t]`) from bytes/UTF-8 text.
+pub fn unfold_bytes(raw: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let n = raw.len()
+    let i: u64 = 0
+    while i < n {
+        let b = raw[i]
+        if b == '\r' {
+            if i + 2 < n && raw[i + 1] == '\n' && (raw[i + 2] == ' ' || raw[i + 2] == '\t') {
+                i += 3
+                continue
+            }
+            if i + 1 < n && (raw[i + 1] == ' ' || raw[i + 1] == '\t') {
+                i += 2
+                continue
+            }
+            out.push_byte(b)
+            i += 1
+        } else if b == '\n' {
+            if i + 1 < n && (raw[i + 1] == ' ' || raw[i + 1] == '\t') {
+                i += 2
+                continue
+            }
+            out.push_byte(b)
+            i += 1
+        } else {
+            let start = i
+            while i < n && raw[i] != '\r' && raw[i] != '\n' { i += 1 }
+            out.push_bytes(raw[start..i])
+        }
+    }
+    out
+}
+
+priv fn has_wide_bom(raw: [u8]) -> bool {
+    if raw.len() >= 4 {
+        if (raw[0] == 0xFF && raw[1] == 0xFE && raw[2] == 0 && raw[3] == 0)
+            || (raw[0] == 0 && raw[1] == 0 && raw[2] == 0xFE && raw[3] == 0xFF) {
+            return true
+        }
+    }
+    raw.len() >= 2 && ((raw[0] == 0xFF && raw[1] == 0xFE) || (raw[0] == 0xFE && raw[1] == 0xFF))
+}
+
+priv fn is_wide_encoding(enc: [u8]) -> bool {
+    eq_ci(enc, "utf-16") || eq_ci(enc, "utf-16le") || eq_ci(enc, "utf-16be")
+        || eq_ci(enc, "utf16") || eq_ci(enc, "utf16le") || eq_ci(enc, "utf16be")
+        || eq_ci(enc, "utf-32") || eq_ci(enc, "utf-32le") || eq_ci(enc, "utf-32be")
+        || eq_ci(enc, "utf32") || eq_ci(enc, "utf32le") || eq_ci(enc, "utf32be")
+}
+
+priv fn decode_explicit_charset(raw: [u8], enc: [u8]) -> std.bytes.Bytes fails { docling.Error } {
+    if enc.len() == 0 {
+        return docling.asciidoc.decode_text(raw)?
+    }
+    let body = if (eq_ci(enc, "utf-8") || eq_ci(enc, "utf8") || eq_ci(enc, "utf-8-sig"))
+        && raw.len() >= 3 && raw[0] == 0xEF && raw[1] == 0xBB && raw[2] == 0xBF {
+        raw[3..raw.len()]
+    } else {
+        raw
+    }
+    match docling.html.decode_charset(body, enc, false) {
+        .Some(out) => out,
+        .None => fail docling.Error.Malformed { what: "unknown or unsupported calendar charset" },
+    }
+}
+
+/// Decode iCalendar bytes with folded lines joined (`read_calendar_text`).
+pub fn read_calendar_text(raw: [u8], encoding: [u8]) -> std.bytes.Bytes fails { docling.Error } {
+    let ascii_compat = if encoding.len() > 0 { !is_wide_encoding(encoding) } else { !has_wide_bom(raw) }
+    if ascii_compat {
+        let unfolded = unfold_bytes(raw)
+        return decode_explicit_charset(unfolded.view_of(), encoding)?
+    }
+    let decoded = decode_explicit_charset(raw, encoding)?
+    unfold_bytes(decoded.view_of())
+}
+
+pub fn is_calendar_root(name: [u8]) -> bool {
+    name == b"VCALENDAR" || name == b"VEVENT" || name == b"VTODO"
+        || name == b"VJOURNAL" || name == b"VFREEBUSY"
+}
+
+pub fn holds_calendar(components: [Component]) -> bool {
+    for i in 0..components.len() {
+        if is_calendar_root(components[i].name.view_of()) { return true }
+    }
+    false
+}
+
+priv fn is_entry_comp(name: [u8]) -> bool {
+    name == b"VAVAILABILITY" || name == b"VEVENT" || name == b"VFREEBUSY"
+        || name == b"VJOURNAL" || name == b"VTIMEZONE" || name == b"VTODO"
+}
+
+priv fn is_rfc9073_comp(name: [u8]) -> bool {
+    name == b"PARTICIPANT" || name == b"VLOCATION" || name == b"VRESOURCE"
+}
+
+priv fn is_known_comp(name: [u8]) -> bool {
+    name == b"VCALENDAR" || is_entry_comp(name) || is_rfc9073_comp(name)
+        || name == b"VALARM" || name == b"STANDARD" || name == b"DAYLIGHT" || name == b"AVAILABLE"
+}
+
+priv fn can_contain(parent: [u8], child: [u8]) -> bool {
+    if child == b"VCALENDAR" { return false }
+    if parent == b"VCALENDAR" { return is_entry_comp(child) || !is_known_comp(child) }
+    if parent == b"VEVENT" || parent == b"VTODO" {
+        return child == b"VALARM" || is_rfc9073_comp(child) || !is_known_comp(child)
+    }
+    if parent == b"VJOURNAL" || parent == b"VFREEBUSY" {
+        return is_rfc9073_comp(child) || !is_known_comp(child)
+    }
+    if parent == b"VTIMEZONE" {
+        return child == b"DAYLIGHT" || child == b"STANDARD" || !is_known_comp(child)
+    }
+    if parent == b"VAVAILABILITY" {
+        return child == b"AVAILABLE" || !is_known_comp(child)
+    }
+    if parent == b"PARTICIPANT" {
+        return child == b"VLOCATION" || child == b"VRESOURCE" || !is_known_comp(child)
+    }
+    if parent == b"VALARM" || parent == b"VLOCATION" || parent == b"VRESOURCE"
+        || parent == b"STANDARD" || parent == b"DAYLIGHT" || parent == b"AVAILABLE" {
+        return !is_known_comp(child)
+    }
+    // Unknown parent: allows anything except entry components.
+    !is_entry_comp(child)
+}
+
+priv fn is_text_property(name: [u8]) -> bool {
+    name == b"ACTION" || name == b"CATEGORIES" || name == b"CLASS" || name == b"COMMENT"
+        || name == b"CONTACT" || name == b"DESCRIPTION" || name == b"LOCATION" || name == b"METHOD"
+        || name == b"NAME" || name == b"RELATED-TO" || name == b"RESOURCES" || name == b"STATUS"
+        || name == b"SUMMARY" || name == b"TRANSP" || name == b"TZID" || name == b"TZNAME"
+        || name == b"UID" || name == b"X-WR-CALDESC" || name == b"X-WR-CALNAME" || name == b"X-WR-TIMEZONE"
+}
+
+priv fn is_list_property(name: [u8]) -> bool {
+    name == b"CATEGORIES" || name == b"EXDATE" || name == b"FREEBUSY"
+        || name == b"RDATE" || name == b"RESOURCES"
+}
+
+@inline
+priv fn is_name_byte(b: u8) -> bool {
+    (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_' || b == '-'
+}
+
+priv fn unescape_caret(s: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        if s[i] == '^' && i + 1 < s.len() {
+            let nxt = s[i + 1]
+            if nxt == 'n' { out.push_byte('\n'); i += 2; continue }
+            if nxt == '^' { out.push_byte('^'); i += 2; continue }
+            if nxt == '\'' { out.push_byte('"'); i += 2; continue }
+        }
+        out.push_byte(s[i])
+        i += 1
+    }
+    out
+}
+
+priv fn split_list_values(raw: [u8], unescape: bool, split: bool) -> Vec<std.bytes.Bytes> {
+    let items: Vec<std.bytes.Bytes> = []
+    let cur = std.bytes.Bytes.with_capacity(raw.len())
+    let i: u64 = 0
+    while i < raw.len() {
+        let c = raw[i]
+        if unescape && c == '\\' && i + 1 < raw.len() {
+            let e = raw[i + 1]
+            if e == 'n' || e == 'N' {
+                cur.push_byte('\n')
+                i += 2
+                continue
+            }
+            if e == '\\' || e == ';' || e == ',' {
+                cur.push_byte(e)
+                i += 2
+                continue
+            }
+            cur.push_byte(c)
+            cur.push_byte(e)
+            i += 2
+            continue
+        }
+        if split && c == ',' {
+            let tr = docling.text.strip(cur.view_of())
+            items.push(make_bytes(tr))
+            cur.clear()
+        } else {
+            cur.push_byte(c)
+        }
+        i += 1
+    }
+    if split {
+        items.push(make_bytes(docling.text.strip(cur.view_of())))
+    } else {
+        items.push(cur)
+    }
+    items
+}
+
+priv fn set_param(mut params: Vec<Param>, name: [u8], move value: std.bytes.Bytes) {
+    for i in 0..params.len() {
+        if params[i].name.view_of() == name {
+            params[i].value = move value
+            return
+        }
+    }
+    params.push(Param { name: make_bytes(name), value: move value })
+}
+
+priv fn parse_line(line: [u8]) -> Option<Property> {
+    let n = line.len()
+    let pos: u64 = 0
+    while pos < n && is_name_byte(line[pos]) { pos += 1 }
+    if pos == 0 { return .None }
+    let name = ascii_upper(line[0..pos])
+    let params: Vec<Param> = []
+
+    while pos < n && line[pos] == ';' {
+        pos += 1
+        let ps = pos
+        while pos < n && is_name_byte(line[pos]) { pos += 1 }
+        if pos == ps { return .None }
+        let pname = ascii_upper(line[ps..pos])
+        if pos >= n || line[pos] != '=' {
+            set_param(mut params, pname.view_of(), std.bytes.Bytes.new())
+            continue
+        }
+        pos += 1
+        let pval = std.bytes.Bytes.new()
+        let first_v = true
+        while true {
+            if !first_v { pval.push_byte(',') }
+            first_v = false
+            if pos < n && line[pos] == '"' {
+                let end = std.bytes.find_byte(line, pos + 1, n, '"')
+                if end >= n { return .None }
+                let un = unescape_caret(line[pos + 1..end])
+                pval.push_bytes(un.view_of())
+                pos = end + 1
+            } else {
+                let vs = pos
+                while pos < n && line[pos] != '"' && line[pos] != ';' && line[pos] != ':' && line[pos] != ',' {
+                    pos += 1
+                }
+                let un = unescape_caret(line[vs..pos])
+                pval.push_bytes(un.view_of())
+            }
+            if pos < n && line[pos] == ',' {
+                pos += 1
+                continue
+            }
+            break
+        }
+        set_param(mut params, pname.view_of(), pval)
+    }
+
+    if pos >= n || line[pos] != ':' { return .None }
+    let raw_value = line[pos + 1..n]
+
+    let value_param_is_text = false
+    for i in 0..params.len() {
+        if params[i].name.view_of() == b"VALUE" && eq_ci(params[i].value.view_of(), "TEXT") {
+            value_param_is_text = true
+            break
+        }
+    }
+    let is_text = is_text_property(name.view_of()) || value_param_is_text
+    let values = if is_list_property(name.view_of()) {
+        split_list_values(raw_value, is_text, true)
+    } else {
+        split_list_values(raw_value, is_text, false)
+    }
+    .Some(Property { name, params, values })
+}
+
+priv fn pop_into_parent(mut roots: Vec<Component>, mut stack: Vec<Component>) {
+    if (try stack.pop()).ok() is .Some(finished) {
+        if stack.len() > 0 {
+            let last = stack.len() - 1
+            stack[last].components.push(move finished)
+        } else {
+            roots.push(move finished)
+        }
+    }
+}
+
+/// Build the component tree from unfolded text (`parse_components`).
+pub fn parse_components(text: [u8]) -> Vec<Component> {
+    let roots: Vec<Component> = []
+    let stack: Vec<Component> = []
+    let n = text.len()
+    let i: u64 = 0
+
+    while i <= n {
+        let start = i
+        while i < n && text[i] != '\r' && text[i] != '\n' { i += 1 }
+        let line = text[start..i]
+        if i < n {
+            if text[i] == '\r' && i + 1 < n && text[i + 1] == '\n' { i += 2 } else { i += 1 }
+        } else {
+            i = n + 1
+        }
+
+        if parse_line(line) is .Some(prop) {
+            let pname = prop.name.view_of()
+            if pname == b"BEGIN" || pname == b"END" {
+                let raw_c = docling.text.strip(prop.value_view())
+                if raw_c.len() == 0 { continue }
+                let cname = ascii_upper(raw_c)
+                if pname == b"BEGIN" {
+                    while stack.len() > 0 && !can_contain(stack[stack.len() - 1].name.view_of(), cname.view_of()) {
+                        pop_into_parent(mut roots, mut stack)
+                    }
+                    if stack.len() < docling.MAX_DEPTH.to_u64() {
+                        stack.push(Component { name: cname, properties: [], components: [] })
+                    }
+                } else {
+                    let has_match = false
+                    for si in 0..stack.len() {
+                        if stack[si].name.view_of() == cname.view_of() { has_match = true; break }
+                    }
+                    if has_match {
+                        while stack.len() > 0 {
+                            let is_hit = stack[stack.len() - 1].name.view_of() == cname.view_of()
+                            pop_into_parent(mut roots, mut stack)
+                            if is_hit { break }
+                        }
+                    }
+                }
+                continue
+            }
+            if stack.len() > 0 {
+                let last = stack.len() - 1
+                stack[last].properties.push(move prop)
+            }
+        }
+    }
+
+    while stack.len() > 0 {
+        pop_into_parent(mut roots, mut stack)
+    }
+    roots
+}

@@ -1,0 +1,314 @@
+/// The content rules. Each comment shows the regular expression that a check stands for.
+namespace docling.language
+
+/// "Does not match".
+priv const NO: u64 = 0xFFFF_FFFF_FFFF_FFFF
+
+/// Match a small pattern at `i` and return where it ends. `~` is `\s+`, `_` is `\s*`, `@` is `\w+`, `$` is
+/// `\S+` and `|` is `\b`; everything else stands for itself, ignoring case if `fold` is set. Every step
+/// takes all it can. That gives the answer of a backtracking engine, because in the patterns below no
+/// step can start with what the step before it took.
+priv fn fits(t: [u8], i: u64, pattern: [u8], fold: bool) -> u64 {
+    let p = i
+    for c in pattern {
+        match c {
+            '~' | '_' => {
+                let from = p
+                while p < t.len() && docling.text.is_space(docling.text.char_at(t, p)) { p += docling.text.char_len(t, p) }
+                if c == '~' && p == from { return NO }
+            }
+            '@' => {
+                let from = p
+                while word_at(t, p) { p += docling.text.char_len(t, p) }
+                if p == from { return NO }
+            }
+            '$' => {
+                let from = p
+                while p < t.len() && !docling.text.is_space(docling.text.char_at(t, p)) { p += docling.text.char_len(t, p) }
+                if p == from { return NO }
+            }
+            '|' => { if !bound(t, p) { return NO } }
+            _ => {
+                if p >= t.len() { return NO }
+                let b = t[p]
+                if fold && b >= 'A' && b <= 'Z' { b += 32 }
+                if b != c { return NO }
+                p += 1
+            }
+        }
+    }
+    p
+}
+
+priv fn like(t: [u8], i: u64, pattern: [u8]) -> bool { fits(t, i, pattern, false) != NO }
+priv fn like_any_case(t: [u8], i: u64, pattern: [u8]) -> bool { fits(t, i, pattern, true) != NO }
+
+/// All rules that match somewhere, as bits.
+fn scan(t: [u8]) -> u32 {
+    let hits: u32 = 0
+    // Only spaces and tabs since the line began.
+    let fresh = true
+    let after_word = false
+    let i: u64 = 0
+    while i < t.len() {
+        let c = t[i]
+        if c == '\n' {
+            fresh = true
+            after_word = false
+        } else if c == ' ' || c == '\t' {
+            after_word = false
+        } else {
+            if c == '<' {
+                if like(t, i, "<?php|") { hits |= PHP }
+                if html(t, i) { hits |= HTML }
+            } else if c == ':' {
+                if typed(t, i + 1) { hits |= TYPESCRIPT }
+            } else if !after_word && (c == '_' || (c | 32) >= 'a' && (c | 32) <= 'z') {
+                hits |= word(t, i, c)
+                if fresh { hits |= line(t, i, c | 32) }
+            }
+            fresh = false
+            after_word = word_at(t, i)
+        }
+        i += docling.text.char_len(t, i)
+    }
+    hits
+}
+
+/// `<!doctype\s+html\b|</(html|head|body)>|<(head|body)[\s>]`
+priv fn html(t: [u8], i: u64) -> bool {
+    if like_any_case(t, i, "<!doctype~html|") { return true }
+    if like_any_case(t, i, "</html>") || like_any_case(t, i, "</head>") || like_any_case(t, i, "</body>") { return true }
+    like_any_case(t, i, "<head>") || like_any_case(t, i, "<body>") || like_any_case(t, i, "<head~")
+        || like_any_case(t, i, "<body~")
+}
+
+/// `:\s*(string|number|boolean)(\[\])?\s*[;,)=]`, behind the colon
+priv fn typed(t: [u8], i: u64) -> bool {
+    for name in ["_string", "_number", "_boolean"] {
+        let e = fits(t, i, name, false)
+        if e == NO { continue }
+        if exact(t, e, "[]") { e += 2 }
+        e = fits(t, e, "_", false)
+        return e < t.len() && (t[e] == ';' || t[e] == ',' || t[e] == ')' || t[e] == '=')
+    }
+    false
+}
+
+/// Rules that start with `\b`; `i` is the start of a word.
+priv fn word(t: [u8], i: u64, c: u8) -> u32 {
+    match c {
+        's' => {
+            if like(t, i, "std::") { return CPP }
+            if like(t, i, "scanf_(") { return C }
+        }
+        'c' => {
+            if like(t, i, "cout|") { return CPP }
+            if like(t, i, "console.log_(") { return JAVASCRIPT }
+        }
+        't' => { if like(t, i, "template_<") { return CPP } }
+        'n' => {
+            if like(t, i, "namespace|") {
+                // `\bnamespace\s+\w+(\.\w+)+\s*[{;]`
+                let e = fits(t, i, "namespace~@.@", false)
+                while e != NO {
+                    let more = fits(t, e, ".@", false)
+                    if more == NO { break }
+                    e = more
+                }
+                if e != NO && (like(t, e, "_{") || like(t, e, "_;")) { return CPP | CSHARP }
+                return CPP
+            }
+        }
+        'i' => {
+            if like(t, i, "int~main_(") { return C }
+            if like(t, i, "import~java.") { return JAVA }
+        }
+        'p' => {
+            if like(t, i, "printf_(") { return C }
+            if like(t, i, "println!_(") { return RUST }
+            if like(t, i, "public~static~void~main") { return JAVA }
+            if like(t, i, "public~@_:_@") || like(t, i, "private~@_:_@") || like(t, i, "protected~@_:_@") { return TYPESCRIPT }
+        }
+        'f' => {
+            // `\bfunc\s+\(\w+\s+\*?\w+\)|\bfmt\.(Print|Println|Printf)\b`
+            if like(t, i, "func~(@~@)") || like(t, i, "func~(@~*@)") { return GO }
+            if like(t, i, "fmt.Print|") || like(t, i, "fmt.Println|") || like(t, i, "fmt.Printf|") { return GO }
+            // `\bfn\s+main\s*\(|\bfn\s+\w+[^\n]*->`
+            if like(t, i, "fn~main_(") { return RUST }
+            let e = fits(t, i, "fn~@", false)
+            if e != NO && line_has(t, e, "->") { return RUST }
+        }
+        'l' => { if like(t, i, "let~mut|") { return RUST } }
+        '_' => { if like_dunder(t, i) { return PYTHON } }
+        'S' => { if like(t, i, "System.out.print") { return JAVA } }
+        'u' => { if like(t, i, "using~System|") { return CSHARP } }
+        'C' => { if like(t, i, "Console.Write|") || like(t, i, "Console.WriteLine|") { return CSHARP } }
+        'r' => {
+            if like(t, i, "readonly~@_:_@") { return TYPESCRIPT }
+            if like(t, i, "require_(") { return JAVASCRIPT }
+        }
+        'm' => { if like(t, i, "module.exports|") { return JAVASCRIPT } }
+        'd' => { if like(t, i, "document.getElementById|") || like(t, i, "document.querySelector|") { return JAVASCRIPT } }
+        _ => {}
+    }
+    0
+}
+
+/// `\b__name__\b`, which `fits` cannot spell.
+priv fn like_dunder(t: [u8], i: u64) -> bool { exact(t, i, "__name__") && !word_at(t, i + 8) }
+
+/// Rules that start with `^[ \t]*`; `c` is the first character in lower case.
+priv fn line(t: [u8], i: u64, c: u8) -> u32 {
+    let hits: u32 = 0
+    match c {
+        'f' => {
+            if like_any_case(t, i, "from~$") { hits |= FROM }
+            if like(t, i, "from~$~import|") { hits |= PYTHON }
+        }
+        'r' => { if like_any_case(t, i, "run|") { hits |= DIRECTIVE } }
+        'w' => { if like_any_case(t, i, "workdir|") { hits |= DIRECTIVE } }
+        'e' => {
+            if like_any_case(t, i, "entrypoint|") || like_any_case(t, i, "env|") || like_any_case(t, i, "expose|") {
+                hits |= DIRECTIVE
+            }
+            if like(t, i, "elif|") { hits |= PYTHON }
+        }
+        'p' => { if like(t, i, "package~main|") { hits |= GO } }
+        'c' => {
+            if like_any_case(t, i, "cmd|") || like_any_case(t, i, "copy|") { hits |= DIRECTIVE }
+            if sql_create(t, i) { hits |= SQL }
+        }
+        'd' => {
+            if definition(t, i) { hits |= PYTHON }
+            if like_any_case(t, i, "delete~from~@_|where|") || like_any_case(t, i, "delete~from~@_;") || sql_drop(t, i) {
+                hits |= SQL
+            }
+        }
+        'a' => {
+            if like_any_case(t, i, "add|") { hits |= DIRECTIVE }
+            for what in ["add|", "drop|", "modify|", "alter|", "rename|"] {
+                let e = fits(t, i, "alter~table~@~", true)
+                if e != NO && like_any_case(t, e, what) { hits |= SQL }
+            }
+        }
+        's' => { if sql_select(t, i) { hits |= SQL } }
+        'i' => {
+            // `insert\s+into\s+\w+\s*(\(|values\b|select\b)`
+            let e = fits(t, i, "insert~into~@", true)
+            if e != NO && (like(t, e, "_(") || keyword_after(t, e, "values") || keyword_after(t, e, "select")) { hits |= SQL }
+        }
+        'u' => {
+            // `update\s+\w+\s+set\b[^\n]*?=`
+            let e = fits(t, i, "update~@~set|", true)
+            if e != NO && line_has(t, e, "=") { hits |= SQL }
+        }
+        _ => {}
+    }
+    hits
+}
+
+/// Whether `\w+\s*what\b` can match where a greedy `\w+` ended at `e`. Without a space in between, the
+/// word itself may end with `what`.
+priv fn keyword_after(t: [u8], e: u64, what: [u8]) -> bool {
+    let p = fits(t, e, "_", false)
+    if has(t, p, what) && !word_at(t, p + what.len()) { return true }
+    e > what.len() && has(t, e - what.len(), what) && word_before(t, e - what.len())
+}
+
+/// `create\s+(table|view|index|database)\s+(if\s+not\s+exists\s+)?\w+\s*(\(|as\b)`
+priv fn sql_create(t: [u8], i: u64) -> bool {
+    for what in ["create~table~", "create~view~", "create~index~", "create~database~"] {
+        let e = fits(t, i, what, true)
+        if e == NO { continue }
+        let skip = fits(t, e, "if~not~exists~", true)
+        if skip != NO { e = skip }
+        e = fits(t, e, "@", false)
+        return e != NO && (like(t, e, "_(") || keyword_after(t, e, "as"))
+    }
+    false
+}
+
+/// `drop\s+(table|view|index|database)\s+(if\s+exists\s+)?\w+\s*;`
+priv fn sql_drop(t: [u8], i: u64) -> bool {
+    for what in ["drop~table~", "drop~view~", "drop~index~", "drop~database~"] {
+        let e = fits(t, i, what, true)
+        if e == NO { continue }
+        let skip = fits(t, e, "if~exists~", true)
+        if skip != NO { e = skip }
+        return like(t, e, "@_;")
+    }
+    false
+}
+
+/// `select ... from ... (where|join|group by|order by|;)`, with at most one line break in each gap.
+priv fn sql_select(t: [u8], i: u64) -> bool {
+    let p = fits(t, i, "select|", true)
+    if p == NO { return false }
+    p = gap(t, p, false)
+    p = fits(t, p, "|from|", true)
+    if p == NO { return false }
+    p = gap(t, p, true)
+    clause(t, p)
+}
+
+/// Go on to the next keyword in this line, or to the first word of the next line.
+priv fn gap(t: [u8], from: u64, clauses: bool) -> u64 {
+    let p = from
+    while p < t.len() && t[p] != '\n' {
+        if (if clauses { clause(t, p) } else { like_any_case(t, p, "|from|") }) { return p }
+        p += 1
+    }
+    if p < t.len() {
+        p += 1
+        while p < t.len() && (t[p] == ' ' || t[p] == '\t') { p += 1 }
+    }
+    p
+}
+
+priv fn clause(t: [u8], p: u64) -> bool {
+    if p >= t.len() { return false }
+    match t[p] | 32 {
+        'w' => like_any_case(t, p, "|where|"),
+        'j' => like_any_case(t, p, "|join|"),
+        'g' => like_any_case(t, p, "|group~by|"),
+        'o' => like_any_case(t, p, "|order~by|"),
+        _ => t[p] == ';',
+    }
+}
+
+/// Whether `what` occurs before the line ends.
+priv fn line_has(t: [u8], from: u64, what: [u8]) -> bool {
+    let p = from
+    while p < t.len() && t[p] != '\n' {
+        if exact(t, p, what) { return true }
+        p += 1
+    }
+    false
+}
+
+/// `def\s+\w+\s*\([^\n]*\)\s*(->[^\n:]+)?:`
+priv fn definition(t: [u8], i: u64) -> bool {
+    let from = fits(t, i, "def~@_(", false)
+    if from == NO { return false }
+    let end = from
+    while end < t.len() && t[end] != '\n' { end += 1 }
+    let colon = end
+    while colon > from && t[colon - 1] != ':' { colon -= 1 }
+    // `colon` is now the position after the last colon of the line, or `from`.
+    let p = end
+    while p > from {
+        p -= 1
+        if t[p] != ')' { continue }
+        let k = fits(t, p + 1, "_", false)
+        if k < t.len() && t[k] == ':' { return true }
+        if exact(t, k, "->") && k + 2 < t.len() && t[k + 2] != ':' && t[k + 2] != '\n' {
+            if k < end {
+                if colon > k + 3 { return true }
+            } else if line_has(t, k + 2, ":") {
+                return true
+            }
+        }
+    }
+    false
+}

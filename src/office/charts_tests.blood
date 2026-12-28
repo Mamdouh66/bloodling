@@ -1,0 +1,28 @@
+namespace docling.office
+
+test "Chart levels fill sparse parents and preserve interior gaps" {
+    let d = docling.doc.Doc.new("")
+    let a = d.put("A")
+    let b = d.put("B")
+    let empty = docling.doc.EMPTY
+    let cols: Vec<Column> = [Column { values: [a] }, Column { values: [a, b, empty, empty] }]
+    fill_levels(mut cols)
+    assert cols[0].values[1] == a
+    assert cols[0].values[2] == empty
+    cols.push(Column { name: b, values: [b, a, empty, a, empty] })
+    let t = chart_table(mut d, cols, 2)?
+    assert d.tables[t.to_u64()].rows == 5 && d.tables[t.to_u64()].cols == 3
+    assert d.cells[3].flags == docling.doc.ROW_HEADER
+    assert d.cells[5].flags == 0
+}
+
+test "Combination charts list unique plot types in drawing order" {
+    let d = docling.doc.Doc.new("")
+    let p = d.picture(0)
+    classify(mut d, p, "bar3DChart")
+    classify(mut d, p, "barChart")
+    classify(mut d, p, "lineChart")
+    assert std.bytes.eq(d.get(d.metas[0].classification), "bar_chart")
+    assert std.bytes.eq(d.get(d.metas[0].other_classes[0]), "line_chart")
+    assert !d.metas[0].other_classes[1].is_some()
+}

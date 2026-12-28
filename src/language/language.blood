@@ -1,0 +1,167 @@
+/// Which programming language a code block is in: a port of `docling/utils/code_language.py`.
+///
+/// Upstream runs some twenty regular expressions one after another. Here one pass over the text notes
+/// which of them match, and the first in upstream's order wins.
+namespace docling.language
+
+priv struct Name { key: str, value: str }
+
+/// Labels and aliases in lower case, with the JSON value.
+priv const NAMES: [Name; 97] = [
+    Name { key: "ada", value: "Ada" }, Name { key: "awk", value: "Awk" }, Name { key: "bash", value: "Bash" },
+    Name { key: "bc", value: "bc" }, Name { key: "c", value: "C" }, Name { key: "c#", value: "C#" },
+    Name { key: "c++", value: "C++" }, Name { key: "cmake", value: "CMake" }, Name { key: "cobol", value: "COBOL" },
+    Name { key: "css", value: "CSS" }, Name { key: "ceylon", value: "Ceylon" }, Name { key: "clojure", value: "Clojure" },
+    Name { key: "crystal", value: "Crystal" }, Name { key: "cuda", value: "Cuda" }, Name { key: "cython", value: "Cython" },
+    Name { key: "d", value: "D" }, Name { key: "dart", value: "Dart" }, Name { key: "dc", value: "dc" },
+    Name { key: "dockerfile", value: "Dockerfile" }, Name { key: "doclang", value: "DocLang" },
+    Name { key: "elixir", value: "Elixir" }, Name { key: "erlang", value: "Erlang" }, Name { key: "fortran", value: "FORTRAN" },
+    Name { key: "forth", value: "Forth" }, Name { key: "go", value: "Go" }, Name { key: "html", value: "HTML" },
+    Name { key: "haskell", value: "Haskell" }, Name { key: "haxe", value: "Haxe" }, Name { key: "java", value: "Java" },
+    Name { key: "javascript", value: "JavaScript" }, Name { key: "json", value: "JSON" }, Name { key: "julia", value: "Julia" },
+    Name { key: "kotlin", value: "Kotlin" }, Name { key: "latex", value: "Latex" }, Name { key: "lisp", value: "Lisp" },
+    Name { key: "lua", value: "Lua" }, Name { key: "matlab", value: "Matlab" }, Name { key: "moonscript", value: "MoonScript" },
+    Name { key: "nim", value: "Nim" }, Name { key: "ocaml", value: "OCaml" }, Name { key: "objectivec", value: "ObjectiveC" },
+    Name { key: "octave", value: "Octave" }, Name { key: "php", value: "PHP" }, Name { key: "pascal", value: "Pascal" },
+    Name { key: "perl", value: "Perl" }, Name { key: "prolog", value: "Prolog" }, Name { key: "python", value: "Python" },
+    Name { key: "racket", value: "Racket" }, Name { key: "ruby", value: "Ruby" }, Name { key: "rust", value: "Rust" },
+    Name { key: "sml", value: "SML" }, Name { key: "sql", value: "SQL" }, Name { key: "scala", value: "Scala" },
+    Name { key: "scheme", value: "Scheme" }, Name { key: "swift", value: "Swift" }, Name { key: "tikz", value: "Tikz" },
+    Name { key: "typescript", value: "TypeScript" }, Name { key: "visualbasic", value: "VisualBasic" },
+    Name { key: "xml", value: "XML" }, Name { key: "yaml", value: "YAML" },
+    Name { key: "py", value: "Python" }, Name { key: "python2", value: "Python" }, Name { key: "python3", value: "Python" },
+    Name { key: "golang", value: "Go" }, Name { key: "js", value: "JavaScript" }, Name { key: "jsx", value: "JavaScript" },
+    Name { key: "node", value: "JavaScript" }, Name { key: "nodejs", value: "JavaScript" }, Name { key: "ts", value: "TypeScript" },
+    Name { key: "tsx", value: "TypeScript" }, Name { key: "cpp", value: "C++" }, Name { key: "cxx", value: "C++" },
+    Name { key: "cc", value: "C++" }, Name { key: "cs", value: "C#" }, Name { key: "csharp", value: "C#" },
+    Name { key: "yml", value: "YAML" }, Name { key: "mysql", value: "SQL" }, Name { key: "postgres", value: "SQL" },
+    Name { key: "postgresql", value: "SQL" }, Name { key: "psql", value: "SQL" }, Name { key: "sqlite", value: "SQL" },
+    Name { key: "plsql", value: "SQL" }, Name { key: "tsql", value: "SQL" }, Name { key: "sh", value: "Bash" },
+    Name { key: "shell", value: "Bash" }, Name { key: "zsh", value: "Bash" }, Name { key: "rb", value: "Ruby" },
+    Name { key: "rs", value: "Rust" }, Name { key: "kt", value: "Kotlin" }, Name { key: "kts", value: "Kotlin" },
+    Name { key: "objc", value: "ObjectiveC" }, Name { key: "objective-c", value: "ObjectiveC" },
+    Name { key: "tex", value: "Latex" }, Name { key: "vb", value: "VisualBasic" }, Name { key: "vbnet", value: "VisualBasic" },
+    Name { key: "htm", value: "HTML" }, Name { key: "xhtml", value: "HTML" },
+]
+
+/// The label for a token such as `py`, `language-c++` or `yml`, or an empty string.
+pub fn from_hint(hint: [u8]) -> str {
+    let t = docling.text.strip(hint)
+    if has(t, 0, "language-") {
+        t = t[9..]
+    } else if has(t, 0, "lang-") {
+        t = t[5..]
+    }
+    if t.len() == 0 || t.len() > 16 { return "" }
+    for n in NAMES {
+        if n.key.len() == t.len() && has(t, 0, n.key) { return n.value.clone() }
+    }
+    if t.len() == 5 && has(t, 0, "html5") { return "HTML" }
+    ""
+}
+
+/// The label for a code block. A known `hint` wins over the content. Empty if nothing is certain.
+pub fn detect(text: [u8], hint: [u8]) -> str {
+    let named = from_hint(hint)
+    if named.len() > 0 { return named }
+    let from = docling.text.strip_start(text)
+    if from == text.len() { return "" }
+    let script = shebang(text[from..])
+    if script.len() > 0 { return script }
+    let hits = scan(text)
+    if hits & PHP != 0 { return "PHP" }
+    if hits & HTML != 0 { return "HTML" }
+    if hits & FROM != 0 && hits & DIRECTIVE != 0 { return "Dockerfile" }
+    if hits & (CPP | C) != 0 && docling.text.find(text, 0, "#include") < text.len() {
+        return if hits & CPP != 0 { "C++" } else { "C" }
+    }
+    if hits & GO != 0 { return "Go" }
+    if hits & RUST != 0 { return "Rust" }
+    if hits & PYTHON != 0 { return "Python" }
+    if hits & JAVA != 0 { return "Java" }
+    if hits & CSHARP != 0 { return "C#" }
+    if hits & SQL != 0 { return "SQL" }
+    if hits & TYPESCRIPT != 0 { return "TypeScript" }
+    if hits & JAVASCRIPT != 0 { return "JavaScript" }
+    if (text[from] == '{' || text[from] == '[') && is_json(text[from..docling.text.strip_end(text)]) { return "JSON" }
+    ""
+}
+
+const PHP: u32 = 1
+const HTML: u32 = 2
+const FROM: u32 = 4
+const DIRECTIVE: u32 = 8
+const CPP: u32 = 16
+const C: u32 = 32
+const GO: u32 = 64
+const RUST: u32 = 128
+const PYTHON: u32 = 256
+const JAVA: u32 = 512
+const CSHARP: u32 = 1024
+const SQL: u32 = 2048
+const TYPESCRIPT: u32 = 4096
+const JAVASCRIPT: u32 = 8192
+
+/// Whether the lower case ASCII text `what` is at `i`, ignoring case.
+fn has(t: [u8], i: u64, what: [u8]) -> bool {
+    if i + what.len() > t.len() { return false }
+    for k in 0..what.len() {
+        let c = t[i + k]
+        if (if c >= 'A' && c <= 'Z' { c + 32 } else { c }) != what[k] { return false }
+    }
+    true
+}
+
+priv const SCRIPTS: [Name; 8] = [
+    Name { key: "bash", value: "Bash" }, Name { key: "zsh", value: "Bash" }, Name { key: "sh", value: "Bash" },
+    Name { key: "node", value: "JavaScript" }, Name { key: "perl", value: "Perl" }, Name { key: "php", value: "PHP" },
+    Name { key: "python", value: "Python" }, Name { key: "ruby", value: "Ruby" },
+]
+
+/// `^#![^\n]*?\b(bash|zsh|...)[0-9.]*\b`
+priv fn shebang(t: [u8]) -> str {
+    if t.len() < 2 || t[0] != '#' || t[1] != '!' { return "" }
+    let i: u64 = 2
+    while i < t.len() && t[i] != '\n' {
+        if bound(t, i) {
+            for s in SCRIPTS {
+                if !exact(t, i, s.key) { continue }
+                let e = i + s.key.len()
+                while true {
+                    if bound(t, e) { return s.value.clone() }
+                    if e >= t.len() || !((t[e] >= '0' && t[e] <= '9') || t[e] == '.') { break }
+                    e += 1
+                }
+            }
+        }
+        i += 1
+    }
+    ""
+}
+
+/// Whether `what` is at `i`, with the same case.
+fn exact(t: [u8], i: u64, what: [u8]) -> bool { i + what.len() <= t.len() && t[i..i + what.len()] == what }
+
+/// Whether the character before (or at) `i` counts for `\w`.
+fn word_before(t: [u8], i: u64) -> bool {
+    if i == 0 { return false }
+    let b = t[i - 1]
+    if b < 0x80 { return ascii_word(b) }
+    let k = i - 1
+    while k > 0 && (t[k] & 0xC0) == 0x80 { k -= 1 }
+    docling.unicode.is_word(docling.text.char_at(t, k))
+}
+
+fn word_at(t: [u8], i: u64) -> bool {
+    if i >= t.len() { return false }
+    if t[i] < 0x80 { return ascii_word(t[i]) }
+    docling.unicode.is_word(docling.text.char_at(t, i))
+}
+
+@inline
+priv fn ascii_word(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+}
+
+/// `\b`
+fn bound(t: [u8], i: u64) -> bool { word_before(t, i) != word_at(t, i) }

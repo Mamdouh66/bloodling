@@ -1,0 +1,42 @@
+namespace docling.epub
+
+priv fn joined(base: str, target: str) -> str fails { std.Malformed } { resolve(base, target).to_str()? }
+
+test "paths inside the archive" {
+    assert joined("OEBPS/content.opf", "a.html")? == "OEBPS/a.html"
+    assert joined("a/b/c.opf", "../x/./y//z.html")? == "a/x/y/z.html"
+    assert joined("a/b/c.opf", "../../../up.html")? == "../up.html"
+    assert joined("a/c.opf", "/abs/../z.html")? == "/z.html"
+    assert joined("c.opf", "../../z.html")? == "../../z.html"
+    assert unquote("caf%C3%A9%2") == b"caf\xC3\xA9%2".to_vec()
+}
+
+priv fn fixed(s: str) -> str fails { std.Malformed } {
+    let out = std.bytes.Bytes.new()
+    push_with_links(mut out, s)
+    out.to_str()?
+}
+
+test "links to other chapters" {
+    assert fixed("<a href=\"b.html#x\">1</a>")? == "<a href=\"#x\">1</a>"
+    assert fixed("<a id=c href='c/d.xhtml#a.htm#y'>")? == "<a id=c href='#y'>"
+    assert fixed("<a href=\"u.xht#a\" href=\"v.htm#b\">")? == "<a href=\"#a\" href=\"#b\">"
+    // Other places, other files, text, and tags that are none stay.
+    for s in ["<a href=\"http://q/e.html#z\">", "<a href=\"//h/i.html#j\">", "<a href=\"p.xml#q\">", "href=\"b.html#x\"",
+        "<a href=\"b.html\">", "<a href=\"b.html#x", "<a b=\"<\" href=\"b.html#x\">", "<", "<a href="] {
+        assert fixed(s)? == s
+    }
+}
+
+test "the body of a chapter" {
+    assert body_of("<html><BODY class=x>a</Body></html>") == b"a"
+    assert body_of("<p>a</p>") == b"<p>a</p>"
+    assert body_of("<body>a") == b"<body>a"
+    assert body_of("<body") == b"<body"
+}
+
+test "archives that are no book" {
+    let info = docling.Info { filename: "test.epub", dir: "" }
+    assert (try convert("", info)) is .Err(.Malformed { .. })
+    assert (try convert(b"PK\x05\x06\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0", info)) is .Err(.Malformed { .. })
+}

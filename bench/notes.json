@@ -1,0 +1,106 @@
+{
+ "parity": [
+  {
+   "suite": "Docling's own expected outputs (tests/data/*/groundtruth)",
+   "passed": 430,
+   "total": 444,
+   "note": "Markdown, indented text, JSON and HTML with the options of Docling's tests. Ignore embedded image data, normalize line endings and strip trailing whitespace from stored Markdown for Markdown inputs. Compare parsed JSON without the schema version, rounding coordinates and confidence scores. The release misses the same 14 outputs on this machine."
+  },
+  {
+   "suite": "Fresh exports from docling-slim 2.159.2",
+   "passed": 644,
+   "total": 644,
+   "note": "Four exports for 161 cases on 160 inputs, including one page with and without pictures and three inputs without stored outputs. Same comparison rules as above, without stripping trailing whitespace. The PDFium helper is enabled."
+  },
+  {
+   "suite": "Default options: Markdown, JSON, HTML and text per input file",
+   "passed": 179,
+   "total": 186,
+   "note": "Of 186 inputs both programs read, 165 match byte for byte on all four outputs, 177 after removing base64 image data and 179 after ignoring padding in Markdown tables with images. The seven remaining files use PDF figures without the optional PDFium helper."
+  },
+  {
+   "suite": "Chunks of docling-core's HierarchicalChunker",
+   "passed": 198,
+   "total": 198,
+   "note": "Input files whose chunk records are all equal, 5,467 chunks together."
+  },
+  {
+   "suite": "Chunks of docling-core's HybridChunker",
+   "passed": 198,
+   "total": 198,
+   "note": "Input files whose chunk records are all equal with the all-MiniLM-L6-v2 tokenizer at 32, 64, 256 and 512 tokens, 154,923 chunks together (121,783, 25,744, 4,843 and 2,553 respectively). The reference uses --index-tokenizer as documented in docs/chunking.md."
+  },
+  {
+   "suite": "Real documents: Word",
+   "passed": 2474,
+   "total": 2474,
+   "note": "Files from the test data of Apache POI, Tika, LibreOffice and others that Docling converts. Markdown and JSON with default options must be equal apart from embedded image data and the table padding that depends on it. At first sight, before any fix for these files, 2,452 of 2,474 were equal."
+  },
+  {
+   "suite": "Real documents: Excel",
+   "passed": 928,
+   "total": 932,
+   "note": "Files from the test data of Apache POI, Tika, LibreOffice and others that Docling converts. Markdown and JSON with default options must be equal apart from embedded image data and the table padding that depends on it. At first sight, before any fix for these files, 923 of 932 were equal."
+  },
+  {
+   "suite": "Real documents: PowerPoint",
+   "passed": 719,
+   "total": 719,
+   "note": "Files from the test data of Apache POI, Tika, LibreOffice and others that Docling converts. Markdown and JSON with default options must be equal apart from embedded image data and the table padding that depends on it. At first sight, before any fix for these files, 715 of 719 were equal."
+  },
+  {
+   "suite": "Real documents: HTML",
+   "passed": 455,
+   "total": 462,
+   "note": "Files from the test data of Apache POI, Tika, LibreOffice and others that Docling converts. Markdown and JSON with default options must be equal apart from embedded image data and the table padding that depends on it. At first sight, before any fix for these files, 451 of 462 were equal."
+  },
+  {
+   "suite": "Real documents: EPUB",
+   "passed": 16,
+   "total": 16,
+   "note": "Files from the test data of Apache POI, Tika, LibreOffice and others that Docling converts. Markdown and JSON with default options must be equal apart from embedded image data and the table padding that depends on it. At first sight, before any fix for these files, 15 of 16 were equal."
+  },
+  {
+   "suite": "Real documents: OpenDocument",
+   "passed": 2464,
+   "total": 2466,
+   "note": "Files from the test data of Apache POI, Tika, LibreOffice and others that Docling converts. Markdown and JSON with default options must be equal apart from embedded image data and the table padding that depends on it. At first sight, before any fix for these files, 2,407 of 2,466 were equal."
+  },
+  {
+   "suite": "Real documents: Email (.eml and .msg)",
+   "passed": 156,
+   "total": 156,
+   "note": "Files from the test data of Apache POI, Tika, LibreOffice and others that Docling converts. Markdown and JSON with default options must be equal apart from embedded image data and the table padding that depends on it. At first sight, before any fix for these files, 87 of 156 were equal."
+  },
+  {
+   "suite": "Real documents: All",
+   "passed": 7212,
+   "total": 7225,
+   "note": "Files from the test data of Apache POI, Tika, LibreOffice and others that Docling converts. Markdown and JSON with default options must be equal apart from embedded image data and the table padding that depends on it. At first sight, before any fix for these files, 7,050 of 7,225 were equal."
+  }
+ ],
+ "works": [
+  "DOCX, PPTX, XLSX, ODT, ODS, ODP, HTML, MHTML, EPUB, Markdown, AsciiDoc, LaTeX, CSV, WebVTT, JATS, USPTO, email (EML, MSG), calendars (ICS), Box notes and DoclingDocument JSON as input, and EBCDIC data files in the library",
+  "Markdown, HTML, DoclingDocument JSON, plain text and chunks as output",
+  "JSON loads in Python's docling-core",
+  "Hierarchical chunks, and hybrid chunks with a local BERT or GPT-2 style tokenizer",
+  "Files and folders, converted in parallel by one command that goes on after a damaged file or a crash",
+  "A Blood library with the same converters and exporters"
+ ],
+ "missing": [
+  "PDF, images, audio and video, and everything else that needs a model",
+  "DOC, XLS, PPT, RTF, XBRL, MediaWiki, DocLang, DCLX, METS GBS, AFP and iWork files",
+  "YAML, DocTags, DocLang, DCLX, split-page HTML, LaTeX and WebVTT outputs",
+  "PDF figures of LaTeX papers, unless the PDFium helper is built",
+  "ICO, JPEG 2000, WMF and EMF pictures, and rarer kinds of TIFF"
+ ],
+ "caveats": [
+  "Docling is mostly used for PDF. Nothing here measures that, and this program cannot do it.",
+  "Both sides read the inputs and export Markdown with image placeholders. The four default exports of the test files match after ignoring embedded image bytes and the padding they affect in Markdown tables. The six generated files go through the same comparison.",
+  "The test files are Docling's own and mostly small. The large files are generated by bench/generate.py and have a regular structure.",
+  "Docling's work here is Python code on top of native libraries such as lxml, so this is not a comparison with pure Python.",
+  "Docling is used through its Python API with one warm DocumentConverter for each process and its default options. All cores means a pool of 14 processes for Docling, because of Python's global lock, and 14 threads here.",
+  "The machine has 10 fast and 4 slow cores, so throughput does not grow evenly up to 14.",
+  "The install size of Docling leaves out Python itself and the packages for PDF, OCR and chunking."
+ ]
+}

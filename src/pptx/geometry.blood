@@ -1,0 +1,238 @@
+// SPDX-FileCopyrightText: The Docling Contributors
+// SPDX-License-Identifier: MIT
+namespace docling.pptx
+
+priv const NONE: u32 = docling.doc.NONE
+priv const MISSING: f64 = 1e30
+priv const ROW_TOLERANCE: f64 = 45720.0
+
+@derive(Copy)
+priv struct Rect {
+    priv x: f64 = MISSING
+    priv y: f64 = MISSING
+    priv w: f64 = MISSING
+    priv h: f64 = MISSING
+}
+
+@derive(Copy)
+priv struct Shape {
+    priv id: u32
+    priv ph: u32
+    priv base: u32
+    priv pos: Rect
+    priv row: u32 = 0
+}
+
+priv fn coordinate(x: docling.office.Part, id: u32, key: [u8]) -> f64 {
+    let s = x.attr(id, key)
+    let i: u64 = 0
+    let n = std.bytes.parse_i64(s, 10, mut i) ?? return MISSING
+    if i != s.len() { return MISSING }
+    n.to_f64()
+}
+
+priv fn rect(x: docling.office.Part, off: u32, ext: u32) -> Rect {
+    Rect { x: coordinate(x, off, "x"), y: coordinate(x, off, "y"),
+        w: coordinate(x, ext, "cx"), h: coordinate(x, ext, "cy") }
+}
+
+priv fn transform(x: docling.office.Part, id: u32) -> u32 {
+    let xf = x.child(id, "p:xfrm")
+    if xf != NONE { return xf }
+    let key = if std.bytes.eq(x.name(id), "p:grpSp") { "p:grpSpPr" } else { "p:spPr" }
+    x.child(x.child(id, key), "a:xfrm")
+}
+
+priv fn position(x: docling.office.Part, id: u32) -> Rect {
+    let xf = transform(x, id)
+    rect(x, x.child(xf, "a:off"), x.child(xf, "a:ext"))
+}
+
+priv fn inherit(mut p: Rect, base: Rect) {
+    if p.x == MISSING { p.x = base.x }
+    if p.y == MISSING { p.y = base.y }
+    if p.w == MISSING { p.w = base.w }
+    if p.h == MISSING { p.h = base.h }
+}
+
+priv fn complete(p: Rect) -> bool {
+    p.x != MISSING && p.y != MISSING && p.w != MISSING && p.h != MISSING
+}
+
+priv fn placeholder(x: docling.office.Part, id: u32) -> u32 {
+    x.child(x.child(x.first(id), "p:nvPr"), "p:ph")
+}
+
+priv fn master_type(kind: [u8]) -> [u8] {
+    if std.bytes.eq(kind, "title") || std.bytes.eq(kind, "ctrTitle") { return "title" }
+    if std.bytes.eq(kind, "dt") || std.bytes.eq(kind, "ftr") || std.bytes.eq(kind, "sldNum") { return kind }
+    "body"
+}
+
+priv fn shape_tree(x: docling.office.Part) -> u32 { x.child(x.child(0, "p:cSld"), "p:spTree") }
+
+@derive(Copy)
+priv struct Base {
+    priv idx: u32
+    priv id: u32
+    priv pos: Rect
+}
+
+priv struct Layout {
+    priv slide: docling.office.Part
+    priv master: docling.office.Part
+    priv bases: Vec<Base>
+    priv styles: u32
+}
+
+/// The slide matches by placeholder index. Its layout matches the master by type.
+priv fn read_layout(mut zip: docling.zip.Zip, path: str) -> Layout fails { docling.Error } {
+    let slide = template_part(mut zip, path)?
+    let rels = docling.office.relations(mut zip, path)?
+    let master_path = rels.by_type("slideMaster").to_owned()
+    let master = template_part(mut zip, master_path)?
+    let bases: Vec<Base> = []
+    let shape = slide.first(shape_tree(slide))
+    let masters: [Rect; 5] = [Rect {}; 5]
+    let seen: [bool; 5] = [false; 5]
+    let m = master.first(shape_tree(master))
+    while m != NONE {
+        let ph = placeholder(master, m)
+        if ph != NONE {
+            let kind = master.attr(ph, "type")
+            let key = type_index(kind)
+            if !seen[key] {
+                masters[key] = position(master, m)
+                seen[key] = true
+            }
+        }
+        m = master.next(m)
+    }
+    while shape != NONE {
+        let ph = placeholder(slide, shape)
+        if ph != NONE {
+            let idx = slide.number(ph, "idx", 0)
+            let pos = position(slide, shape)
+            inherit(mut pos, masters[type_index(master_type(slide.attr(ph, "type")))])
+            bases.push(Base { idx, id: shape, pos })
+        }
+        shape = slide.next(shape)
+    }
+    bases.sort_by { a, b =>
+        if a.idx < b.idx || (a.idx == b.idx && a.id < b.id) { Ordering.Less }
+        else if a.idx == b.idx && a.id == b.id { Ordering.Equal } else { Ordering.Greater }
+    }
+    let styles = master.child(0, "p:txStyles")
+    Layout { slide, master, bases, styles }
+}
+
+priv fn type_index(kind: [u8]) -> u64 {
+    if std.bytes.eq(kind, "title") { return 0 }
+    if std.bytes.eq(kind, "dt") { return 1 }
+    if std.bytes.eq(kind, "ftr") { return 2 }
+    if std.bytes.eq(kind, "sldNum") { return 3 }
+    4
+}
+
+priv fn shape(x: docling.office.Part, id: u32, bases: [Base], inherits: bool = true) -> Shape {
+    let ph = placeholder(x, id)
+    let pos = position(x, id)
+    let base = NONE
+    if ph != NONE {
+        let idx = x.number(ph, "idx", 0)
+        let lo: u64 = 0
+        let hi = bases.len()
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            if bases[mid].idx < idx { lo = mid + 1 } else { hi = mid }
+        }
+        if lo < bases.len() && bases[lo].idx == idx {
+            base = bases[lo].id
+            if inherits { inherit(mut pos, bases[lo].pos) }
+        }
+    }
+    Shape { id, ph, pos, base }
+}
+
+priv fn by_coordinate(a: f64, b: f64, i: u32, j: u32) -> Ordering {
+    if a < b || (a == b && i < j) { return .Less }
+    if a == b && i == j { return .Equal }
+    .Greater
+}
+
+priv fn chartex(x: docling.office.Part, frame: u32) -> u32 {
+    x.child(x.child(x.child(frame, "a:graphic"), "a:graphicData"), "cx:chart")
+}
+
+/// Group adjacent top edges into rows before sorting by left edge within each row.
+priv fn shapes(x: docling.office.Part, container: u32, bases: [Base]) -> Vec<Shape> {
+    let out: Vec<Shape> = []
+    // python-pptx doesn't look up the layout's position for a placeholder inside a group.
+    let grouped = std.bytes.eq(x.name(container), "p:grpSp")
+    let id = x.first(container)
+    while id != NONE {
+        let tag = x.name(id)
+        if std.bytes.eq(tag, "p:sp") || std.bytes.eq(tag, "p:pic") || std.bytes.eq(tag, "p:grpSp") ||
+            std.bytes.eq(tag, "p:graphicFrame") || std.bytes.eq(tag, "p:cxnSp") || std.bytes.eq(tag, "p:contentPart") {
+            out.push(shape(x, id, bases, !grouped))
+        } else if std.bytes.eq(tag, "mc:AlternateContent") {
+            let choice = x.child(id, "mc:Choice")
+            while choice != NONE {
+                let frame = x.child(choice, "p:graphicFrame")
+                if chartex(x, frame) != NONE {
+                    out.push(shape(x, frame, bases, !grouped))
+                    break
+                }
+                choice = x.same(choice)
+            }
+        }
+        id = x.next(id)
+    }
+    out.sort_by { a, b => by_coordinate(a.pos.y, b.pos.y, a.id, b.id) }
+    let row: u32 = 0
+    for i in 1..out.len() {
+        if out[i].pos.y - out[i-1].pos.y > ROW_TOLERANCE { row += 1 }
+        out[i].row = row
+    }
+    out.sort_by { a, b =>
+        if a.row < b.row { Ordering.Less } else if a.row > b.row { Ordering.Greater }
+        else { by_coordinate(a.pos.x, b.pos.x, a.id, b.id) }
+    }
+    out
+}
+
+priv fn remap(start: f64, end: f64, offset: f64, extent: f64, child: f64, size: f64, flip: bool) -> (f64, f64) {
+    let scale = if size == 0.0 { 1.0 } else { extent / size }
+    let a = offset + (start - child) * scale
+    let b = offset + (end - child) * scale
+    if flip { return (2.0 * offset + extent - b, 2.0 * offset + extent - a) }
+    (a, b)
+}
+
+/// Transform from each group's child coordinates, innermost group first. As in
+/// Docling, rotations do not change the box and missing geometry uses the page.
+priv fn bounds(x: docling.office.Part, s: Shape, page: docling.doc.Prov) -> docling.doc.Prov {
+    let p = s.pos
+    if !complete(p) { return page }
+    let box = docling.doc.Prov { page: page.page, l: p.x, t: p.y, r: p.x + p.w, b: p.y + p.h }
+    let group = x.tree.parent(s.id)
+    while group != NONE {
+        let tag = x.name(group)
+        if std.bytes.eq(tag, "p:grpSp") {
+            let xf = transform(x, group)
+            let outer = position(x, group)
+            let inner = rect(x, x.child(xf, "a:chOff"), x.child(xf, "a:chExt"))
+            if complete(outer) && complete(inner) {
+                let (l,r) = remap(box.l, box.r, outer.x, outer.w, inner.x, inner.w, docling.office.truth(x.attr(xf, "flipH")))
+                let (t,b) = remap(box.t, box.b, outer.y, outer.h, inner.y, inner.h, docling.office.truth(x.attr(xf, "flipV")))
+                if l < -1e25 || r > 1e25 || t < -1e25 || b > 1e25 || l > 1e25 || r < -1e25 || t > 1e25 || b < -1e25 { return page }
+                box.l = l
+                box.r = r
+                box.t = t
+                box.b = b
+            }
+        } else if !std.bytes.eq(tag, "mc:Choice") && !std.bytes.eq(tag, "mc:AlternateContent") { break }
+        group = x.tree.parent(group)
+    }
+    box
+}

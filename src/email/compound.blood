@@ -1,0 +1,143 @@
+/// The compound file format (OLE2) as far as Outlook messages need it, with the results of the olefile package.
+///
+/// Nothing is reserved by a number from the file. A chain of sectors ends after as many steps as the file has sectors,
+/// and all streams together may be at most `MAX_READ` bytes.
+namespace docling.email
+
+priv const END: u32 = 0xFFFF_FFFE
+priv const NO_ENTRY: u32 = 0xFFFF_FFFF
+priv const MAX_READ: u64 = 1 << 30
+
+struct Entry {
+    name: std.bytes.Bytes
+    kind: u8
+    left: u32
+    right: u32
+    child: u32
+    start: u32
+    size: u64
+}
+
+struct Compound {
+    sector: u64
+    cutoff: u64
+    fat: Vec<u32>
+    minifat: Vec<u32>
+    small: std.bytes.Bytes
+    entries: Vec<Entry>
+    /// The entries that are in a storage already. Each entry has one place, so all storages together take linear time.
+    placed: Vec<bool>
+    /// Bytes read from streams so far.
+    read: u64 = 0
+}
+
+@inline
+priv fn le16(s: [u8], i: u64) -> u32 { s[i].to_u32() | (s[i + 1].to_u32() << 8) }
+
+@inline
+priv fn le32(s: [u8], i: u64) -> u32 { le16(s, i) | (le16(s, i + 2) << 16) }
+
+/// The part of a sector that is in the file.
+priv fn sector_at(data: [u8], size: u64, n: u32) -> [u8] {
+    let from = std.num.min((n.to_u64() + 1) * size, data.len())
+    data[from..std.num.min(from + size, data.len())]
+}
+
+priv fn push_sector(mut out: Vec<u32>, s: [u8]) {
+    for i in 0..s.len() / 4 { out.push(le32(s, i * 4)) }
+}
+
+priv fn open_compound(data: [u8]) -> Compound fails { docling.Error } {
+    let bad = docling.Error.Malformed { what: "the structure of this Outlook message" }
+    if data.len() < 1536 { fail bad }
+    let shift = le16(data, 30)
+    if (shift != 9 && shift != 12) || le16(data, 32) != 6 { fail bad }
+    let size: u64 = if shift == 9 { 512 } else { 4096 }
+    let count = (data.len() + size - 1) / size - 1
+    let c = Compound { sector: size, cutoff: le32(data, 56).to_u64(), fat: [], minifat: [], small: std.bytes.Bytes.new(), entries: [], placed: [] }
+
+    // The list of the sectors with the FAT: 109 in the header, the rest in sectors of their own.
+    let lists: Vec<u32> = []
+    push_sector(mut lists, data[76..512])
+    let more = le32(data, 68)
+    let steps: u64 = 0
+    while more < count.to_u32() && steps < le32(data, 72).to_u64() && steps < count {
+        let s = sector_at(data, size, more)
+        if s.len() != size { fail bad }
+        push_sector(mut lists, s[..size - 4])
+        more = le32(s, size - 4)
+        steps += 1
+    }
+    for n in lists.view_of() {
+        if n >= END || c.fat.len() >= count { break }
+        let s = sector_at(data, size, n)
+        if s.len() != size { fail bad }
+        push_sector(mut c.fat, s)
+    }
+    c.fat.truncate(std.num.min(c.fat.len(), count))
+
+    let directory = c.chain(data, le32(data, 48), std.u64.MAX, false)?
+    let d = directory.view_of()
+    for i in 0..d.len() / 128 {
+        let e = d[i * 128..i * 128 + 128]
+        let used = std.num.min(le16(e, 64).to_u64(), 64)
+        let name = docling.html.decode_charset(e[0..used - std.num.min(used, 2)], "utf-16-le", true) ?? std.bytes.Bytes.new()
+        let long = if size == 512 { 0u64 } else { le32(e, 124).to_u64() << 32 }
+        c.entries.push(Entry { name, kind: e[66], left: le32(e, 68), right: le32(e, 72), child: le32(e, 76), start: le32(e, 116), size: le32(e, 120).to_u64() + long })
+    }
+    if c.entries.len() == 0 { fail bad }
+    c.placed = Vec.filled<bool>(c.entries.len(), false)
+    let table = c.chain(data, le32(data, 60), le32(data, 64).to_u64() * size, false)?
+    push_sector(mut c.minifat, table.view_of())
+    c.small = c.chain(data, c.entries[0].start, c.entries[0].size, false)?
+    c
+}
+
+/// Follow a chain of sectors and return at most `size` bytes.
+///
+/// A chain that ends early, leaves the table or runs in a circle is not an error: python-oxmsg opens files with
+/// olefile's default level, which only logs such defects and takes what there is, or goes around until it has `size` bytes.
+pub fn Compound.chain(mut c: Compound, data: [u8], start: u32, size: u64, small: bool) -> std.bytes.Bytes fails { docling.Error } {
+    let out = std.bytes.Bytes.new()
+    let n = start
+    let step: u64 = if small { 64 } else { c.sector }
+    let most = if small { c.minifat.len() } else { c.fat.len() }
+    for _ in 0..most {
+        if out.len() >= size || n.to_u64() >= most { break }
+        if small {
+            let from = std.num.min(n.to_u64() * 64, c.small.len())
+            out.push_bytes(c.small.view_range(from, std.num.min(from + 64, c.small.len())))
+            n = c.minifat[n.to_u64()]
+        } else {
+            out.push_bytes(sector_at(data, step, n))
+            n = c.fat[n.to_u64()]
+        }
+        c.read += step
+        if c.read > MAX_READ { fail docling.Error.TooLarge { what: "this Outlook message" } }
+    }
+    out.truncate(std.num.min(out.len(), size))
+    out
+}
+
+pub fn Compound.stream(mut c: Compound, data: [u8], entry: u32) -> std.bytes.Bytes fails { docling.Error } {
+    let e = entry.to_u64()
+    let size = c.entries[e].size
+    c.chain(data, c.entries[e].start, size, size < c.cutoff)?
+}
+
+/// The entries of a storage, sorted by name. Ask once for each storage.
+pub fn Compound.kids(mut c: Compound, storage: u32) -> Vec<u32> {
+    let out: Vec<u32> = []
+    let open: Vec<u32> = [c.entries[storage.to_u64()].child]
+    while open.len() > 0 {
+        let id = open[open.len() - 1]
+        open.truncate(open.len() - 1)
+        if id.to_u64() >= c.entries.len() || c.placed[id.to_u64()] { continue }
+        c.placed[id.to_u64()] = true
+        out.push(id)
+        open.push(c.entries[id.to_u64()].left)
+        open.push(c.entries[id.to_u64()].right)
+    }
+    out.sort_by { a, b => std.bytes.cmp(c.entries[a.to_u64()].name.view_of(), c.entries[b.to_u64()].name.view_of()) }
+    out
+}

@@ -1,0 +1,136 @@
+// SPDX-FileCopyrightText: The Docling Contributors
+// SPDX-License-Identifier: MIT
+namespace docling.pptx
+
+priv fn with_text(box: docling.doc.Prov, text: [u8]) -> docling.doc.Prov {
+    let prov = box
+    prov.to = docling.text.count_chars(text).to_u32()
+    prov
+}
+
+priv fn inline_group(mut d: docling.doc.Doc, parent: u32, layer: docling.doc.Layer) -> u32 {
+    let group = d.group(.Inline, "group", parent)
+    d.set_layer(group, layer)
+    group
+}
+
+priv fn fragments(mut d: docling.doc.Doc, parent: u32, layer: docling.doc.Layer, box: docling.doc.Prov,
+    p: Paragraph, rels: docling.office.Rels, math_only: bool) fails { docling.Error } {
+    for run in p.runs {
+        if math_only && !run.math { continue }
+        let text = p.text.view_range(run.start, run.end)
+        let id = d.text(if run.math { .Formula } else { .Text }, text, parent)
+        d.set_layer(id, layer)
+        d.add_prov(id, with_text(box, text))
+        if run.fmt != 0 { d.set_fmt(id, run.fmt) }
+        hyperlink(mut d, id, rels, run.link)
+        if d.pool.len() > 268435456 || d.nodes.len() > 1000000 { fail .TooLarge { what: "PowerPoint text runs" } }
+    }
+}
+
+priv fn shared_link(p: Paragraph) -> u32 {
+    let first = true
+    let result = NONE
+    for r in p.runs {
+        if docling.text.strip(p.text.view_range(r.start, r.end)).len() == 0 { continue }
+        if !first && r.link != result { return NONE }
+        result = r.link
+        first = false
+    }
+    result
+}
+
+priv fn emit(mut d: docling.doc.Doc, parent: u32, box: docling.doc.Prov, p: Paragraph, rels: docling.office.Rels,
+    title: bool, layer: docling.doc.Layer, mut lists: Vec<OpenList>, m: Marker, level: u32, start: u32) fails { docling.Error } {
+    if m.kind == .Bullet || m.kind == .Number {
+        while lists.len() > 1 && lists[lists.len()-1].level > level { lists.truncate(lists.len()-1) }
+        if p.text.is_empty() { return }
+        if p.runs.len() <= 1 && !p.equations {
+            let r = if p.runs.len() == 0 { Run {} } else { p.runs[0] }
+            let text = p.text.view_range(r.start, r.end)
+            let item = list_item(mut d, mut lists, parent, layer, m, level, start, text)?
+            d.add_prov(item, with_text(box, text))
+            if r.fmt != 0 { d.set_fmt(item, r.fmt) }
+            hyperlink(mut d, item, rels, r.link)
+        } else {
+            let item = list_item(mut d, mut lists, parent, layer, m, level, start, "")?
+            d.add_prov(item, box)
+            let group = inline_group(mut d, item, layer)
+            fragments(mut d, group, layer, box, p, rels, false)?
+        }
+        return
+    }
+    lists.clear()
+    let outer = parent
+    if p.equations {
+        if p.plain && title {
+            outer = d.text(.Title, "", parent)
+            d.add_prov(outer, with_text(box, p.text))
+        }
+        if p.plain { outer = inline_group(mut d, outer, layer) }
+        fragments(mut d, outer, layer, box, p, rels, !p.plain)?
+    } else if title {
+        let id = d.text(.Title, p.text, parent)
+        d.set_layer(id, layer)
+        d.add_prov(id, with_text(box, p.text))
+        hyperlink(mut d, id, rels, shared_link(p))
+    } else {
+        if p.runs.len() > 1 { outer = inline_group(mut d, parent, layer) }
+        fragments(mut d, outer, layer, box, p, rels, false)?
+    }
+}
+
+priv fn has_content(x: docling.office.Part, body: u32) -> bool {
+    let t = x.names.find("a:t")
+    let math = x.names.find("m:oMath")
+    for n in (body+1).to_u64()..x.tree.end(body).to_u64() {
+        let id = n.to_u32()
+        let tag = x.tree.name(id)
+        if math != 0 && tag == math { return true }
+        if t != 0 && tag == t && docling.text.strip(x.text(id)).len() != 0 { return true }
+    }
+    false
+}
+
+priv fn text_shape(mut d: docling.doc.Doc, x: docling.office.Part, rels: docling.office.Rels, layout: Layout, s: Shape,
+    context: Slide, box: docling.doc.Prov) fails { docling.Error } {
+    let parent = context.parent
+    let body = x.child(s.id, "p:txBody")
+    if body == NONE { return }
+    let kind = x.attr(s.ph, "type")
+    let title = std.bytes.eq(kind, "title") || std.bytes.eq(kind, "ctrTitle")
+    let furniture = std.bytes.eq(kind, "dt") || std.bytes.eq(kind, "ftr") || std.bytes.eq(kind, "sldNum")
+    let layer: docling.doc.Layer = if furniture { .Furniture } else { .Body }
+    let first = d.nodes.len()
+    let lists: Vec<OpenList> = []
+    let p = Paragraph { text: std.bytes.Bytes.new() }
+    let paragraph = x.child(body, "a:p")
+    if !has_content(x, body) { return }
+    while paragraph != NONE {
+        p.text.clear()
+        p.runs.clear()
+        p.plain = false
+        p.equations = false
+        collect(mut p, x, rels, context.math, paragraph, 0)?
+        trim_runs(mut p)
+        let pr = x.child(paragraph, "a:pPr")
+        let level = x.number(pr, "lvl", 0)
+        let m = resolve_marker(x, s, layout, body, pr, level)
+        let start = x.number(x.child(pr, "a:buAutoNum"), "startAt", 1)
+        emit(mut d, parent, box, p, rels, title, layer, mut lists, m, level, start)?
+        if d.pool.len() > 268435456 || d.nodes.len() > 1000000 { fail .TooLarge { what: "PowerPoint text" } }
+        paragraph = x.same(paragraph)
+    }
+    let shape_link = link(x, x.child(x.first(s.id), "p:cNvPr"), rels)
+    if shape_link != NONE {
+        let href = docling.doc.NO_SPAN
+        for i in first..d.nodes.len() {
+            if d.nodes[i].kind == docling.doc.Kind.Text && !d.nodes[i].href.is_some() {
+                if !href.is_some() {
+                    hyperlink(mut d, i.to_u32(), rels, shape_link)
+                    href = d.nodes[i].href
+                } else { d.nodes[i].href = href }
+            }
+        }
+    }
+}

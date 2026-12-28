@@ -1,0 +1,160 @@
+// SPDX-FileCopyrightText: The Docling Contributors
+// SPDX-FileCopyrightText: 2010-2024 openpyxl
+// SPDX-License-Identifier: MIT
+namespace docling.xlsx
+
+/// Chart references use the cached value, not the displayed amount.
+@derive(Copy)
+priv struct Value {
+    priv text: docling.doc.Span = docling.doc.NO_SPAN
+    priv raw: docling.doc.Span = docling.doc.NO_SPAN
+}
+
+priv fn plain(text: docling.doc.Span) -> Value { Value { text, raw: text } }
+
+priv fn span(pool: std.bytes.Bytes, off: u64) -> docling.doc.Span {
+    docling.doc.Span { off: off.to_u32(), len: (pool.len() - off).to_u32() }
+}
+
+priv fn bad() -> docling.Error { .Malformed { what: "invalid XLSX worksheet" } }
+
+@inline
+priv fn unsigned(s: [u8]) -> u32 fails { docling.Error } {
+    if s.len() == 0 || s.len() > 10 { fail bad() }
+    let n: u64 = 0
+    for c in s {
+        if c < '0' || c > '9' { fail bad() }
+        n = n * 10 + (c - '0').to_u64()
+    }
+    if n > 0xffff_ffff { fail bad() }
+    n.to_u32()
+}
+
+priv fn iso_calendar(s: [u8]) -> Calendar fails { docling.Error } {
+    let dt = Calendar { time_only: true }
+    let i: u64 = 0
+    if s.len() >= 10 && s[4] == '-' && s[7] == '-' {
+        let day = std.time.parse_date(as_text(s[..10])) catch { std.Malformed { .. } => { fail bad() } }
+        if day.year < 1 { fail bad() }
+        dt.year = day.year.to_u64()
+        dt.month = day.month.to_u64()
+        dt.day = day.day.to_u64()
+        dt.weekday = std.i64.rem_floor(std.time.days_from_civil(day) + 3, 7).to_u64()
+        dt.time_only = false
+        i = 10
+        if i == s.len() || s[i] == 'Z' {
+            dt.date_only = true
+            return dt
+        }
+    }
+    if i < s.len() && s[i] == 'T' { i += 1 }
+    if i + 5 > s.len() || s[i+2] != ':' { fail bad() }
+    let h = unsigned(s[i..i+2])?
+    let m = unsigned(s[i+3..i+5])?
+    if h > 23 || m > 59 { fail bad() }
+    dt.ms = h.to_u64() * 3600000 + m.to_u64() * 60000
+    i += 5
+    if i + 3 <= s.len() && s[i] == ':' {
+        let second = unsigned(s[i+1..i+3])?
+        if second > 59 { fail bad() }
+        dt.ms += second.to_u64() * 1000
+        i += 3
+        if i < s.len() && s[i] == '.' {
+            i += 1
+            let scale: u64 = 100
+            while i < s.len() && scale != 0 && digit(s[i]) {
+                dt.ms += (s[i] - '0').to_u64() * scale
+                scale /= 10
+                i += 1
+            }
+        }
+    }
+    dt
+}
+
+priv fn calendar_value(mut doc: docling.doc.Doc, dt: Calendar, fmt: Style) -> Value {
+    let start = doc.pool.len()
+    date_text(mut doc.pool, dt, fmt.format)
+    let text = span(doc.pool, start)
+    let off = doc.pool.len()
+    iso(mut doc.pool, dt, dt.ms == 0)
+    if !dt.time_only && !dt.date_only && dt.ms != 0 {
+        let separator = doc.pool.slice_mut(off+10, off+11)
+        separator[0] = 'T'
+        doc.pool.truncate(off + 19)
+    }
+    Value { text, raw: span(doc.pool, off) }
+}
+
+priv fn number(mut doc: docling.doc.Doc, s: [u8], fmt: Style, mac: bool) -> Value fails { docling.Error } {
+    if s.len() == 0 || s.len() > 4300 { fail bad() }
+    let float = s.find_byte3(0, s.len(), '.', 'e', 'E') < s.len()
+    // An integer without a plus sign, leading zeros or the minus of -0, like Python's.
+    let whole = ""
+    if !fmt.date && !float {
+        let i: u64 = 0
+        let negative = s[0] == '-'
+        if negative || s[0] == '+' { i += 1 }
+        if i == s.len() { fail bad() }
+        while i + 1 < s.len() && s[i] == '0' { i += 1 }
+        for c in s[i..] { if !digit(c) { fail bad() } }
+        if negative && s[i] != '0' { whole.push("-") }
+        for c in s[i..] { whole.push_byte(c) }
+        if fmt.sections.is_empty() { return plain(doc.put(whole)) }
+    }
+    let value = std.num.parse_f64_bytes(s) catch { std.Malformed { .. } => { fail bad() } }
+    if whole == "0" { value = 0.0 }
+    if !std.f64.is_finite(value) { return plain(doc.put("#VALUE!")) }
+    if fmt.elapsed {
+        if value <= -1000000000.0 || value >= 1000000000.0 { return plain(doc.put("#VALUE!")) }
+        let ms = std.f64.round_ties_even(value * 86400000.0).to_i64()
+        let start = doc.pool.len()
+        elapsed_text(mut doc.pool, ms, fmt.format)
+        let text = span(doc.pool, start)
+        let off = doc.pool.len()
+        elapsed_text(mut doc.pool, ms, "")
+        return Value { text, raw: span(doc.pool, off) }
+    }
+    if fmt.date {
+        let .Some(dt) = serial(value, mac) else { return plain(doc.put("#VALUE!")) }
+        return calendar_value(mut doc, dt, fmt)
+    }
+    let raw = ""
+    if float {
+        std.text.push_f64_shortest(mut raw, value)
+        if (try raw.find("e")) is .Ok(e) {
+            let expo = std.num.parse_i64(raw[e+1..]) ?? 0
+            let sign = if expo < 0 { "-" } else { "+" }
+            let exp = if expo < 0 { -expo } else { expo }
+            let pad = if exp < 10 { "0" } else { "" }
+            let base = raw[..e].clone()
+            raw = base
+            raw.push("e$sign$pad$exp")
+        }
+    }
+    let input: [u8] = if float { raw } else { whole }
+    let cached = doc.put(input)
+    if fmt.sections.is_empty() { return plain(cached) }
+    let start = doc.pool.len()
+    formatted(mut doc.pool, input, value, fmt)
+    Value { text: span(doc.pool, start), raw: cached }
+}
+
+priv fn cell_value(mut doc: docling.doc.Doc, s: [u8], kind: u8, style_id: u32, styles: [Style],
+    shared: [docling.doc.Span], mac: bool) -> Value fails { docling.Error } {
+    if kind == 'i' { return plain(doc.put(s)) }
+    if s.len() == 0 { return Value {} }
+    if kind == 's' {
+        let at = unsigned(s.trim_ascii())?.to_u64()
+        if at >= shared.len() { fail bad() }
+        return plain(shared[at])
+    }
+    if kind == 'b' {
+        let yes = unsigned(s.trim_ascii())? != 0
+        return plain(doc.put(if yes { "True" } else { "False" }))
+    }
+    if kind != 'n' && kind != 'd' { return plain(doc.put(s)) }
+    if style_id.to_u64() >= styles.len() { fail bad() }
+    if kind == 'd' { return calendar_value(mut doc, iso_calendar(s)?, styles[style_id.to_u64()]) }
+    number(mut doc, s.trim_ascii(), styles[style_id.to_u64()], mac)?
+}

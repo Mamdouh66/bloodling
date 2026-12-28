@@ -1,0 +1,121 @@
+/// Format detection and the entry point that every caller uses.
+namespace docling
+
+@derive(Copy, Eq, Show)
+pub enum Format {
+    Docx
+    Pptx
+    Xlsx
+    Html
+    Md
+    Csv
+    Asciidoc
+    Webvtt
+    Epub
+    Jats
+    Uspto
+    Odf
+    Latex
+    Email
+    Calendar
+    Json
+    Boxnote
+    Ebcdic
+    Mhtml
+    Unknown
+}
+
+/// The format with a command line name.
+pub fn Format.from_name(s: str) -> Format {
+    match s {
+        "docx" => .Docx,
+        "pptx" => .Pptx,
+        "xlsx" => .Xlsx,
+        "html" => .Html,
+        "md" => .Md,
+        "csv" => .Csv,
+        "asciidoc" => .Asciidoc,
+        "vtt" | "webvtt" => .Webvtt,
+        "epub" => .Epub,
+        "xml_jats" | "jats" => .Jats,
+        "xml_uspto" | "uspto" => .Uspto,
+        "odf" | "odt" | "ods" | "odp" => .Odf,
+        "latex" => .Latex,
+        "email" | "eml" | "msg" => .Email,
+        "calendar" | "ics" | "ical" | "ifb" | "icalendar" => .Calendar,
+        "json_docling" | "json" => .Json,
+        "boxnote" => .Boxnote,
+        "ebcdic" | "ebc" => .Ebcdic,
+        "mhtml" | "mht" => .Mhtml,
+        _ => .Unknown,
+    }
+}
+
+/// Convert a document. `path` gives the file name and the folder; the file is not read again.
+pub fn convert(data: [u8], path: str, format: Format) -> docling.doc.Doc fails { Error } {
+    let info = Info { filename: file_name(path).to_owned(), dir: std.path.parent(path) ?? "" }
+    let d = match format {
+        .Docx => docling.docx.convert(data, info)?,
+        .Html => docling.html.convert(data, info)?,
+        .Md => docling.md.convert(data, info)?,
+        .Epub => docling.epub.convert(data, info)?,
+        .Pptx => docling.pptx.convert(data, info)?,
+        .Xlsx => docling.xlsx.convert(data, info)?,
+        .Csv => docling.csv.convert(data, info)?,
+        .Latex => docling.latex.convert(data, info)?,
+        .Webvtt => docling.webvtt.convert(data, info)?,
+        .Asciidoc => docling.asciidoc.convert(data, info)?,
+        .Jats => docling.jats.convert(data, info)?,
+        .Uspto => docling.uspto.convert(data, info)?,
+        .Odf => docling.odf.convert(data, info)?,
+        .Email => docling.email.convert(data, info)?,
+        .Calendar => docling.calendar.convert(data, info)?,
+        .Json => docling.json.convert(data, info)?,
+        .Boxnote => docling.boxnote.convert(data, info)?,
+        .Ebcdic => docling.ebcdic.convert(data, info)?,
+        .Mhtml => docling.mhtml.convert(data, info)?,
+        _ => fail Error.Unsupported { what: "this format" },
+    }
+    if !(format is .Json) && d.origin is .Some(o) && o.hash == 0 { d.set_hash(hash_of(data)) }
+    check_size(d)?
+    d
+}
+
+/// docling-core refuses every table of more than a million positions. Tables that are full of cells may be larger
+/// here, but a few spanning cells must not ask for billions of positions. Text past 4 GiB has no place in a `Span`.
+fn check_size(d: docling.doc.Doc) fails { Error } {
+    for t in d.tables {
+        if t.rows.to_u64() * t.cols.to_u64() > t.count.to_u64() + docling.doc.MAX_GRID {
+            fail Error.TooLarge { what: "table grid" }
+        }
+    }
+    if d.pool.len() > 0xffff_ffff { fail Error.TooLarge { what: "text of the document" } }
+}
+
+/// The hash of a file in the JSON export: the low 64 bits of its SHA-256.
+pub fn hash_of(data: [u8]) -> u64 {
+    let digest = std.crypto.sha256(data)
+    let hash: u64 = 0
+    for i in 24u64..32u64 { hash = (hash << 8) | digest[i].to_u64() }
+    hash
+}
+
+/// The part of a path after the last slash.
+pub fn file_name(path: str) -> view str {
+    let b: [u8] = path
+    let i = b.len()
+    while i > 0 && b[i - 1] != '/' { i -= 1 }
+    path[i..]
+}
+
+/// Convert a file with access to local dependencies. The in-memory entry
+/// point above never opens the input folder.
+pub fn convert_path(data: [u8], path: str, format: Format, renderer: str) -> docling.doc.Doc
+    needs { std.sys.Fs, std.os.Libc, std.sys.Process } fails { Error } {
+    if format != .Latex { return convert(data,path,format)? }
+    let info = Info { filename: file_name(path).to_owned(), dir: std.path.parent(path) ?? "." }
+    let files = docling.latex.resources(data,if info.dir.is_empty() { "." } else { info.dir },renderer)?
+    let d = docling.latex.convert_with(data,info,docling.latex.Options { resources: files })?
+    check_size(d)?
+    d
+}

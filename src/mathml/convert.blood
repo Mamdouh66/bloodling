@@ -1,0 +1,667 @@
+/// Syntax tree to MathML elements: a port of latex2mathml's converter.
+namespace docling.mathml
+
+const TAGS: [str; 23] = ["math", "mrow", "mi", "mn", "mo", "mtext", "mspace", "mstyle", "mfrac", "msub", "msup", "msubsup",
+    "munder", "mover", "munderover", "msqrt", "mroot", "mtable", "mtr", "mtd", "mpadded", "mphantom", "menclose"]
+priv const MATH: u8 = 0
+priv const MROW: u8 = 1
+priv const MI: u8 = 2
+priv const MN: u8 = 3
+priv const MO: u8 = 4
+priv const MTEXT: u8 = 5
+priv const MSPACE: u8 = 6
+priv const MSTYLE: u8 = 7
+priv const MUNDER: u8 = 12
+priv const MOVER: u8 = 13
+priv const MUNDEROVER: u8 = 14
+priv const MTR: u8 = 18
+priv const MTD: u8 = 19
+priv const MPADDED: u8 = 20
+priv const MPHANTOM: u8 = 21
+
+/// Columns of `FONTS`.
+priv const IN_MI: u64 = 0
+priv const IN_MN: u64 = 1
+priv const IN_MO: u64 = 2
+priv const IN_MTEXT: u64 = 3
+priv const IN_FENCE: u64 = 4
+
+priv const SPACE_REFERENCE: str = "&#x000A0;"
+
+@derive(Copy)
+struct Element { tag: u8, text: Text = Text {}, attrs: u32 = NIL, first: u32 = NIL, last: u32 = NIL, next: u32 = NIL }
+
+@derive(Copy)
+struct Attribute { name: Text, value: Text, next: u32 = NIL }
+
+struct Math {
+    t: Tree
+    elements: Vec<Element>
+    attrs: Vec<Attribute>
+    equations: u64
+    nest: u32
+}
+
+fn Math.get(m: Math, x: Text) -> [u8] { m.t.get(x) }
+
+fn convert(latex: [u8], inline: bool) -> Math fails { Fault } {
+    let m = Math { t: Tree.new(), elements: [], attrs: [], equations: 0, nest: 0 }
+    m.elements.push(Element { tag: MATH })
+    m.set(0, "xmlns", "http://www.w3.org/1998/Math/MathML")
+    m.set(0, "display", if inline { "inline" } else { "block" })
+    let row = m.add(0, MROW)
+    let input = m.t.lex(latex)
+    m.t.input = input
+    let nodes = m.t.walk(Stop {}, 0, !inline, 0)?
+    m.group(nodes, row, 0)?
+    m
+}
+
+priv fn Math.add(mut m: Math, parent: u32, tag: u8) -> u32 {
+    let id = m.elements.len().to_u32()
+    m.elements.push(Element { tag })
+    let p = parent.to_u64()
+    let last = m.elements[p].last
+    if last == NIL { m.elements[p].first = id } else { m.elements[last.to_u64()].next = id }
+    m.elements[p].last = id
+    id
+}
+
+/// Set an attribute. It keeps its place if it is there already.
+priv fn Math.set(mut m: Math, id: u32, name: [u8], value: [u8]) {
+    let v = Text { at: m.t.pool.len().to_u32(), len: value.len().to_u32() }
+    for c in value { m.t.pool.push_byte(if c == 0 { '|' } else { c }) }
+    let at = m.elements[id.to_u64()].attrs
+    let last = NIL
+    while at != NIL {
+        if std.bytes.eq(m.t.get(m.attrs[at.to_u64()].name), name) {
+            m.attrs[at.to_u64()].value = v
+            return
+        }
+        last = at
+        at = m.attrs[at.to_u64()].next
+    }
+    let new = m.attrs.len().to_u32()
+    m.attrs.push(Attribute { name: m.t.put(name), value: v })
+    if last == NIL { m.elements[id.to_u64()].attrs = new } else { m.attrs[last.to_u64()].next = new }
+}
+
+/// Set attributes from `name=value|name=value`.
+priv fn Math.set_all(mut m: Math, id: u32, list: [u8]) {
+    let i: u64 = 0
+    while i < list.len() {
+        let end = std.bytes.find_byte(list, i, list.len(), '|')
+        let eq = std.bytes.find_byte(list, i, end, '=')
+        if eq < end { m.set(id, list[i..eq], list[eq + 1..end]) }
+        i = end + 1
+    }
+}
+
+priv fn Math.set_text(mut m: Math, id: u32, s: [u8]) {
+    let x = m.t.put(s)
+    m.elements[id.to_u64()].text = x
+}
+
+/// An element with a text and attributes.
+priv fn Math.leaf(mut m: Math, parent: u32, tag: u8, attrs: str, text: str) -> u32 {
+    let id = m.add(parent, tag)
+    m.set_all(id, attrs)
+    if text.len() > 0 { m.set_text(id, text) }
+    id
+}
+
+priv fn tag_of(name: str) -> u8 {
+    for i in 0..TAGS.len() { if std.bytes.eq(TAGS[i], name) { return i.to_u8() } }
+    MROW
+}
+
+/// The attributes of a node as a copy, which outlives changes to the pool.
+priv fn Math.node_attrs(m: Math, id: u32) -> Vec<u8> { m.t.get(m.t.nodes[id.to_u64()].attrs).to_vec() }
+
+priv fn Math.set_font(mut m: Math, id: u32, column: u64, font: u8) {
+    let v = FONTS[font.to_u64()][column]
+    if v.len() > 0 { m.set(id, "mathvariant", v) }
+}
+
+/// `&#x0222B;` for a name, or `None` in it if the name is not known: upstream formats a missing value.
+priv fn Math.reference(m: Math, name: [u8]) -> str {
+    let c = symbol(name)
+    if c == 0 { return "&#xNone;" }
+    let b = std.bytes.Bytes.new()
+    push_code(mut b, c)
+    b.into_str() ?? ""
+}
+
+priv fn Math.group(mut m: Math, nodes: [u32], parent: u32, font_in: u8) fails { Fault } {
+    if m.nest >= MAX_NEST { fail Fault.Bad }
+    m.nest += 1
+    let font = font_in
+    for i in 0..nodes.len() {
+        let id = nodes[i]
+        let n = m.t.nodes[id.to_u64()]
+        let f = flags(n.token.cmd)
+        let word = m.t.word(n.token).to_vec()
+        if f & SIZE != 0 {
+            // The rest of the list is inside.
+            let whole = m.t.parent(n.token, nodes[i + 1..])
+            m.command(whole, parent, font)?
+            break
+        }
+        if n.token.cmd == C_UNICODE {
+            let out = std.bytes.Bytes.new()
+            out.push_str("&#x")
+            let code = std.bytes.Bytes.new()
+            if n.count > 0 {
+                let a = m.t.kid(id, 0)
+                if m.t.nodes[a.to_u64()].count > 0 {
+                    for x in m.t.children(a) { code.push_bytes(m.t.word(m.t.nodes[x.to_u64()].token)) }
+                } else {
+                    code.push_bytes(m.t.word(m.t.nodes[a.to_u64()].token))
+                }
+            }
+            let k: u64 = 0
+            while k < code.len() && code.byte(k) == 'x' { k += 1 }
+            out.push_bytes(code.view_range(k, code.len()))
+            out.push_byte(';')
+            let e = m.add(parent, MI)
+            m.set_text(e, out)
+        } else if n.token.cmd == C_RULE {
+            let e = m.add(parent, MSPACE)
+            m.set(e, "mathbackground", "black")
+            m.set_all(e, m.node_attrs(id))
+        } else if f & CONVERT != 0 {
+            m.command(id, parent, font)?
+        } else if f & LOCAL_FONT != 0 && n.first != NIL {
+            m.group(m.t.children(id), parent, COMMANDS[n.token.cmd.to_u64()].font)?
+        } else if n.first != NIL && word.view_of().starts_with("\\math") {
+            m.group(m.t.children(id), parent, font)?
+        } else if f & GLOBAL_FONT != 0 {
+            let c = COMMANDS[n.token.cmd.to_u64()]
+            font = if f & LOCAL_FONT != 0 { (std.text.parse_u64(c.mark) ?? 0).to_u8() } else { c.font }
+        } else if n.first == NIL {
+            m.symbol(id, parent, font)
+        } else {
+            let row = m.add(parent, MROW)
+            m.set_all(row, m.node_attrs(id))
+            m.group(m.t.children(id), row, font)?
+        }
+    }
+    m.nest -= 1
+}
+
+priv fn Math.command(mut m: Math, id: u32, parent_in: u32, font: u8) fails { Fault } {
+    let n = m.t.nodes[id.to_u64()]
+    let cmd = n.token.cmd
+    let c = COMMANDS[cmd.to_u64()]
+    let f = c.flags
+    let parent = parent_in
+    if cmd == C_SUBSTACK || cmd == C_SMALLMATRIX {
+        parent = m.leaf(parent, MSTYLE, "scriptlevel=1", "")
+    } else if cmd == C_CASES {
+        parent = m.add(parent, MROW)
+        let _ = m.leaf(parent, MO, "stretchy=true|fence=true|form=prefix", m.reference("\\{"))
+    } else if cmd == C_DBINOM || cmd == C_DFRAC {
+        parent = m.leaf(parent, MSTYLE, "displaystyle=true|scriptlevel=0", "")
+    } else if cmd == C_HPHANTOM {
+        parent = m.leaf(parent, MPADDED, "height=0|depth=0", "")
+    } else if cmd == C_VPHANTOM {
+        parent = m.leaf(parent, MPADDED, "width=0", "")
+    } else if cmd == C_TBINOM || cmd == C_HBOX || cmd == C_MBOX || cmd == C_TFRAC {
+        parent = m.leaf(parent, MSTYLE, "displaystyle=false|scriptlevel=0", "")
+    } else if cmd == C_MOD || cmd == C_PMOD || cmd == C_POD {
+        let _ = m.leaf(parent, MSPACE, "width=1em", "")
+    }
+    if cmd == C_LEFT { parent = m.add(parent, MROW) }
+    m.delimiter(id, parent, true)?
+    let (alignment, lines) = columns(m.t.get(n.alignment))
+    let tag = tag_of(c.tag)
+    if cmd == C_SUBSUP && n.count > 0 && m.t.cmd(m.t.kid(id, 0)) == C_GCD {
+        tag = MUNDEROVER
+    } else if cmd == C_SUPERSCRIPT && (n.modifier == C_LIMITS || n.modifier == C_OVERBRACE) {
+        tag = MOVER
+    } else if cmd == C_SUBSCRIPT && (n.modifier == C_LIMITS || n.modifier == C_UNDERBRACE) {
+        tag = MUNDER
+    } else if cmd == C_SUBSUP && (n.modifier == C_LIMITS || n.modifier == C_OVERBRACE || n.modifier == C_UNDERBRACE) {
+        tag = MUNDEROVER
+    } else if f & ARROW != 0 && n.count == 2 {
+        tag = MUNDEROVER
+    }
+    let attrs = std.bytes.Bytes.new()
+    attrs.push_str(c.attrs)
+    if cmd != C_SKEW && n.attrs.len > 0 {
+        attrs.push_byte('|')
+        attrs.push_bytes(m.node_attrs(id))
+    }
+    if lines.len() > 0 {
+        attrs.push_str("|columnlines=")
+        attrs.push_bytes(lines)
+    }
+    let e = m.add(parent, tag)
+    m.set_all(e, attrs)
+    if f & LIMIT_NAME != 0 {
+        m.set_text(e, c.name[1..])
+    } else if cmd == C_MOD || cmd == C_PMOD {
+        m.set_text(e, "mod")
+        let _ = m.leaf(parent, MSPACE, "width=0.333em", "")
+    } else if cmd == C_POD {
+    } else if cmd == C_BMOD {
+        m.set_text(e, "mod")
+    } else if f & ARROW != 0 {
+        let style = m.leaf(e, MSTYLE, "scriptlevel=0", "")
+        let _ = m.leaf(style, MO, "", c.mark)
+    } else if cmd == C_BRA || cmd == C_BRAKET {
+        let _ = m.leaf(e, MO, "stretchy=false", "&#x27E8;")
+    } else if cmd == C_KET {
+        let _ = m.leaf(e, MO, "", "&#x2223;")
+    } else if n.text.is_some() {
+        let text = m.t.get(n.text).to_vec()
+        if cmd == C_MIDDLE {
+            m.set_text(e, m.reference(text))
+        } else if cmd == C_HBOX {
+            m.box(e, parent, tag, attrs, text, font)?
+        } else {
+            if cmd == C_FBOX || cmd == C_LLAP || cmd == C_RLAP || cmd == C_CLAP || cmd == C_COLORBOX || cmd == C_FCOLORBOX { e = m.add(e, MTEXT) }
+            let out = std.bytes.Bytes.new()
+            if cmd == C_TAG { out.push_byte('(') }
+            if cmd == C_TAG || cmd == C_TAGSTAR { out.push_bytes(text) } else { push_spaced(mut out, text) }
+            if cmd == C_TAG { out.push_byte(')') }
+            m.set_text(e, out)
+            m.set_font(e, IN_MTEXT, font)
+        }
+    } else if n.delimiter.is_some() && cmd != C_FRAC && cmd != C_GENFRAC {
+        let d = m.t.get(n.delimiter).to_vec()
+        if !std.bytes.eq(d, ".") {
+            if symbol(d) == 0 { m.set_text(e, d) } else { m.set_text(e, m.reference(d)) }
+        }
+    }
+    if n.first != NIL {
+        let inside = if cmd == C_LEFT || cmd == C_MOD || cmd == C_PMOD || cmd == C_POD { parent } else { e }
+        let kids = m.t.children(id)
+        if f & MATRIX != 0 {
+            let align: [u8] = alignment
+            let left: [u8] = "l"
+            let right_left: [u8] = "rl"
+            if cmd == C_CASES { align = left } else if cmd == C_SPLIT || cmd == C_ALIGN || cmd == C_ALIGNSTAR { align = right_left }
+            m.matrix(kids, inside, cmd, align)?
+        } else if cmd == C_CFRAC {
+            for x in kids {
+                let p = m.leaf(inside, MSTYLE, "displaystyle=false|scriptlevel=0", "")
+                m.group([x], p, font)?
+            }
+        } else if cmd == C_SIDESET {
+            m.group([kids[0]], inside, font)?
+            let fill = m.leaf(inside, MSTYLE, "scriptlevel=0", "")
+            let _ = m.leaf(fill, MSPACE, "width=-0.167em", "")
+            m.group([kids[1]], inside, font)?
+        } else if cmd == C_SKEW {
+            let child = m.t.nodes[kids[0].to_u64()]
+            if child.first == NIL { fail Fault.Bad }
+            let kern_token = m.t.known(C_MKERN)
+            let kern = m.t.add(Node { token: kern_token, attrs: n.attrs })
+            let all = m.t.children(kids[0])
+            all.push(kern)
+            let inner = m.t.braces(all)
+            let new = m.t.parent(child.token, [inner])
+            m.group([new], inside, font)?
+        } else if f & ARROW != 0 {
+            for x in kids {
+                let p = m.leaf(inside, MPADDED, "width=+0.833em|lspace=0.556em|voffset=-.2em|height=-.2em", "")
+                m.group([x], p, font)?
+                let _ = m.leaf(p, MSPACE, "depth=.25em", "")
+            }
+        } else {
+            m.group(kids, inside, font)?
+        }
+    }
+    if f & DIACRITIC != 0 { let _ = m.leaf(e, MO, c.mark_attrs, c.mark) }
+    if cmd == C_BRA { let _ = m.leaf(e, MO, "", "&#x2223;") }
+    if cmd == C_KET || cmd == C_BRAKET { let _ = m.leaf(e, MO, "stretchy=false", "&#x27E9;") }
+    m.delimiter(id, parent, false)?
+}
+
+priv fn push_spaced(mut out: std.bytes.Bytes, s: [u8]) {
+    for c in s { if c == ' ' { out.push_str(SPACE_REFERENCE) } else { out.push_byte(c) } }
+}
+
+/// `\hbox{text $math$ text}`.
+priv fn Math.box(mut m: Math, element: u32, parent: u32, tag: u8, attrs: [u8], s: [u8], font: u8) fails { Fault } {
+    let e = element
+    let math = false
+    let piece = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i <= s.len() {
+        let end = i == s.len()
+        if end || s[i] == '$' {
+            if end && piece.len() == 0 { break }
+            if math {
+                let row = m.add(parent, MROW)
+                let tokens = m.t.lex(piece)
+                let outer = std.mem.replace(mut m.t.input, move tokens)
+                let nodes = m.t.walk(Stop {}, 0, false, 0)?
+                m.t.input = outer
+                m.group(nodes, row, 0)?
+            } else {
+                if e == NIL {
+                    e = m.add(parent, tag)
+                    m.set_all(e, attrs)
+                }
+                let out = std.bytes.Bytes.new()
+                push_spaced(mut out, piece)
+                m.set_text(e, out)
+                m.set_font(e, IN_MTEXT, font)
+                e = NIL
+            }
+            piece.clear()
+            math = !math
+            i += 1
+            continue
+        }
+        if s[i] == '\\' {
+            // `\$` stays as it is, and a backslash in front of nothing else is dropped.
+            if i + 1 < s.len() && s[i + 1] == '$' {
+                piece.push_str("\\$$")
+                i += 2
+                continue
+            }
+            if i + 1 == s.len() || s[i + 1] == '\\' {
+                i += 1
+                continue
+            }
+        }
+        piece.push_byte(s[i])
+        i += 1
+    }
+}
+
+priv fn Math.has_attr(m: Math, id: u32, name: str, value: str) -> bool {
+    let at = m.elements[id.to_u64()].attrs
+    while at != NIL {
+        let a = m.attrs[at.to_u64()]
+        if std.bytes.eq(m.t.get(a.name), name) { return std.bytes.eq(m.t.get(a.value), value) }
+        at = a.next
+    }
+    false
+}
+
+/// The brackets around matrices, binomials and fractions with delimiters.
+priv fn Math.delimiter(mut m: Math, id: u32, parent: u32, open: bool) fails { Fault } {
+    let n = m.t.nodes[id.to_u64()]
+    let cmd = n.token.cmd
+    let small = cmd == C_TBINOM || m.has_attr(parent, "displaystyle", "false")
+    let size: str = if small { "minsize=1.2em|maxsize=1.2em" } else { "minsize=2.047em|maxsize=2.047em" }
+    let name: str = if cmd == C_PMATRIX || cmd == C_PMOD || cmd == C_POD || cmd == C_BINOM || cmd == C_DBINOM || cmd == C_TBINOM {
+        if open { "\\lparen" } else { "\\rparen" }
+    } else if cmd == C_BMATRIX {
+        if open { "\\lbrack" } else { "\\rbrack" }
+    } else if cmd == C_BRACE_MATRIX {
+        if open { "\\lbrace" } else { "\\rbrace" }
+    } else if cmd == C_VMATRIX {
+        "\\vert"
+    } else if cmd == C_NORM_MATRIX {
+        "\\Vert"
+    } else {
+        ""
+    }
+    if name.len() > 0 {
+        let sized = cmd == C_BINOM || cmd == C_DBINOM || cmd == C_TBINOM
+        let _ = m.leaf(parent, MO, if sized { size } else { "" }, m.reference(name))
+        return
+    }
+    if (cmd == C_FRAC || cmd == C_GENFRAC) && n.delimiter.is_some() {
+        let d = m.t.get(n.delimiter).to_vec()
+        let from = if open { 0 } else { if d.len() > 0 { docling.text.char_len(d, 0) } else { 0u64 } }
+        if from >= d.len() { fail Fault.Bad }
+        let one = d[from..from + docling.text.char_len(d, from)]
+        if std.bytes.eq(one, ".") { return }
+        let e = m.leaf(parent, MO, size, "")
+        if symbol(one) == 0 { m.set_text(e, one) } else { m.set_text(e, m.reference(one)) }
+        return
+    }
+    if !open && cmd == C_SKEW && n.attrs.len > 0 {
+        let e = m.add(parent, MSPACE)
+        let width = std.bytes.Bytes.new()
+        width.push_byte('-')
+        width.push_bytes(m.t.get(n.attrs)[6..])
+        m.set(e, "width", width)
+    }
+}
+
+/// Separate `l|c` into `lc` and the lines between the columns.
+priv fn columns(s: [u8]) -> (Vec<u8>, Vec<u8>) {
+    let alignment: Vec<u8> = []
+    let lines: Vec<str> = []
+    let any = false
+    for c in s { any = any || c == '|' }
+    if !any { return (s.to_vec(), []) }
+    for c in s {
+        if c == '|' { lines.push("solid") } else { alignment.push(c) }
+        if alignment.len() == lines.len() + 2 { lines.push("none") }
+    }
+    let out = std.bytes.Bytes.new()
+    for i in 0..lines.len() {
+        if i > 0 { out.push_byte(' ') }
+        out.push_str(lines[i])
+    }
+    (alignment, (move out).into_vec())
+}
+
+/// The alignment of the next column; `column` counts up.
+priv fn Math.cell(mut m: Math, row: u32, alignment: [u8], mut column: u64) -> u32 {
+    let e = m.add(row, MTD)
+    if alignment.len() > 0 {
+        let c = alignment[column % alignment.len()]
+        column += 1
+        if c == 'r' { m.set(e, "columnalign", "right") }
+        if c == 'l' { m.set(e, "columnalign", "left") }
+        if c == 'c' { m.set(e, "columnalign", "center") }
+    }
+    e
+}
+
+/// `\hfil` moves the content of a cell to the other side.
+priv fn Math.align_cell(mut m: Math, cell: u32, mut fills: Vec<bool>) {
+    let any = false
+    for x in fills { any = any || x }
+    if any && fills.len() > 1 {
+        let first = fills[0]
+        let last = fills[fills.len() - 1]
+        if first && !last { m.set(cell, "columnalign", "right") }
+        if !first && last { m.set(cell, "columnalign", "left") }
+    }
+    fills.clear()
+}
+
+priv fn Math.number(mut m: Math, row: u32) {
+    m.equations += 1
+    let e = m.add(row, MTD)
+    let _ = m.leaf(e, MTEXT, "", "(${m.equations})")
+}
+
+priv fn Math.matrix(mut m: Math, nodes: [u32], parent: u32, cmd: u16, alignment: [u8]) fails { Fault } {
+    let row = NIL
+    let row_before = NIL
+    let cell = NIL
+    let column: u64 = 0
+    let widest: u64 = 0
+    let row_index: u64 = 0
+    let lines: Vec<str> = []
+    let fills: Vec<bool> = []
+    let numbered = cmd == C_ALIGN
+    let skip = false
+    let paired = cmd == C_SPLIT || cmd == C_ALIGN || cmd == C_ALIGNSTAR
+    for id in nodes {
+        if row == NIL { row = m.add(parent, MTR) }
+        if cell == NIL { cell = m.cell(row, alignment, mut column) }
+        let k = m.t.nodes[id.to_u64()].token
+        if k.cmd == C_BRACES {
+            m.group([id], cell, 0)?
+        } else if std.bytes.eq(m.t.word(k), "&") {
+            m.align_cell(cell, mut fills)
+            cell = m.cell(row, alignment, mut column)
+            if paired && column % 2 == 0 { let _ = m.add(cell, MI) }
+        } else if k.cmd == C_DOUBLEBACKSLASH || k.cmd == C_CARRIAGERETURN {
+            m.align_cell(cell, mut fills)
+            if numbered && !skip { m.number(row) }
+            skip = false
+            row_index += 1
+            widest = std.num.max(widest, column)
+            column = 0
+            row_before = row
+            row = m.add(parent, MTR)
+            cell = m.cell(row, alignment, mut column)
+        } else if k.cmd == C_NONUMBER || k.cmd == C_NOTAG {
+            skip = true
+        } else if k.cmd == C_HLINE {
+            lines.push("solid")
+        } else if k.cmd == C_HDASHLINE {
+            lines.push("dashed")
+        } else if k.cmd == C_HFIL {
+            fills.push(true)
+        } else {
+            if row_index > lines.len() { lines.push("none") }
+            fills.push(false)
+            m.group([id], cell, 0)?
+        }
+    }
+    widest = std.num.max(widest, column)
+    let any = false
+    for x in lines { any = any || x != "none" }
+    if any {
+        let out = std.bytes.Bytes.new()
+        for i in 0..lines.len() {
+            if i > 0 { out.push_byte(' ') }
+            out.push_str(lines[i])
+        }
+        m.set(parent, "rowlines", out)
+    }
+    if row != NIL && cell != NIL && m.elements[cell.to_u64()].first == NIL {
+        // The last row has nothing in its last cell: take the row away.
+        let p = parent.to_u64()
+        if row_before == NIL { m.elements[p].first = NIL } else { m.elements[row_before.to_u64()].next = NIL }
+        m.elements[p].last = row_before
+        row = NIL
+    }
+    if numbered && row != NIL && !skip { m.number(row) }
+    if widest > 0 && (cmd == C_ALIGN || cmd == C_ALIGNSTAR) {
+        let out = std.bytes.Bytes.new()
+        for i in 0..widest / 2 {
+            if i > 0 { out.push_byte(' ') }
+            out.push_str("0em 2em")
+        }
+        m.set(parent, "columnspacing", out)
+    }
+}
+
+priv fn Math.symbol(mut m: Math, id: u32, parent: u32, font: u8) {
+    let n = m.t.nodes[id.to_u64()]
+    let k = n.token
+    let cmd = k.cmd
+    let f = flags(cmd)
+    let w = m.t.word(k).to_vec()
+    let s: [u8] = w
+    let attrs = m.node_attrs(id)
+    let c = symbol(s)
+    if cmd == C_PRIMES {
+        let e = m.add(parent, MI)
+        m.set_all(e, attrs)
+        let count = std.text.parse_u64(std.bytes.to_str(m.t.get(n.text)) ?? "") ?? 0
+        let out = std.bytes.Bytes.new()
+        for _ in 0..count { out.push_str("&#x02032;") }
+        m.set_text(e, out)
+        return
+    }
+    if starts_with_digit(s) {
+        let e = m.add(parent, MN)
+        m.set_all(e, attrs)
+        m.set_text(e, s)
+        m.set_font(e, IN_MN, font)
+        return
+    }
+    if f & OPERATOR != 0 {
+        let e = m.add(parent, MO)
+        m.set_all(e, attrs)
+        if c == 0 { m.set_text(e, s) } else { m.set_text(e, m.reference(s)) }
+        if cmd == C_NORM { m.set(e, "fence", "false") }
+        if cmd == C_SMALLINT { m.set(e, "largeop", "false") }
+        let fence = std.bytes.eq(s, "(") || std.bytes.eq(s, ")") || std.bytes.eq(s, "[") || std.bytes.eq(s, "]") || std.bytes.eq(s, "|")
+            || cmd == C_NORM || std.bytes.eq(s, "\\{") || std.bytes.eq(s, "\\}") || std.bytes.eq(s, "\\surd")
+        if fence {
+            m.set(e, "stretchy", "false")
+            m.set_font(e, IN_FENCE, font)
+        } else {
+            m.set_font(e, IN_MO, font)
+        }
+        return
+    }
+    if (c >= 0x2200 && c <= 0x22FF) || (c >= 0x2190 && c <= 0x21FF) {
+        let e = m.add(parent, MO)
+        m.set_all(e, attrs)
+        m.set_text(e, m.reference(s))
+        m.set_font(e, IN_MO, font)
+        return
+    }
+    if cmd == C_BLANK || cmd == C_TILDE || cmd == C_NOBREAKSPACE || cmd == C_SPACE {
+        let e = m.add(parent, MTEXT)
+        m.set_all(e, attrs)
+        m.set_text(e, SPACE_REFERENCE)
+        m.set_font(e, IN_MTEXT, font)
+    } else if cmd == C_NOT {
+        let p = m.leaf(parent, MPADDED, "width=0", "")
+        let _ = m.leaf(p, MTEXT, "", "&#x029F8;")
+    } else if f & MOVABLE != 0 {
+        let e = m.leaf(parent, MO, "movablelimits=true", COMMANDS[cmd.to_u64()].mark)
+        m.set_all(e, attrs)
+        m.set_font(e, IN_MO, font)
+    } else if cmd == C_MATHSTRUT || cmd == C_STRUT {
+        let p = m.leaf(parent, MPADDED, "width=0px", "")
+        let ghost = m.add(p, MPHANTOM)
+        let _ = m.leaf(ghost, MO, "stretchy=false", "&#x00028;")
+    } else if cmd == C_IDOTSINT {
+        let row = m.add(parent, MROW)
+        m.set_all(row, attrs)
+        for x in ["&#x0222B;", "&#x022EF;", "&#x0222B;"] { let _ = m.leaf(row, MO, "", x) }
+    } else if cmd == C_LATEX || cmd == C_TEX {
+        let row = m.add(parent, MROW)
+        m.set_all(row, attrs)
+        m.logo(row, cmd == C_LATEX, font)
+    } else if s.starts_with("\\operatorname") {
+        let limits = s.starts_with("\\operatornamewithlimits")
+        let star = s.starts_with("\\operatorname*")
+        let from: u64 = if limits { 24 } else if star { 15 } else { 14 }
+        let e = m.leaf(parent, MO, if limits || star { "movablelimits=true" } else { "" }, "")
+        m.set_all(e, attrs)
+        if s.len() > from + 1 || s.len() == from + 1 { m.set_text(e, s[from..std.num.max(from, s.len() - 1)]) }
+    } else {
+        let e = m.add(parent, MI)
+        m.set_all(e, attrs)
+        if s.starts_with("\\") && c != 0 { m.set_text(e, m.reference(s)) }
+        else if f & FUNCTION != 0 { m.set_text(e, s[1..]) }
+        else { m.set_text(e, s) }
+        m.set_font(e, IN_MI, font)
+    }
+}
+
+/// The words LaTeX and TeX.
+priv fn Math.logo(mut m: Math, row: u32, latex: bool, font: u8) {
+    if latex {
+        let l = m.leaf(row, MI, "", "L")
+        m.set_font(l, IN_MI, font)
+        let _ = m.leaf(row, MSPACE, "width=-.325em", "")
+        let p = m.leaf(row, MPADDED, "height=+.21ex|depth=-.21ex|voffset=+.21ex", "")
+        let style = m.leaf(p, MSTYLE, "displaystyle=false|scriptlevel=1", "")
+        let inner = m.add(style, MROW)
+        let a = m.leaf(inner, MI, "", "A")
+        m.set_font(a, IN_MI, font)
+        let _ = m.leaf(row, MSPACE, "width=-.17em", "")
+    }
+    let t = m.leaf(row, MI, "", "T")
+    m.set_font(t, IN_MI, font)
+    let _ = m.leaf(row, MSPACE, "width=-.14em", "")
+    let p = m.leaf(row, MPADDED, "height=-.5ex|depth=+.5ex|voffset=-.5ex", "")
+    let inner = m.add(p, MROW)
+    let e = m.leaf(inner, MI, "", "E")
+    m.set_font(e, IN_MI, font)
+    let _ = m.leaf(row, MSPACE, "width=-.115em", "")
+    let x = m.leaf(row, MI, "", "X")
+    m.set_font(x, IN_MI, font)
+}

@@ -1,0 +1,368 @@
+/// The inline structure of Markdown: tokens are found one kind after the other, and where they overlap,
+/// marko's rules decide which one stays.
+namespace docling.md
+
+@derive(Copy, Eq)
+priv enum TokKind {
+    Emphasis
+    Strong
+    Strike
+    Link
+    Image
+    /// `<address>` or a bare address.
+    Auto
+    Code
+    Html
+    Break
+    Escape
+}
+
+@derive(Copy)
+priv struct Tok {
+    priv kind: TokKind
+    priv a: u32
+    priv b: u32
+    /// The part inside the marks.
+    priv ia: u32 = 0
+    priv ib: u32 = 0
+    /// Links: index into `Inline.links`. Addresses: what to put before them, see `AUTO_`.
+    priv info: u32 = 0
+    /// Breaks: the line goes on, as opposed to a forced break.
+    priv soft: bool = false
+    priv first: u32 = NONE
+    priv last: u32 = NONE
+    priv next: u32 = NONE
+}
+
+priv const AUTO_PLAIN: u32 = 0
+priv const AUTO_MAIL: u32 = 1
+priv const AUTO_WWW: u32 = 2
+
+@derive(Copy)
+priv struct LinkInfo {
+    priv target: Target
+    /// The target is in the source of the document, not in the text at hand.
+    priv defined: bool = false
+}
+
+@derive(Copy, Eq)
+priv enum InlKind {
+    Text
+    Emphasis
+    Strong
+    Strike
+    Link
+    Image
+    Code
+    Html
+    SoftBreak
+    HardBreak
+}
+
+/// A node of the inline tree. Its texts are in `Inline.out`.
+@derive(Copy)
+priv struct Inl {
+    priv kind: InlKind
+    priv count: u32 = 0
+    priv first: u32 = NONE
+    priv next: u32 = NONE
+    priv text: Piece = Piece { a: 0, b: 0 }
+    /// `text` without whitespace around it. If only a reference makes a space, it stays.
+    priv core: Piece = Piece { a: 0, b: 0 }
+    priv dest: Piece = Piece { a: 0, b: 0 }
+    priv title: Piece = Piece { a: 0, b: 0 }
+}
+
+/// Nodes next to each other.
+@derive(Copy)
+priv struct Nodes {
+    priv first: u32 = NONE
+    priv last: u32 = NONE
+    priv count: u32 = 0
+}
+
+/// Work space for one text at a time.
+priv struct Inline {
+    priv nodes: Vec<Inl>
+    priv out: std.bytes.Bytes
+    priv toks: Vec<Tok>
+    priv links: Vec<LinkInfo>
+    priv codes: Vec<Tok>
+    priv order: Vec<u64>
+    priv d: Delims
+}
+
+priv fn new_inline() -> Inline {
+    Inline {
+        nodes: []
+        out: std.bytes.Bytes.new()
+        toks: []
+        links: []
+        codes: []
+        order: []
+        d: Delims { all: [], brackets: [] }
+    }
+}
+
+priv const HAS_TICK: u32 = 1
+priv const HAS_ESCAPE: u32 = 2
+priv const HAS_MARK: u32 = 4
+priv const HAS_ANGLE: u32 = 8
+priv const HAS_LINE: u32 = 16
+priv const HAS_TILDE: u32 = 32
+priv const HAS_AT: u32 = 64
+priv const HAS_COLON: u32 = 128
+priv const HAS_DOT: u32 = 256
+priv const HAS_BRACKET: u32 = 512
+
+/// The characters of `features`, by low and high nibble, for `find_stop_nibble`.
+priv const FEATURE_LOW: [u8; 16] = [40, 0, 0, 0, 0, 0, 0, 0, 0, 0, 7, 16, 20, 0, 66, 16]
+priv const FEATURE_HIGH: [u8; 16] = [1, 0, 2, 4, 8, 16, 32, 64, 0, 0, 0, 0, 0, 0, 0, 0]
+
+/// The kinds of special characters in a text.
+priv fn features(s: [u8]) -> u32 {
+    let r: u32 = 0
+    let i = std.bytes.find_stop_nibble(s, 0, s.len(), FEATURE_LOW, FEATURE_HIGH)
+    while i < s.len() {
+        r |= match s[i] {
+            '`' => HAS_TICK,
+            '\\' => HAS_ESCAPE,
+            '*' | '_' => HAS_MARK,
+            '<' => HAS_ANGLE,
+            '\n' => HAS_LINE,
+            '~' => HAS_TILDE,
+            '@' => HAS_AT,
+            ':' => HAS_COLON,
+            '.' => HAS_DOT,
+            _ => HAS_BRACKET,
+        }
+        i = std.bytes.find_stop_nibble(s, i + 1, s.len(), FEATURE_LOW, FEATURE_HIGH)
+    }
+    r
+}
+
+/// Parse a text. `buf` is the source of the document, which the definitions of links point into. The nodes
+/// stay valid until the next call.
+priv fn parse_inline(mut w: Inline, mut defs: Definitions, s: [u8], buf: [u8]) -> Nodes fails { docling.Error } {
+    w.nodes.clear()
+    w.out.clear()
+    w.toks.clear()
+    w.links.clear()
+    w.codes.clear()
+    let r = Nodes {}
+    if s.len() == 0 { return r }
+    let has = features(s)
+    if (has & HAS_TICK) != 0 { find_code(mut w, s) }
+    if (has & (HAS_MARK | HAS_BRACKET)) != 0 { find_links(mut w, mut defs, s, buf)? }
+    // Of tokens that start at the same place, the one that was found first comes first.
+    if (has & HAS_ANGLE) != 0 { find_auto(mut w, s) }
+    w.toks.append_copy(w.codes)
+    if (has & HAS_ANGLE) != 0 { find_html(mut w, s) }
+    if (has & HAS_LINE) != 0 { find_breaks(mut w, s) }
+    if (has & HAS_ESCAPE) != 0 { find_escapes(mut w, s) }
+    if (has & HAS_TILDE) != 0 { find_strikes(mut w, s) }
+    if (has & HAS_DOT) != 0 { find_addresses(mut w, s, has) }
+    let first = resolve(mut w.toks, sort_tokens(mut w))
+    make_nodes(mut w, s, buf, 0, s.len(), first, 0)?
+}
+
+/// Link the tokens in the order of their starts and return the first one.
+priv fn sort_tokens(mut w: Inline) -> u32 {
+    if w.toks.len() == 0 { return NONE }
+    w.order.clear()
+    let sorted = true
+    for i in 0..w.toks.len() {
+        let key = (w.toks[i].a.to_u64() << 32) | i
+        if i > 0 && key < w.order[i - 1] { sorted = false }
+        w.order.push(key)
+    }
+    if !sorted { w.order.sort_unstable() }
+    for i in 1..w.order.len() {
+        w.toks[w.order[i - 1] & 0xFFFF_FFFF].next = (w.order[i] & 0xFFFF_FFFF).to_u32()
+    }
+    (w.order[0] & 0xFFFF_FFFF).to_u32()
+}
+
+@inline
+priv fn has_inside(k: TokKind) -> bool {
+    match k {
+        .Emphasis | .Strong | .Strike | .Link | .Image => true,
+        _ => false,
+    }
+}
+
+priv fn rank(k: TokKind) -> u8 {
+    match k {
+        .Auto | .Code | .Html | .Escape => 7,
+        .Break => 2,
+        _ => 5,
+    }
+}
+
+/// Settle the overlaps in a row of tokens: some become children of others, and some go. A bare address has
+/// the rank of emphasis, so `find_addresses` marks it with `b == ib`.
+priv fn resolve(mut toks: Vec<Tok>, first: u32) -> u32 {
+    if first == NONE { return NONE }
+    let head = NONE
+    let tail = NONE
+    let prev = first
+    let id = toks[first.to_u64()].next
+    toks[first.to_u64()].next = NONE
+    while id != NONE {
+        let cur = toks[id.to_u64()]
+        let p = toks[prev.to_u64()]
+        toks[id.to_u64()].next = NONE
+        if p.b <= cur.a {
+            if tail == NONE { head = prev } else { toks[tail.to_u64()].next = prev }
+            tail = prev
+            prev = id
+        } else if p.b >= cur.b && has_inside(p.kind) && cur.a >= p.ia && cur.b <= p.ib {
+            if p.last == NONE { toks[prev.to_u64()].first = id } else { toks[p.last.to_u64()].next = id }
+            toks[prev.to_u64()].last = id
+        } else if p.b >= cur.b && has_inside(p.kind) && p.ib <= cur.a {
+            // It is in the destination of a link.
+        } else if token_rank(p) < token_rank(cur) {
+            prev = id
+        }
+        id = cur.next
+    }
+    if tail == NONE { head = prev } else { toks[tail.to_u64()].next = prev }
+    head
+}
+
+@inline
+priv fn token_rank(t: Tok) -> u8 { if t.kind == .Auto && t.b == t.ib { 5 } else { rank(t.kind) } }
+
+/// Make the nodes for `s[from..to]` with the tokens in it.
+priv fn make_nodes(mut w: Inline, s: [u8], buf: [u8], from: u64, to: u64, first: u32, depth: u64) -> Nodes fails { docling.Error } {
+    if depth > docling.MAX_DEPTH { fail docling.Error.TooLarge { what: "Markdown with too much nested emphasis" } }
+    let r = Nodes {}
+    // The last node is a text that more text can still be added to; `pieces` counts what it is made of.
+    let pieces: u32 = 0
+    let at = from
+    let id = first
+    while true {
+        let end = if id == NONE { to } else { w.toks[id.to_u64()].a.to_u64() }
+        if at < end {
+            add_raw(mut w, mut r, s[at..end], pieces, true)
+            pieces += 1
+        }
+        if id == NONE { break }
+        let t = w.toks[id.to_u64()]
+        at = t.b.to_u64()
+        id = t.next
+        if t.kind == .Escape {
+            add_raw(mut w, mut r, s[t.ia.to_u64()..t.b.to_u64()], pieces, false)
+            pieces += 1
+            continue
+        }
+        pieces = 0
+        let n = token_node(mut w, s, buf, t)
+        let node = add_node(mut w, mut r, n)
+        if t.kind == .Auto {
+            let inside = Nodes {}
+            add_raw(mut w, mut inside, s[t.ia.to_u64()..t.ib.to_u64()], 0, true)
+            w.nodes[node.to_u64()].first = inside.first
+            w.nodes[node.to_u64()].count = 1
+        } else if has_inside(t.kind) {
+            let kids = resolve(mut w.toks, t.first)
+            let inside = make_nodes(mut w, s, buf, t.ia.to_u64(), t.ib.to_u64(), kids, depth + 1)?
+            w.nodes[node.to_u64()].first = inside.first
+            w.nodes[node.to_u64()].count = inside.count
+        }
+    }
+    r
+}
+
+priv fn add_node(mut w: Inline, mut r: Nodes, n: Inl) -> u32 {
+    let id = w.nodes.len().to_u32()
+    w.nodes.push(n)
+    if r.last == NONE { r.first = id } else { w.nodes[r.last.to_u64()].next = id }
+    r.last = id
+    r.count += 1
+    id
+}
+
+/// Add text, or an escaped character, which is not `raw`: references in it are not decoded. Upstream joins
+/// texts next to each other, and then whitespace that comes from references counts as whitespace.
+priv fn add_raw(mut w: Inline, mut r: Nodes, s: [u8], pieces: u32, raw: bool) {
+    let a = w.out.len().to_u32()
+    if pieces > 0 {
+        if raw { push_decoded(mut w.out, s) } else { w.out.push_bytes(s) }
+        let from = w.nodes[r.last.to_u64()].text.a
+        let text = Piece { a: from, b: w.out.len().to_u32() }
+        w.nodes[r.last.to_u64()].text = text
+        w.nodes[r.last.to_u64()].core = strip_piece(w.out, text)
+        return
+    }
+    let core = Piece { a, b: a }
+    if raw {
+        let rest = docling.text.trim_start(s)
+        let inner = docling.text.trim_end(rest)
+        w.out.push_bytes(s[0..s.len() - rest.len()])
+        core.a = w.out.len().to_u32()
+        push_decoded(mut w.out, inner)
+        core.b = w.out.len().to_u32()
+        w.out.push_bytes(rest[inner.len()..])
+    } else {
+        w.out.push_bytes(s)
+        core.b = w.out.len().to_u32()
+    }
+    let _ = add_node(mut w, mut r, Inl { kind: .Text, text: Piece { a, b: w.out.len().to_u32() }, core })
+}
+
+priv fn strip_piece(out: std.bytes.Bytes, p: Piece) -> Piece {
+    let s = out.view_range(p.a.to_u64(), p.b.to_u64())
+    let rest = docling.text.trim_start(s)
+    let a = p.b.to_u64() - rest.len()
+    Piece { a: a.to_u32(), b: (a + docling.text.trim_end(rest).len()).to_u32() }
+}
+
+/// The node for a token, without its children.
+priv fn token_node(mut w: Inline, s: [u8], buf: [u8], t: Tok) -> Inl {
+    let a = w.out.len().to_u32()
+    let inside = s[t.ia.to_u64()..t.ib.to_u64()]
+    match t.kind {
+        .Emphasis => Inl { kind: .Emphasis },
+        .Strong => Inl { kind: .Strong },
+        .Strike => Inl { kind: .Strike },
+        .Break | .Escape => Inl { kind: if t.soft { .SoftBreak } else { .HardBreak } },
+        .Auto => {
+            if t.info == AUTO_MAIL { w.out.push_str("mailto:") }
+            if t.info == AUTO_WWW { w.out.push_str("http://") }
+            w.out.push_bytes(inside)
+            Inl { kind: .Link, dest: Piece { a, b: w.out.len().to_u32() } }
+        },
+        .Html => {
+            let is_break = inside.len() > 3 && same_letters(inside[1..3], "br")
+                && (inside[3] == '/' || inside[3] == '>' || docling.text.space_len(inside, 3) > 0)
+            push_decoded(mut w.out, inside)
+            Inl { kind: if is_break { .HardBreak } else { .Html }, text: Piece { a, b: w.out.len().to_u32() } }
+        },
+        .Code => {
+            let inner = inside
+            if inside.len() > 1 && inner[0] <= ' ' && !docling.text.is_blank(inside) {
+                let last = inside[inside.len() - 1]
+                if (inside[0] == ' ' || inside[0] == '\n') && (last == ' ' || last == '\n') { inner = inside[1..inside.len() - 1] }
+            }
+            for c in inner { w.out.push_byte(if c == '\n' { ' ' } else { c }) }
+            let text = Piece { a, b: w.out.len().to_u32() }
+            Inl { kind: .Code, text, core: strip_piece(w.out, text) }
+        },
+        .Link | .Image => {
+            let info = w.links[t.info.to_u64()]
+            let src = if info.defined { buf } else { s }
+            let dest = src[info.target.dest.a.to_u64()..info.target.dest.b.to_u64()]
+            if dest.len() >= 2 && dest[0] == '<' && dest[dest.len() - 1] == '>' { dest = dest[1..dest.len() - 1] }
+            push_unescaped(mut w.out, dest)
+            let b = w.out.len().to_u32()
+            let title = info.target.title
+            if title.b > 0 {
+                let raw = std.bytes.Bytes.new()
+                push_unescaped(mut raw, src[(title.a + 1).to_u64()..(title.b - 1).to_u64()])
+                push_decoded(mut w.out, raw.view_of())
+            }
+            Inl { kind: if t.kind == .Link { .Link } else { .Image }, dest: Piece { a, b }, title: Piece { a: b, b: w.out.len().to_u32() } }
+        },
+    }
+}

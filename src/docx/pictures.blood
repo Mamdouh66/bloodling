@@ -1,0 +1,41 @@
+/// Pictures.
+namespace docling.docx
+
+fn Conv.add_picture(mut c: Conv, parent: u32, spacer: bool) -> u32 {
+    let id = c.doc.picture(or_body(parent))
+    c.doc.set_layer(id, if spacer { .Invisible } else { c.layer })
+    id
+}
+
+/// Add a picture for each node; `attr` holds the relationship id of the image. Several pictures in one
+/// paragraph get a group.
+fn Conv.pictures(mut c: Conv, x: Part, nodes: [u32], attr: u32, mut refs: Vec<u32>) fails { docling.Error } {
+    let parent = c.lists.parent(c.lists.level() - 1)
+    if nodes.len() > 1 { parent = c.add_group(.PictureArea, "group", parent) }
+    for n in nodes {
+        let rel = x.rels.find(x.dom.attr(n, attr) ?? "")
+        if rel == 0 || x.rels.items[rel].external {
+            refs.push(c.add_picture(parent, false))
+            continue
+        }
+        let name = x.rels.items[rel].target.clone()
+        let seen: Option<(u32, bool)> = .None
+        for s in c.images { if s.name == name { seen = .Some((s.image, s.spacer)) } }
+        if seen is .Some(s) {
+            let id = c.add_picture(parent, s.1)
+            c.doc.nodes[id.to_u64()].image = s.0
+            refs.push(id)
+            continue
+        }
+        let id = c.add_picture(parent, false)
+        refs.push(id)
+        let image = docling.doc.NONE
+        let spacer = false
+        if c.zip.read(name)? is .Some(bytes) {
+            spacer = docling.image.is_spacer(bytes)
+            image = docling.image.attach(mut c.doc, id, bytes.clone(), docling.image.DPI)
+            if spacer { c.doc.set_layer(id, .Invisible) }
+        }
+        c.images.push(Seen { name, image, spacer })
+    }
+}

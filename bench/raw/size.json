@@ -1,0 +1,23 @@
+{
+ "date": "2026-12-28",
+ "commit": "0fa0d67",
+ "machine": "Apple M4 Pro, 14 cores, 48 GB, macOS",
+ "docling": "2.159.2",
+ "runtime": "Python 3.12.13",
+ "blood": "0.0.25",
+ "data": {
+  "before": 205624228,
+  "after": 6138858,
+  "packages": 54,
+  "largest": {
+   "scipy": 70475570,
+   "pandas": 43399765,
+   "numpy": 20768136,
+   "lxml": 20540155,
+   "pillow": 11967486,
+   "docling-slim": 5265343,
+   "pydantic-core": 4863676,
+   "pygments": 4637363
+  }
+ }
+}

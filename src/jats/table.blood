@@ -1,0 +1,647 @@
+/// JATS HTML-style table parser (`<table>`, `<tr>`, `<td>`, `<th>`) with rich cells,
+/// inline formulas, and span clamping matching `JatsDocumentBackend.parse_table_data`.
+namespace docling.jats
+
+priv const MAX_COLSPAN: u32 = 1000
+priv const MAX_ROWSPAN: u32 = 65534
+/// The most columns that the passes over all rows of a table may visit.
+priv const MAX_STEPS: u64 = 200_000_000
+
+pub struct JatsNames {
+    pub article_meta: u32
+    pub book_part_meta: u32
+    pub collection_meta: u32
+    pub book_meta: u32
+    pub title_group: u32
+    pub article_title: u32
+    pub subtitle: u32
+    pub title: u32
+    pub label: u32
+    pub abstract_tag: u32
+    pub sec: u32
+    pub p: u32
+    pub aff: u32
+    pub id_attr: u32
+    pub contrib_group: u32
+    pub contrib: u32
+    pub contrib_type: u32
+    pub xref: u32
+    pub ref_type: u32
+    pub rid: u32
+    pub name: u32
+    pub prefix: u32
+    pub given_names: u32
+    pub surname: u32
+    pub suffix: u32
+    pub string_name: u32
+    pub name_alternatives: u32
+    pub collab_name: u32
+    pub collab: u32
+    pub collab_name_alternatives: u32
+    pub collab_alternatives: u32
+    pub anonymous: u32
+    pub permissions: u32
+    pub copyright_statement: u32
+    pub license: u32
+    pub license_p: u32
+    pub funding_group: u32
+    pub funding_statement: u32
+    pub author_notes: u32
+    pub fn_tag: u32
+    pub body: u32
+    pub back: u32
+    pub sub_article: u32
+    pub response: u32
+    pub front_stub: u32
+    pub front: u32
+    pub ack: u32
+    pub list: u32
+    pub list_type: u32
+    pub list_item: u32
+    pub boxed_text: u32
+    pub disp_formula: u32
+    pub inline_formula: u32
+    pub tex_math: u32
+    pub fig: u32
+    pub caption: u32
+    pub supplementary_material: u32
+    pub suplementary_material: u32
+    pub graphic: u32
+    pub alternatives: u32
+    pub alt_text: u32
+    pub table_wrap: u32
+    pub table: u32
+    pub table_wrap_foot: u32
+    pub fn_group: u32
+    pub ref_list: u32
+    pub element_citation: u32
+    pub mixed_citation: u32
+    pub etal: u32
+    pub chapter_title: u32
+    pub data_title: u32
+    pub issue_title: u32
+    pub part_title: u32
+    pub trans_title: u32
+    pub source: u32
+    pub year: u32
+    pub publisher_name: u32
+    pub publisher_loc: u32
+    pub volume: u32
+    pub pub_id: u32
+    pub assigning_authority: u32
+    pub pub_id_type: u32
+    pub elocation_id: u32
+    pub fpage: u32
+    pub lpage: u32
+    pub preformat: u32
+    pub code: u32
+    pub language: u32
+    pub ext_link: u32
+    pub uri: u32
+    pub xlink_href: u32
+    pub bold: u32
+    pub italic: u32
+    pub underline: u32
+    pub strike: u32
+    pub sub: u32
+    pub sup: u32
+    pub tr: u32
+    pub td: u32
+    pub th: u32
+    pub li: u32
+    pub colspan: u32
+    pub rowspan: u32
+    /// Comments and processing instructions. Upstream reads their text like that of an unknown element,
+    /// except in tables, which it hands to BeautifulSoup.
+    pub markup: u32
+}
+
+pub fn intern_names(mut n: docling.xml.Names) -> JatsNames {
+    JatsNames {
+        article_meta: n.id("article-meta")
+        book_part_meta: n.id("book-part-meta")
+        collection_meta: n.id("collection-meta")
+        book_meta: n.id("book-meta")
+        title_group: n.id("title-group")
+        article_title: n.id("article-title")
+        subtitle: n.id("subtitle")
+        title: n.id("title")
+        label: n.id("label")
+        abstract_tag: n.id("abstract")
+        sec: n.id("sec")
+        p: n.id("p")
+        aff: n.id("aff")
+        id_attr: n.id("id")
+        contrib_group: n.id("contrib-group")
+        contrib: n.id("contrib")
+        contrib_type: n.id("contrib-type")
+        xref: n.id("xref")
+        ref_type: n.id("ref-type")
+        rid: n.id("rid")
+        name: n.id("name")
+        prefix: n.id("prefix")
+        given_names: n.id("given-names")
+        surname: n.id("surname")
+        suffix: n.id("suffix")
+        string_name: n.id("string-name")
+        name_alternatives: n.id("name-alternatives")
+        collab_name: n.id("collab-name")
+        collab: n.id("collab")
+        collab_name_alternatives: n.id("collab-name-alternatives")
+        collab_alternatives: n.id("collab-alternatives")
+        anonymous: n.id("anonymous")
+        permissions: n.id("permissions")
+        copyright_statement: n.id("copyright-statement")
+        license: n.id("license")
+        license_p: n.id("license-p")
+        funding_group: n.id("funding-group")
+        funding_statement: n.id("funding-statement")
+        author_notes: n.id("author-notes")
+        fn_tag: n.id("fn")
+        body: n.id("body")
+        back: n.id("back")
+        sub_article: n.id("sub-article")
+        response: n.id("response")
+        front_stub: n.id("front-stub")
+        front: n.id("front")
+        ack: n.id("ack")
+        list: n.id("list")
+        list_type: n.id("list-type")
+        list_item: n.id("list-item")
+        boxed_text: n.id("boxed-text")
+        disp_formula: n.id("disp-formula")
+        inline_formula: n.id("inline-formula")
+        tex_math: n.id("tex-math")
+        fig: n.id("fig")
+        caption: n.id("caption")
+        supplementary_material: n.id("supplementary-material")
+        suplementary_material: n.id("suplementary-material")
+        graphic: n.id("graphic")
+        alternatives: n.id("alternatives")
+        alt_text: n.id("alt-text")
+        table_wrap: n.id("table-wrap")
+        table: n.id("table")
+        table_wrap_foot: n.id("table-wrap-foot")
+        fn_group: n.id("fn-group")
+        ref_list: n.id("ref-list")
+        element_citation: n.id("element-citation")
+        mixed_citation: n.id("mixed-citation")
+        etal: n.id("etal")
+        chapter_title: n.id("chapter-title")
+        data_title: n.id("data-title")
+        issue_title: n.id("issue-title")
+        part_title: n.id("part-title")
+        trans_title: n.id("trans-title")
+        source: n.id("source")
+        year: n.id("year")
+        publisher_name: n.id("publisher-name")
+        publisher_loc: n.id("publisher-loc")
+        volume: n.id("volume")
+        pub_id: n.id("pub-id")
+        assigning_authority: n.id("assigning-authority")
+        pub_id_type: n.id("pub-id-type")
+        elocation_id: n.id("elocation-id")
+        fpage: n.id("fpage")
+        lpage: n.id("lpage")
+        preformat: n.id("preformat")
+        code: n.id("code")
+        language: n.id("language")
+        ext_link: n.id("ext-link")
+        uri: n.id("uri")
+        xlink_href: n.id("xlink:href")
+        bold: n.id("bold")
+        italic: n.id("italic")
+        underline: n.id("underline")
+        strike: n.id("strike")
+        sub: n.id("sub")
+        sup: n.id("sup")
+        tr: n.id("tr")
+        td: n.id("td")
+        th: n.id("th")
+        li: n.id("li")
+        colspan: n.id("colspan")
+        rowspan: n.id("rowspan")
+        markup: n.id("<!")
+    }
+}
+
+priv fn get_cell_spans(dom: docling.xml.Dom, jn: JatsNames, cell: u32) -> (u32, u32) {
+    let cs = match dom.attr(cell, jn.colspan) {
+        .Some(v) => extract_html_span(v, MAX_COLSPAN),
+        .None => 1u32,
+    }
+    let rs = match dom.attr(cell, jn.rowspan) {
+        .Some(v) => extract_html_span(v, MAX_ROWSPAN),
+        .None => 1u32,
+    }
+    (cs, rs)
+}
+
+priv fn declared_table_width(rows: Vec<Vec<(u32, u32)>>) -> u64 {
+    let width: u64 = 0
+    let last_start: i64 = -1
+    for r in 0..rows.len() {
+        let col: u64 = 0
+        for c in 0..rows[r].len() {
+            let (cs, _) = rows[r][c]
+            if col.to_i64() > last_start { last_start = col.to_i64() }
+            col += cs.to_u64()
+        }
+        if col > width { width = col }
+    }
+    let ls1 = (last_start + 1).to_u64()
+    if width < ls1 { width } else { ls1 }
+}
+
+priv fn last_start_col(rows: Vec<Vec<(u32, u32)>>, width: u64, mut steps: u64) -> i64 {
+    let covered_until: Vec<u64> = Vec.filled(width, 0u64)
+    let last_start: i64 = -1
+    for row_idx in 0..rows.len() {
+        steps += covered_until.len()
+        if steps > MAX_STEPS { return last_start }
+        let col: u64 = 0
+        for ci in 0..rows[row_idx].len() {
+            let (cs_u32, rs_u32) = rows[row_idx][ci]
+            let cs = cs_u32.to_u64()
+            let rs = rs_u32.to_u64()
+            while col < covered_until.len() && covered_until[col] > row_idx { col += 1 }
+            if col.to_i64() > last_start { last_start = col.to_i64() }
+            let bound = (last_start + 1).to_u64()
+            let wmax = if width > bound { width } else { bound }
+            let reach = if col + cs < wmax { col + cs } else { wmax }
+            while covered_until.len() < reach { covered_until.push(0u64) }
+            let next_cov = row_idx + rs
+            for c in col..reach {
+                if next_cov > covered_until[c] { covered_until[c] = next_cov }
+            }
+            col += cs
+        }
+    }
+    last_start
+}
+
+/// The number of columns, or `u64.MAX` if finding it takes too long. Then the table is far over the size limit.
+priv fn compute_table_width(rows: Vec<Vec<(u32, u32)>>) -> u64 {
+    let declared = declared_table_width(rows)
+    let total_cells: u64 = 0
+    let widest: u64 = 0
+    for r in 0..rows.len() {
+        total_cells += rows[r].len()
+        for c in 0..rows[r].len() {
+            let (cs, _) = rows[r][c]
+            if cs.to_u64() > widest { widest = cs.to_u64() }
+        }
+    }
+    let limit = declared + total_cells + widest
+    let width = if declared < limit { declared } else { limit }
+    let steps: u64 = 0
+    while true {
+        let ls = last_start_col(rows, width, mut steps)
+        if steps > MAX_STEPS { return std.u64.MAX }
+        let ls1 = if ls < 0 { 0u64 } else { (ls + 1).to_u64() }
+        let cand = if width > ls1 { width } else { ls1 }
+        let needed = if cand < limit { cand } else { limit }
+        if needed == width { return width }
+        width = needed
+    }
+    width
+}
+
+priv fn ends_with_math(names: docling.xml.Names, name_id: u32) -> bool {
+    let loc = names.local(name_id)
+    loc.len() >= 4 && eq_bytes(loc[loc.len() - 4..loc.len()], "math")
+}
+
+priv fn parse_ext_href(dom: docling.xml.Dom, jn: JatsNames, node: u32) -> Option<std.bytes.Bytes> {
+    if dom.attr(node, jn.xlink_href) is .Some(v) {
+        let tr = docling.text.strip(v)
+        if tr.len() > 0 {
+            return docling.asciidoc.normalize_hyperlink(tr)
+        }
+    }
+    .None
+}
+
+priv const DOLLAR2: [u8; 2] = ['$', '$']
+
+/// Normalize a text node the way `BeautifulSoup(..., "html.parser")` does in `endData`:
+/// if not inside `<pre>`/`<textarea>` and every byte is an ASCII space (`' '`, `\n`, `\t`, `\x0c`, `\r`),
+/// collapse it to `"\n"` if it contains `\n`, otherwise `" "`.
+priv fn bs4_norm_text(s: [u8]) -> [u8] from { s } {
+    if s.len() == 0 { return s }
+    let has_nl = false
+    for i in 0..s.len() {
+        let b = s[i]
+        if b == '\n' {
+            has_nl = true
+        } else if b != ' ' && b != '\t' && b != '\x0C' && b != '\r' {
+            return s
+        }
+    }
+    if has_nl { b"\n" } else { b" " }
+}
+
+/// Walk rich inline runs of a JATS table cell (`_walk_table_cell`).
+priv fn walk_table_cell(
+    dom: docling.xml.Dom,
+    names: docling.xml.Names,
+    jn: JatsNames,
+    node: u32,
+    fmt: u8,
+    has_link: bool,
+    hyperlink: [u8],
+    preserve_ws: bool,
+    depth: u32,
+) -> Vec<InlineSegment> {
+    let segments: Vec<InlineSegment> = []
+    if depth >= docling.MAX_DEPTH { return segments }
+    let c = dom.first(node)
+    while c != docling.xml.NONE {
+        if dom.is_text(c) {
+            let txt = if preserve_ws { dom.text(c) } else { bs4_norm_text(dom.text(c)) }
+            append_run(mut segments, txt, fmt, has_link, hyperlink)
+        } else if dom.name(c) != jn.markup {
+            let cname = dom.name(c)
+            if cname == jn.tex_math {
+                let raw = std.bytes.Bytes.new()
+                dom.push_text(c, mut raw)
+                if strip_tex_delimiters(raw.view_of()) is .Some(formula) {
+                    segments.push(InlineSegment {
+                        label: .Formula
+                        text: formula
+                        fmt: 0
+                        has_link
+                        hyperlink: if has_link { make_bytes(hyperlink) } else { std.bytes.Bytes.new() }
+                    })
+                }
+            } else if ends_with_math(names, cname) && dom.child(node, jn.tex_math) != docling.xml.NONE {
+                // Skip MathML alternative when sibling <tex-math> exists.
+            } else {
+                let next_fmt = merge_formatting(fmt, names.text(cname))
+                let next_has_link = has_link
+                let next_href_buf = make_bytes(hyperlink)
+                if cname == jn.ext_link || cname == jn.uri {
+                    if parse_ext_href(dom, jn, c) is .Some(h) {
+                        next_has_link = true
+                        next_href_buf = h
+                    } else {
+                        // Upstream: `parse_ext_link_href(href) if isinstance(href, str) else hyperlink`
+                        // If `xlink:href` attribute is present (even empty/invalid), upstream sets hyperlink=None!
+                        if dom.attr(c, jn.xlink_href) is .Some(_) {
+                            next_has_link = false
+                            next_href_buf.clear()
+                        }
+                    }
+                }
+                let loc = names.local(cname)
+                let next_pws = preserve_ws || eq_bytes(loc, "pre") || eq_bytes(loc, "textarea")
+                let child_segs = walk_table_cell(
+                    dom, names, jn, c, next_fmt, next_has_link, next_href_buf.view_of(), next_pws, depth + 1
+                )
+                if (cname == jn.p || cname == jn.list_item)
+                    && segments.len() > 0
+                    && child_segs.len() > 0
+                    && !ends_with_space(segments[segments.len() - 1].text.view_of())
+                    && !starts_with_space(child_segs[0].text.view_of()) {
+                    append_run(mut segments, " ", fmt, has_link, hyperlink)
+                }
+                extend_segments(mut segments, move child_segs)
+            }
+        }
+        c = dom.next(c)
+    }
+    segments
+}
+
+/// Extract plain cell text matching `HTMLDocumentBackend.get_text(html_cell).strip()` after
+/// replacing `<inline-formula>` whose `text.split("$$")` has 3 parts with `"$$" + parts[1] + "$$"`.
+priv fn extract_cell_plain_text(
+    dom: docling.xml.Dom,
+    names: docling.xml.Names,
+    jn: JatsNames,
+    node: u32,
+    preserve_ws: bool,
+    depth: u32,
+    mut out: std.bytes.Bytes,
+) {
+    if depth >= docling.MAX_DEPTH { return }
+    let nname = dom.name(node)
+    if nname == jn.inline_formula {
+        let raw = std.bytes.Bytes.new()
+        dom.push_text(node, mut raw)
+        let rv = raw.view_of()
+        let first = std.bytes.find(rv, 0, rv.len(), DOLLAR2)
+        if first < rv.len() {
+            let second = std.bytes.find(rv, first + 2, rv.len(), DOLLAR2)
+            if second < rv.len() {
+                let third = std.bytes.find(rv, second + 2, rv.len(), DOLLAR2)
+                if third >= rv.len() {
+                    out.push_bytes(DOLLAR2)
+                    out.push_bytes(rv[first + 2..second])
+                    out.push_bytes(DOLLAR2)
+                    return
+                }
+            }
+        }
+    }
+
+    let loc = names.local(nname)
+    let next_pws = preserve_ws || eq_bytes(loc, "pre") || eq_bytes(loc, "textarea")
+    let is_block = nname == jn.th || nname == jn.td || nname == jn.p || nname == jn.li
+    // Where the text of the sibling before starts. A block only gets a space when that text isn't empty.
+    let sibling = out.len()
+    let c = dom.first(node)
+    while c != docling.xml.NONE {
+        if dom.is_text(c) {
+            sibling = out.len()
+            let txt = if next_pws { dom.text(c) } else { bs4_norm_text(dom.text(c)) }
+            out.push_bytes(txt)
+        } else if dom.name(c) != jn.markup {
+            let cname = dom.name(c)
+            let child_block = cname == jn.th || cname == jn.td || cname == jn.p || cname == jn.li
+            if child_block && out.len() > sibling && !ends_with_space(out.view_of()) {
+                out.push_byte(' ')
+            }
+            sibling = out.len()
+            extract_cell_plain_text(dom, names, jn, c, next_pws, depth + 1, mut out)
+        }
+        c = dom.next(c)
+    }
+    if is_block {
+        out.push_byte(' ')
+    }
+}
+
+/// Parse a `<table>` subtree into `table_id` (already created via `doc.open_table`).
+/// Returns `false` if the table is nested and should be deleted.
+pub fn parse_jats_table(
+    dom: docling.xml.Dom,
+    names: docling.xml.Names,
+    jn: JatsNames,
+    table_node: u32,
+    mut doc: docling.doc.Doc,
+    table_id: u32,
+) -> bool {
+    if dom.find(table_node, jn.table) != docling.xml.NONE {
+        return false
+    }
+
+    // Collect all descendant `<tr>` elements in document order.
+    let tr_nodes: Vec<u32> = []
+    let t_end = dom.end(table_node)
+    let scan = dom.find_from(table_node + 1, t_end, jn.tr)
+    while scan != docling.xml.NONE {
+        tr_nodes.push(scan)
+        scan = dom.find_from(scan + 1, t_end, jn.tr)
+    }
+
+    let num_rows: u64 = 0
+    let row_cell_spans: Vec<Vec<(u32, u32)>> = []
+    let row_cells_list: Vec<Vec<u32>> = []
+
+    for ri in 0..tr_nodes.len() {
+        let tr = tr_nodes[ri]
+        let tr_end = dom.end(tr)
+        let rcells: Vec<u32> = []
+        let spans: Vec<(u32, u32)> = []
+        let is_row_header = true
+        for k in tr + 1..tr_end {
+            let nm = dom.name(k)
+            if nm == jn.td || nm == jn.th {
+                let (cs, rs) = get_cell_spans(dom, jn, k)
+                rcells.push(k)
+                spans.push((cs, rs))
+                if nm == jn.td || rs == 1 {
+                    is_row_header = false
+                }
+            }
+        }
+        row_cells_list.push(move rcells)
+        row_cell_spans.push(move spans)
+        if !is_row_header { num_rows += 1 }
+    }
+
+    let num_cols = compute_table_width(row_cell_spans)
+    let cell_count: u64 = 0
+    for cells in row_cells_list { cell_count += cells.len() }
+    if num_cols > 0xffff_ffff || num_rows * num_cols > cell_count + docling.doc.MAX_GRID {
+        // docling-core refuses a table of more than a million positions, and an empty one stays.
+        doc.fill_table(table_id, [], 0, 0)
+        return true
+    }
+    let grid_filled: Vec<bool> = Vec.filled(num_rows * num_cols, false)
+
+    let table_count = doc.count(.Table)
+    let out_cells: Vec<docling.doc.Cell> = []
+    let start_row_span: i64 = 0
+    let row_idx: i64 = -1
+
+    for ri in 0..tr_nodes.len() {
+        let col_header = true
+        let row_header = true
+        for ci in 0..row_cells_list[ri].len() {
+            let cell_node = row_cells_list[ri][ci]
+            let (_, rs) = get_cell_spans(dom, jn, cell_node)
+            if dom.name(cell_node) == jn.td {
+                col_header = false
+                row_header = false
+            } else if rs == 1 {
+                row_header = false
+            }
+        }
+        if !row_header {
+            row_idx += 1
+            start_row_span = 0
+        } else {
+            start_row_span += 1
+        }
+
+        let col_idx: u64 = 0
+        for ci in 0..row_cells_list[ri].len() {
+            let cell_node = row_cells_list[ri][ci]
+            let segs = trim_segment_edges(
+                walk_table_cell(dom, names, jn, cell_node, 0, false, "", false, 0)
+            )
+
+            let plain_buf = std.bytes.Bytes.new()
+            extract_cell_plain_text(dom, names, jn, cell_node, false, 0, mut plain_buf)
+            let plain_trimmed = docling.text.strip(plain_buf.view_of())
+
+            let (cs_raw, rs_raw) = get_cell_spans(dom, jn, cell_node)
+            let rs_adj: i64 = if row_header { rs_raw.to_i64() - 1 } else { rs_raw.to_i64() }
+
+            let cur_row = row_idx + start_row_span
+            while col_idx < num_cols && cur_row >= 0 && cur_row.to_u64() < num_rows {
+                let gidx = cur_row.to_u64() * num_cols + col_idx
+                if gidx < grid_filled.len() && grid_filled[gidx] {
+                    col_idx += 1
+                } else {
+                    break
+                }
+            }
+
+            let rem_rows: i64 = num_rows.to_i64() - cur_row
+            let max_rs: i64 = if rem_rows > 1 { rem_rows } else { 1 }
+            let row_span: i64 = if rs_adj < max_rs { rs_adj } else { max_rs }
+            let rem_cols: i64 = num_cols.to_i64() - col_idx.to_i64()
+            let max_cs: i64 = if rem_cols > 1 { rem_cols } else { 1 }
+            let col_span: i64 = if cs_raw.to_i64() < max_cs { cs_raw.to_i64() } else { max_cs }
+
+            if row_span > 0 && col_span > 0 {
+                for r_off in 0..row_span.to_u64() {
+                    let rr = cur_row + r_off.to_i64()
+                    if rr < 0 || rr.to_u64() >= num_rows { continue }
+                    for c_off in 0..col_span.to_u64() {
+                        let cc = col_idx + c_off
+                        if cc >= num_cols { continue }
+                        let gidx = rr.to_u64() * num_cols + cc
+                        if gidx < grid_filled.len() { grid_filled[gidx] = true }
+                    }
+                }
+            }
+
+            let is_rich = false
+            for si in 0..segs.len() {
+                if segs[si].label != .Text || segs[si].fmt != 0 || segs[si].has_link {
+                    is_rich = true
+                    break
+                }
+            }
+
+            let rich_ref: u32 = docling.doc.NONE
+            if is_rich {
+                let gname = std.bytes.Bytes.new()
+                gname.push_str("rich_cell_group_")
+                gname.push_u64(table_count.to_u64())
+                gname.push_byte('_')
+                gname.push_u64(col_idx)
+                gname.push_byte('_')
+                gname.push_i64(cur_row)
+                let grp = doc.group(.Unspecified, gname.view_of(), table_id)
+                emit_inline(mut doc, grp, move segs, .Body, false)
+                rich_ref = grp
+            }
+
+            let flags: u8 = (if col_header { docling.doc.COL_HEADER } else { 0u8 })
+                | (if (!col_header) && dom.name(cell_node) == jn.th { docling.doc.ROW_HEADER } else { 0u8 })
+            let row_u32 = if cur_row < 0 { 0u32 } else { cur_row.to_u32() }
+            let rs_u32 = if row_span < 0 { 0u32 } else { row_span.to_u32() }
+            let cs_u32 = if col_span < 0 { 0u32 } else { col_span.to_u32() }
+            let text_span = doc.put(plain_trimmed)
+            out_cells.push(docling.doc.Cell {
+                row: row_u32
+                row_end: row_u32 + rs_u32
+                col: col_idx.to_u32()
+                col_end: col_idx.to_u32() + cs_u32
+                row_span: rs_u32
+                col_span: cs_u32
+                text: text_span
+                flags
+                rich: rich_ref
+            })
+        }
+    }
+
+    doc.fill_table(table_id, out_cells.view_of(), num_rows.to_u32(), num_cols.to_u32())
+    true
+}

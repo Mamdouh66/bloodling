@@ -1,0 +1,46 @@
+namespace docling.mathml
+
+priv fn inner(latex: str) -> str {
+    let b = std.bytes.Bytes.new()
+    if !push(mut b, latex, true) { return "error" }
+    let s = b.into_str() ?? ""
+    let start = "<math xmlns=\"http://www.w3.org/1998/Math/MathML\" display=\"inline\"><mrow>".len()
+    let end = std.bytes.find(s, start, s.len(), "</mrow><annotation")
+    s[start..end].clone()
+}
+
+test "letters, digits and scripts" {
+    assert inner("x_1^2") == "<msubsup><mi>x</mi><mn>1</mn><mn>2</mn></msubsup>"
+    assert inner("12.5") == "<mn>12.5</mn>"
+    assert inner("a<b") == "<mi>a</mi><mo>&#x0003C;</mo><mi>b</mi>"
+}
+
+test "the source is an annotation" {
+    let b = std.bytes.Bytes.new()
+    assert push(mut b, "a<b", false)
+    assert (b.into_str() ?? "").ends_with("</mrow><annotation encoding=\"TeX\">a&lt;b</annotation></math>")
+}
+
+test "matrices have alignment and lines" {
+    assert inner("\\begin{array}{c|c}a&b\\end{array}")
+        == "<mtable columnlines=\"solid\"><mtr><mtd columnalign=\"center\"><mi>a</mi></mtd><mtd columnalign=\"center\"><mi>b</mi></mtd></mtr></mtable>"
+}
+
+test "macros are expanded" {
+    assert inner("\\newcommand{\\two}[1]{#1#1}\\two{x}") == "<mi>x</mi><mi>x</mi>"
+}
+
+test "broken equations add nothing" {
+    let b = std.bytes.Bytes.new()
+    b.push_str("before")
+    for s in ["\\left(", "x_1_2", "\\begin{matrix}a", "\\def\\a{\\a\\a}\\a"] { assert !push(mut b, s, true) }
+    assert (b.into_str() ?? "") == "before"
+}
+
+test "deep nesting is an error, not a crash" {
+    let s = std.bytes.Bytes.new()
+    for _ in 0..40_000 { s.push_byte('{') }
+    for _ in 0..40_000 { s.push_byte('}') }
+    let b = std.bytes.Bytes.new()
+    assert !push(mut b, s, true)
+}

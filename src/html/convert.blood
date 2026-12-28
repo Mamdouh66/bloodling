@@ -1,0 +1,280 @@
+/// HTML to a document, as upstream's `html_backend.py` does it with its default options.
+namespace docling.html
+
+/// An image has taken the caption of this figure.
+priv const M_CAPTIONED: u8 = 1
+/// A form has used this element, so the walk leaves it out.
+priv const M_USED: u8 = 2
+
+/// State of a conversion. The tree is not part of it, because it does not change any more.
+priv struct Conv {
+    priv doc: docling.doc.Doc
+    /// The item that new items of each level go under, or `NONE`.
+    priv parents: Vec<u32>
+    /// The current level. Upstream's arithmetic can take it below zero.
+    priv level: i64 = 0
+    priv layer: docling.doc.Layer
+    priv style: Style
+    /// Text and runs of the block being read.
+    priv text: std.bytes.Bytes
+    priv runs: Vec<Run>
+    /// The runs of a block with whitespace settled; see `keep_run`.
+    priv kept: Vec<Run>
+    /// Whitespace came after the last kept run.
+    priv gap: bool = false
+    /// The index in `runs` that a word boundary comes before, or `NONE`.
+    priv edge: u32 = NONE
+    /// Items added so far. A walk leaves its own at the end, and the caller uses or drops them.
+    priv added: Vec<u32>
+    /// `M_` bits for each node of the tree.
+    priv marks: Vec<u8>
+    /// `parents` of the tables around the one at hand.
+    priv saved: Vec<u32>
+    /// Work that may still be spent on searches that can repeat, and the most text to make. Without the
+    /// two, nested tables and labels that many inputs share make huge results out of small files.
+    priv left: i64
+    priv max_pool: u64
+    priv last_a: u32 = NONE
+    priv last_target: docling.doc.Span
+    priv forms: Forms
+    /// Note the address of every picture.
+    priv sources: bool
+    priv labels: Option<AttrIndex> = .None
+    priv ids: Option<AttrIndex> = .None
+}
+
+/// What to make of an HTML text.
+@derive(Copy)
+pub struct Options {
+    /// Add the `<title>` as furniture.
+    pub title: bool = true
+    /// Take what comes before the first heading for furniture.
+    pub furniture: bool = true
+    /// Note the address of every picture in `Doc.images`.
+    pub sources: bool = false
+}
+
+/// Convert an HTML file.
+pub fn convert(data: [u8], info: docling.Info) -> docling.doc.Doc fails { docling.Error } {
+    read(data, info, Options {})?
+}
+
+priv fn read(data: [u8], info: docling.Info, opts: Options) -> docling.doc.Doc fails { docling.Error } {
+    let doc = docling.doc.Doc.new(info.stem())
+    doc.origin = .Some(docling.doc.Origin { mime: "text/html", hash: 0, filename: info.filename.clone() })
+    if is_utf8(data) { return fill(move doc, data, opts)? }
+    let text = decode(data)?
+    fill(move doc, text, opts)?
+}
+
+/// Convert HTML bytes (detecting/decoding encoding) and add them to an existing document.
+pub fn fill_bytes(move doc: docling.doc.Doc, data: [u8], opts: Options) -> docling.doc.Doc fails { docling.Error } {
+    if is_utf8(data) { return fill(move doc, data, opts)? }
+    let text = decode(data)?
+    fill(move doc, text, opts)?
+}
+
+/// Convert HTML text and add it to a document. The text must be valid UTF-8.
+pub fn fill(move doc: docling.doc.Doc, src: [u8], opts: Options) -> docling.doc.Doc fails { docling.Error } {
+    if src.len() > 0x4000_0000 { fail docling.Error.TooLarge { what: "HTML over 1 GB" } }
+    let d = parse(src)
+    let c = Conv {
+        doc: move doc
+        parents: Vec.filled<u32>(10, NONE)
+        layer: .Body
+        style: Style {}
+        text: std.bytes.Bytes.new()
+        runs: []
+        kept: []
+        added: []
+        marks: []
+        saved: []
+        left: 64 * src.len().to_i64() + 10_000_000
+        max_pool: 64 * src.len() + 16_000_000
+        last_target: docling.doc.NO_SPAN
+        forms: new_forms()
+        sources: opts.sources
+    }
+    if opts.title { add_document_title(mut c, d) }
+    let top = repair(mut d)
+    annotate(mut d)?
+    c.layer = if opts.furniture && has_heading(d, top) { .Furniture } else { .Body }
+    c.marks = Vec.filled<u8>(d.nodes.len(), 0)
+    walk(mut c, d, top, d.nodes[top.to_u64()].first, NONE, NO_TAG)
+    if is_over(c) { fail docling.Error.TooLarge { what: "HTML that repeats its content too often" } }
+    let Conv { doc: out, .. } = move c
+    out
+}
+
+/// Add the `<title>` as furniture.
+priv fn add_document_title(mut c: Conv, d: Dom) {
+    let t: u64 = 1
+    while t < d.nodes.len() && !(d.nodes[t].kind == K_TAG && d.nodes[t].tag == T_TITLE) { t += 1 }
+    if t == d.nodes.len() { return }
+    let from = c.doc.pool.len()
+    let k = d.nodes[t].first
+    while k != NONE {
+        let n = d.nodes[k.to_u64()]
+        let s = docling.text.strip(text_of(d, k))
+        if (n.kind == K_TEXT || n.kind == K_CDATA) && s.len() > 0 {
+            if c.doc.pool.len() > from { c.doc.pool.push_byte(' ') }
+            c.doc.pool.push_bytes(s)
+        }
+        k = n.next
+    }
+    let orig = since(c, from)
+    let text = clean_span(mut c, orig)
+    let _ = c.doc.add(docling.doc.Node { kind: .Text, label: .Title, layer: .Furniture, text, orig }, docling.doc.BODY)
+}
+
+/// Whether some heading ends the furniture: one that shows and does not become the text of a table
+/// cell or a list item.
+priv fn has_heading(d: Dom, top: u32) -> bool {
+    let id = following(d, top, top)
+    while id != NONE {
+        if has(d, id, F_HEADING) && !is_heading_text(d, id) {
+            let up = id
+            while up != top && (d.nodes[up.to_u64()].bits & N_INVISIBLE) == 0 { up = d.nodes[up.to_u64()].parent }
+            if up == top { return true }
+        }
+        id = following(d, id, top)
+    }
+    false
+}
+
+priv fn is_heading_text(d: Dom, id: u32) -> bool {
+    let up = d.nodes[id.to_u64()].parent
+    let item = NONE
+    let list = NONE
+    while up != NONE {
+        let tag = d.nodes[up.to_u64()].tag
+        if tag == T_TABLE || tag == T_DL { return true }
+        if item == NONE {
+            if tag == T_LI { item = up }
+        } else if list == NONE && (tag == T_UL || tag == T_OL || tag == T_MENU) {
+            list = up
+        }
+        up = d.nodes[up.to_u64()].parent
+    }
+    list != NONE && !is_tag(d, list, T_MENU)
+}
+
+/// The item at a level, or `NONE`.
+@inline
+priv fn at_level(c: Conv, level: i64) -> u32 {
+    if level < 0 || level.to_u64() >= c.parents.len() { NONE } else { c.parents[level.to_u64()] }
+}
+
+priv fn set_level(mut c: Conv, level: i64, id: u32) {
+    if level < 0 { return }
+    while level.to_u64() >= c.parents.len() { c.parents.push(NONE) }
+    c.parents[level.to_u64()] = id
+}
+
+/// The item that new items go under.
+@inline
+priv fn parent(c: Conv) -> u32 {
+    let p = at_level(c, c.level)
+    if p == NONE { docling.doc.BODY } else { p }
+}
+
+/// Make `id` the parent of what follows.
+priv fn open_level(mut c: Conv, id: u32) {
+    set_level(mut c, c.level + 1, id)
+    c.level += 1
+}
+
+/// Leave a level the way upstream does after a list or a `<details>`: it forgets the level below, not
+/// the one it leaves.
+priv fn close_level(mut c: Conv) {
+    set_level(mut c, c.level + 1, NONE)
+    c.level -= 1
+}
+
+/// Leave a level and forget its item.
+priv fn drop_level(mut c: Conv) {
+    set_level(mut c, c.level, NONE)
+    c.level -= 1
+}
+
+@inline
+priv fn fmt_bits(fmt: u8) -> u8 { if fmt == 0 { 0 } else { fmt | docling.doc.PLAIN } }
+
+/// Add a text item with the given label under `under`.
+priv fn add_item(mut c: Conv, label: docling.doc.Label, r: Run, under: u32) -> u32 {
+    let orig = span_of(r)
+    let text = clean_span(mut c, orig)
+    c.doc.add(docling.doc.Node {
+        kind: .Text
+        label
+        layer: c.layer
+        fmt: fmt_bits(r.fmt)
+        text
+        orig: if orig.len == 0 { text } else { orig }
+        href: r.link
+    }, under)
+}
+
+priv fn add_group(mut c: Conv, label: docling.doc.Label, name: str) -> u32 {
+    let g = c.doc.group(label, name, parent(c))
+    c.doc.set_layer(g, c.layer)
+    g
+}
+
+/// Whether the walk leaves out an element: it is hidden, or a form has used it.
+@inline
+priv fn is_suppressed(c: Conv, d: Dom, id: u32) -> bool {
+    if (d.nodes[id.to_u64()].bits & N_INVISIBLE) != 0 { return true }
+    (c.marks[id.to_u64()] & M_USED) != 0
+}
+
+@inline
+priv fn is_over(c: Conv) -> bool { c.left < 0 || c.doc.pool.len() > c.max_pool }
+
+/// `_is_checkbox_label_container`: an option with a checkbox in it.
+@inline
+priv fn is_check_container(d: Dom, id: u32) -> bool {
+    (d.nodes[id.to_u64()].bits & (N_CHECK_BOX | N_CHECK_CHILD)) == (N_CHECK_BOX | N_CHECK_CHILD)
+}
+
+/// `_is_checkbox_label_tag`: the text of a checkbox, which goes with the checkbox.
+@inline
+priv fn is_check_label(d: Dom, id: u32) -> bool {
+    let n = d.nodes[id.to_u64()]
+    if (n.bits & N_CHECK_ANY) != 0 { return false }
+    (n.bits & N_CHECK_LABEL) != 0 || (n.parent != NONE && is_check_container(d, n.parent))
+}
+
+/// All the text below a node (`HTMLDocumentBackend.get_text`). Paragraphs, items and cells are set off
+/// with spaces, and a line break is a newline.
+priv fn push_text(mut out: std.bytes.Bytes, d: Dom, id: u32) {
+    let n = d.nodes[id.to_u64()]
+    if n.kind != K_TAG {
+        if n.kind == K_TEXT || n.kind == K_SPECIAL { push_unmarked(mut out, text_of(d, id)) }
+        return
+    }
+    let k = n.first
+    let filled = false
+    while k != NONE {
+        let child = d.nodes[k.to_u64()]
+        let is_block = child.kind == K_TAG && (TAG_FLAGS[child.tag.to_u64()] & F_TEXT_BLOCK) != 0
+        if is_block && filled && docling.text.space_len_end(out) == 0 { out.push_byte(' ') }
+        let before = out.len()
+        push_text(mut out, d, k)
+        if child.kind == K_TAG || child.kind == K_TEXT || child.kind == K_SPECIAL { filled = out.len() > before }
+        k = child.next
+    }
+    if (TAG_FLAGS[n.tag.to_u64()] & F_TEXT_BLOCK) != 0 { out.push_byte(' ') }
+}
+
+/// Append text with a newline for each `<br>`.
+priv fn push_unmarked(mut out: std.bytes.Bytes, s: [u8]) {
+    let i: u64 = 0
+    while true {
+        let k = s.find(i, s.len(), BR_MARK)
+        out.push_bytes(s[i..k])
+        if k == s.len() { return }
+        out.push_byte('\n')
+        i = k + 3
+    }
+}

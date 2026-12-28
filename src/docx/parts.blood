@@ -1,0 +1,139 @@
+/// The parts of a Word package: XML trees and the relationships between them.
+namespace docling.docx
+
+/// An absent number.
+const NO: i64 = -9_223_372_036_854_775_807
+const NONE: u32 = 0xFFFF_FFFF
+
+struct Rel {
+    /// The last segment of the relationship type, such as `image`. Strict and transitional files differ
+    /// only in front of it.
+    kind: str
+    /// The part name for an internal target, else the address as it is.
+    target: str
+    external: bool
+}
+
+struct Rels {
+    ids: docling.xml.Names
+    /// Indexed by the number of the id in `ids`; entry 0 is not used.
+    items: Vec<Rel>
+}
+
+/// One XML part and its relationships.
+struct Part {
+    name: str
+    dom: docling.xml.Dom
+    rels: Rels
+}
+
+fn Rels.none() -> Rels { Rels { ids: docling.xml.Names.new(), items: [] } }
+
+/// The index of a relationship, or 0.
+fn Rels.find(r: Rels, id: [u8]) -> u64 { r.ids.find(id).to_u64() }
+
+/// The target of the first internal relationship of a type, or an empty string.
+fn Rels.by_kind(r: Rels, kind: str) -> str {
+    for i in 1..r.items.len() {
+        if r.items[i].kind == kind && !r.items[i].external { return r.items[i].target.clone() }
+    }
+    ""
+}
+
+/// `word/_rels/document.xml.rels` for `word/document.xml`.
+priv fn rels_name(part: str) -> str {
+    let file = docling.file_name(part)
+    let dir = part[0..part.len() - file.len()]
+    "${dir}_rels/$file.rels"
+}
+
+/// Resolve a target against the folder of the part that names it.
+fn resolve(part: str, target: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let t: [u8] = target
+    if t.len() > 0 && t[0] == '/' {
+        t = t[1..]
+    } else {
+        let dir = part.len() - docling.file_name(part).len()
+        out.push_str(part[0..dir])
+    }
+    let i: u64 = 0
+    while i < t.len() {
+        let e = std.bytes.find_byte(t, i, t.len(), '/')
+        let step = t[i..e]
+        i = e + 1
+        if std.bytes.eq(step, ".") || step.len() == 0 { continue }
+        if std.bytes.eq(step, "..") {
+            // `out` ends with a slash or is empty.
+            let n = out.len()
+            if n > 0 { n -= 1 }
+            while n > 0 && out.byte(n - 1) != '/' { n -= 1 }
+            out.truncate(n)
+            continue
+        }
+        out.push_bytes(step)
+        if e < t.len() { out.push_byte('/') }
+    }
+    out.into_str() ?? ""
+}
+
+/// The relationships of a part. A missing or broken file means none.
+fn load_rels(mut z: docling.zip.Zip, part: str) -> Rels fails { docling.Error } {
+    let rels = Rels.none()
+    let data = z.read(rels_name(part))? ?? return rels
+    let names = docling.xml.Names.new()
+    let d = docling.xml.parse(mut names, move data, docling.xml.Options {})?
+    let rel = names.id("pr:Relationship")
+    let id = names.id("Id")
+    let kind = names.id("Type")
+    let target = names.id("Target")
+    let mode = names.id("TargetMode")
+    rels.items.push(Rel { kind: "", target: "", external: true })
+    for i in 0u32..d.len() {
+        if d.name(i) != rel { continue }
+        let to = d.attr(i, target) ?? continue
+        let key = d.attr(i, id) ?? continue
+        let external = std.bytes.eq(d.attr(i, mode) ?? "", "External")
+        // Upstream drops relationships to a place in the same part.
+        if !external && to.len() > 0 && to[0] == '#' { continue }
+        let full = std.bytes.to_str(d.attr(i, kind) ?? "") ?? ""
+        let text = std.bytes.to_str(to) ?? ""
+        let item = Rel {
+            kind: docling.file_name(full).to_owned()
+            target: if external { text } else { resolve(part, text) }
+            external
+        }
+        let at = rels.ids.id(key).to_u64()
+        if at < rels.items.len() { rels.items[at] = item } else { rels.items.push(item) }
+    }
+    rels
+}
+
+/// A decimal attribute value as Python's `int()` reads it, or `NO`.
+fn parse_int(s: [u8]) -> i64 {
+    let t = docling.text.strip(s)
+    let i: u64 = 0
+    let minus = false
+    if t.len() > 0 && (t[0] == '-' || t[0] == '+') {
+        minus = t[0] == '-'
+        i = 1
+    }
+    if i == t.len() { return NO }
+    let n: i64 = 0
+    // Python int accepts decimal digits from every script. Limit digits, not UTF-8 bytes.
+    let digits: u64 = 0
+    while i < t.len() {
+        let c = docling.text.char_at(t, i)
+        if digits == 18 || !docling.unicode.is_decimal(c) { return NO }
+        n = n * 10 + docling.unicode.decimal_value(c).to_i64()
+        digits += 1
+        i += docling.text.char_len(t, i)
+    }
+    if minus { -n } else { n }
+}
+
+/// An on/off attribute: `None` counts as on, because the element alone switches the property on.
+fn is_on(v: Option<[u8]>) -> bool {
+    if v is .Some(s) { return std.bytes.eq(s, "1") || std.bytes.eq(s, "true") || std.bytes.eq(s, "on") }
+    true
+}

@@ -1,0 +1,40 @@
+namespace docling.html
+
+/// A PNG with one pixel.
+priv fn pixel() -> Vec<u8> {
+    b"\x89\x50\x4e\x47\x0d\x0a\x1a\x0a\x00\x00\x00\x0d\x49\x48\x44\x52\x00\x00\x00\x01\x00\x00\x00\x01\x08\x02\x00\x00\x00\x90\x77\x53\xde\x00\x00\x00\x0c\x49\x44\x41\x54\x78\x9c\x63\x38\xc1\xcc\x02\x00\x02\x66\x00\xd0\x84\x37\x11\xbf\x00\x00\x00\x00\x49\x45\x4e\x44\xae\x42\x60\x82".to_vec()
+}
+
+priv fn widths(page: str) -> str needs { std.sys.Fs } fails { docling.Error } {
+    let d = convert_with_images(page, docling.Info { filename: "p.html", dir: "/site/pages" })?
+    let out = ""
+    for n in d.nodes {
+        if !(n.kind is .Picture) { continue }
+        out.push(if n.image == NONE { "- " } else { "${d.images[n.image.to_u64()].width.to_u64()} " })
+    }
+    out
+}
+
+test "pictures come from the folder of the page only" {
+    provide { std.sys.MemFs() } {
+        let picture = pixel()
+        std.sys.Fs.make_dir_all("/site/pages/a b")?
+        for path in ["/site/out.png", "/site/pages/a.png", "/site/pages/a b/c.png", "/site/pages2.png"] {
+            std.sys.Fs.write(path, picture.clone())?
+        }
+        std.sys.Fs.write("/site/pages/cut.png", picture[..picture.len() - 20].to_vec())?
+        assert widths("<img src=a.png><img src='a%20b/c.png?q#f'><img src=' ./a%20b/../a.png '><img src=../pages/a.png>")? == "1 1 1 1 "
+        assert widths("<img src=../out.png><img src=../pages2.png><img src=/site/pages/a.png><img src=%2e%2e/out.png>")? == "- - - - "
+        assert widths("<img src=cut.png><img src=none.png><img src=.><img><img src=http://x/a.png><img src=//x/a.png>")? == "- - - - - - "
+    }
+}
+
+test "pictures inside an address" {
+    provide { std.sys.MemFs() } {
+        let text = std.bytes.Bytes.new()
+        docling.base64.encode(mut text, pixel())
+        let s = text.to_str()?
+        assert widths("<img src='data:image/png;base64,$s'><img src='DATA:IMAGE/x;y;BASE64,$s'>")? == "1 1 "
+        assert widths("<img src='data:image/png;base64,${s}A'><img src='data:image/png,$s'><img src='data:'><img src='data:image/png;base64,'>")? == "- - - - "
+    }
+}

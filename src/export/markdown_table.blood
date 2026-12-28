@@ -1,0 +1,550 @@
+/// Tables: one header row, padded or compact columns, and nested tables flattened to text.
+///
+/// Upstream formats padded tables with the `tabulate` package. The widths and the right alignment of
+/// numeric columns follow that package.
+namespace docling.markdown
+
+/// Texts of the cells of one table while it is being written.
+struct Rows {
+    grid: docling.doc.Grid
+    /// Finished text of rich cells and of a header made from several rows.
+    text: std.bytes.Bytes
+    /// For each cell of the table, its text in `text`. Empty if the table has no rich cells.
+    rich: Vec<docling.doc.Span>
+    start: u32
+    /// Header texts in `text`, one per column.
+    head: Vec<docling.doc.Span>
+    /// First body row.
+    body: u64
+}
+
+fn Md.table(mut m: Md, d: docling.doc.Doc, id: u32, ctx: Ctx) -> u32 {
+    let n = d.nodes[id.to_u64()]
+    if ctx.nested {
+        docling.doc.mark_below(mut m.flags, d, id, VISITED, true)
+        m.collect(d, id, 0)
+        return id
+    }
+    let start = m.out.len()
+    let first = m.captions(d, id, ctx)
+    if !m.has(id, EXCLUDED) {
+        let before = m.sep(start, "\n\n")
+        let at = m.out.len()
+        if m.opts.chunk {
+            m.triplets(d, n.table)
+        } else {
+            m.table_body(d, n.table, m.opts.compact_tables)
+        }
+        if m.out.len() == at { m.out.truncate(before) } else { m.span(id) }
+    }
+    m.footnotes(d, id, start)
+    if first == NONE { id } else { first }
+}
+
+/// Write all text below a node on one line, tables included.
+fn Md.collect(mut m: Md, d: docling.doc.Doc, id: u32, depth: u32) {
+    if depth > docling.MAX_DEPTH { return }
+    let n = d.nodes[id.to_u64()]
+    let start = m.out.len()
+    if n.kind is .Table {
+        if m.has(id, EXCLUDED) { return }
+        let t = d.tables[n.table.to_u64()]
+        let grid = docling.doc.Grid.new(d, n.table)
+        for r in 0..t.rows.to_u64() {
+            for c in 0..t.cols.to_u64() {
+                if m.full() { return }
+                let cell = grid.cell(d, r, c)
+                if cell.rich != NONE && (cell.row.to_u64() != r || cell.col.to_u64() != c) { continue }
+                let before = m.sep(start, " ")
+                let at = m.out.len()
+                if cell.rich != NONE { m.collect(d, cell.rich, depth + 1) } else { m.out.push_bytes(d.get(cell.text)) }
+                if m.out.len() == at { m.out.truncate(before) }
+            }
+        }
+        return
+    }
+    if n.kind is .Text && !m.has(id, EXCLUDED) { m.out.push_bytes(d.get(n.text)) }
+    let sep: view str = if n.kind is .Group && n.label is .Inline { "" } else { " " }
+    let c = n.first
+    while c != NONE {
+        let before = m.sep(start, sep)
+        let at = m.out.len()
+        m.collect(d, c, depth + 1)
+        if m.out.len() == at { m.out.truncate(before) }
+        c = d.nodes[c.to_u64()].next
+    }
+}
+
+/// The raw text of a grid position.
+@inline
+fn Rows.at(t: Rows, d: docling.doc.Doc, row: u64, col: u64) -> [u8] from { t, d } {
+    let i = t.grid.index(row, col)
+    if i == NONE { return d.pool.view_range(0, 0) }
+    let c = d.cells[i.to_u64()]
+    if c.rich == NONE { return d.get(c.text) }
+    let s = t.rich[(i - t.start).to_u64()]
+    t.text.view_range(s.off.to_u64(), s.off.to_u64() + s.len.to_u64())
+}
+
+/// How many leading rows form the header of a Markdown table: one row if the table marks no header at all.
+priv fn header_rows(d: docling.doc.Doc, g: docling.doc.Grid, t: docling.doc.Table) -> u64 {
+    let (count, marked_later) = marked_rows(d, g, t)
+    if count == 0 && !marked_later { 1 } else { count }
+}
+
+/// How many leading rows are marked as a header (`TableData._count_column_header_rows`), and whether a row after the
+/// first has marked cells.
+priv fn marked_rows(d: docling.doc.Doc, g: docling.doc.Grid, t: docling.doc.Table) -> (u64, bool) {
+    let first_col = std.u32.MAX
+    let flagged = false
+    for i in t.start..t.start + t.count {
+        let c = d.cells[i.to_u64()]
+        first_col = std.num.min(first_col, c.col)
+        if c.flags & docling.doc.COL_HEADER != 0 { flagged = true }
+    }
+    if !flagged || g.rows == 0 { return (0, false) }
+    // A flagged cell that starts in the leading column on a later row means a column of row headers.
+    let below = false
+    let flagged_later = false
+    for r in 1..g.rows {
+        for c in 0..g.cols {
+            let i = g.index(r, c)
+            if i == NONE { continue }
+            let cell = d.cells[i.to_u64()]
+            if cell.flags & docling.doc.COL_HEADER == 0 { continue }
+            flagged_later = true
+            if cell.col == first_col && cell.row.to_u64() == r { below = true }
+        }
+        if below { break }
+    }
+    let count: u64 = 0
+    for r in 0..g.rows {
+        let header = false
+        let body = false
+        for c in 0..g.cols {
+            let i = g.index(r, c)
+            if i == NONE { continue }
+            let cell = d.cells[i.to_u64()]
+            if cell.row.to_u64() != r { continue }
+            if cell.flags & docling.doc.COL_HEADER != 0 { header = true }
+            else if (r > 0 || below) && cell.col != first_col && docling.text.strip(d.get(cell.text)).len() > 0 { body = true }
+        }
+        if !header || body { break }
+        count += 1
+    }
+    (count, flagged_later)
+}
+
+/// Write a table as `row, column = value. row, column = value`, with the texts of the first column and of the
+/// header. If nothing comes out, the content of rich cells counts as not visited.
+fn Md.triplets(mut m: Md, d: docling.doc.Doc, table: u32) {
+    let t = d.tables[table.to_u64()]
+    if t.rows == 0 || t.cols == 0 { return }
+    let start = m.out.len()
+    let mark = m.trail.len()
+    let rows = Rows {
+        grid: docling.doc.Grid.new(d, table)
+        text: std.bytes.Bytes.new()
+        rich: []
+        start: t.start
+        head: []
+        body: 0
+    }
+    let (header, _) = marked_rows(d, rows.grid, t)
+    rows.body = header
+    // The header comes first: cells are written once, in this order.
+    m.rich_cells(d, t, mut rows, Ctx {})
+    let cols = rows.grid.cols
+    let name = std.bytes.Bytes.new()
+    for c in 0..cols {
+        name.clear()
+        if rows.body == 0 { name.push_u64(c) }
+        for r in 0..rows.body {
+            let i = rows.grid.index(r, c)
+            if i != NONE && d.cells[i.to_u64()].row.to_u64() != r { continue }
+            if name.len() > 0 { name.push_byte('.') }
+            name.push_bytes(rows.at(d, r, c))
+        }
+        let s = docling.text.strip(name)
+        // Headers that span columns are copied into each of them. All of them end up in the output.
+        if rows.text.len() + s.len() > m.opts.max_bytes {
+            m.over = true
+            return
+        }
+        let off = rows.text.len()
+        rows.text.push_bytes(s)
+        rows.head.push(docling.doc.Span { off: off.to_u32(), len: s.len().to_u32() })
+    }
+    if rows.body == rows.grid.rows {
+        for c in 0..cols {
+            if rows.header(c).len() == 0 { continue }
+            if m.out.len() > start { m.out.push_str(". ") }
+            m.out.push_bytes(rows.header(c))
+        }
+    } else if cols == 1 {
+        // The first row names the column.
+        let first = docling.text.strip(rows.at(d, rows.body, 0))
+        if rows.grid.rows == rows.body + 1 { m.out.push_bytes(first) }
+        for r in rows.body + 1..rows.grid.rows {
+            if m.full() { return }
+            if m.out.len() > start { m.out.push_str(". ") }
+            m.out.push_bytes(first)
+            m.out.push_str(" = ")
+            m.out.push_bytes(docling.text.strip(rows.at(d, r, 0)))
+        }
+    } else {
+        for r in rows.body..rows.grid.rows {
+            let label = docling.text.strip(rows.at(d, r, 0))
+            for c in 1..cols {
+                if m.full() { return }
+                if m.out.len() > start { m.out.push_str(". ") }
+                m.out.push_bytes(label)
+                m.out.push_str(", ")
+                m.out.push_bytes(rows.header(c))
+                m.out.push_str(" = ")
+                m.out.push_bytes(docling.text.strip(rows.at(d, r, c)))
+            }
+        }
+    }
+    if m.out.len() > start { return }
+    for i in mark..m.trail.len() {
+        let id = m.trail[i].to_u64()
+        m.flags[id] = m.flags[id] & ~VISITED
+    }
+    m.trail.truncate(mark)
+}
+
+/// Append a cell's text on one line, with pipes as entities.
+priv fn push_cell(mut out: std.bytes.Bytes, s: [u8]) {
+    let i: u64 = 0
+    while i < s.len() {
+        let e = std.bytes.find_byte2(s, i, s.len(), '|', '\n')
+        out.push_bytes(s[i..e])
+        if e == s.len() { return }
+        if s[e] == '|' { out.push_str("&#124;") } else { out.push_byte(' ') }
+        i = e + 1
+    }
+}
+
+/// The width of a cell in characters, as `push_cell` writes it.
+priv fn cell_width(s: [u8]) -> u64 {
+    docling.text.count_chars(s) + std.bytes.count_byte(s, '|') * 5
+}
+
+/// Write the content of each rich cell into `rows.text`.
+priv fn Md.rich_cells(mut m: Md, d: docling.doc.Doc, t: docling.doc.Table, mut rows: Rows, inner: Ctx) {
+    let any_rich = false
+    for i in t.start..t.start + t.count { if d.cells[i.to_u64()].rich != NONE { any_rich = true } }
+    if !any_rich { return }
+    rows.rich = Vec.filled(t.count.to_u64(), docling.doc.NO_SPAN)
+    let spans = m.spans.len()
+    for r in 0..rows.grid.rows {
+        for c in 0..rows.grid.cols {
+            let i = rows.grid.index(r, c)
+            if i == NONE { continue }
+            let cell = d.cells[i.to_u64()]
+            let k = (i - t.start).to_u64()
+            if cell.rich == NONE || rows.rich[k].is_some() { continue }
+            let at = m.out.len()
+            let _ = m.node(d, cell.rich, inner)
+            let off = rows.text.len()
+            rows.text.push_bytes(m.out.view_range(at, m.out.len()))
+            m.out.truncate(at)
+            rows.rich[k] = docling.doc.Span { off: off.to_u32(), len: (rows.text.len() - off).to_u32() }
+        }
+    }
+    m.spans.truncate(spans)
+}
+
+/// Fill in the rich cells and the header.
+fn Md.prepare(mut m: Md, d: docling.doc.Doc, table: u32) -> Rows {
+    let t = d.tables[table.to_u64()]
+    let rows = Rows {
+        grid: docling.doc.Grid.new(d, table)
+        text: std.bytes.Bytes.new()
+        rich: []
+        start: t.start
+        head: []
+        body: 0
+    }
+    m.rich_cells(d, t, mut rows, Ctx { cell: true, nested: true })
+    let n = header_rows(d, rows.grid, t)
+    rows.body = n
+    let joined = std.bytes.Bytes.new()
+    let last = std.bytes.Bytes.new()
+    let part = std.bytes.Bytes.new()
+    for c in 0..rows.grid.cols {
+        joined.clear()
+        last.clear()
+        for r in 0..std.num.min(n, rows.grid.rows) {
+            part.clear()
+            push_cell(mut part, rows.at(d, r, c))
+            if part.len() == 0 || (joined.len() > 0 && std.bytes.eq(part, last)) { continue }
+            if joined.len() > 0 { joined.push_str(" - ") }
+            joined.push_bytes(part)
+            last.clear()
+            last.push_bytes(part)
+        }
+        if rows.text.len() + joined.len() > m.opts.max_bytes { m.over = true }
+        if m.over { joined.clear() }
+        let off = rows.text.len()
+        rows.text.push_bytes(joined)
+        rows.head.push(docling.doc.Span { off: off.to_u32(), len: joined.len().to_u32() })
+    }
+    rows
+}
+
+fn Md.table_body(mut m: Md, d: docling.doc.Doc, table: u32, compact: bool) {
+    let t = d.tables[table.to_u64()]
+    if t.rows == 0 || t.cols == 0 { return }
+    let rows = m.prepare(d, table)
+    let cols = rows.grid.cols
+    if compact {
+        for c in 0..cols {
+            m.out.push_str(if c == 0 { "| " } else { " | " })
+            m.out.push_bytes(docling.text.strip(rows.header(c)))
+        }
+        m.out.push_str(" |\n")
+        for c in 0..cols { m.out.push_str(if c == 0 { "| -" } else { " | -" }) }
+        m.out.push_str(" |")
+        for r in rows.body..rows.grid.rows {
+            m.out.push_byte('\n')
+            for c in 0..cols {
+                if m.full() { return }
+                m.out.push_str(if c == 0 { "| " } else { " | " })
+                push_cell(mut m.out, docling.text.strip(rows.at(d, r, c)))
+            }
+            m.out.push_str(" |")
+        }
+        return
+    }
+    let widths: Vec<u64> = Vec.with_capacity(cols)
+    let right: Vec<bool> = Vec.with_capacity(cols)
+    for c in 0..cols {
+        let w = docling.text.count_chars(rows.header(c)) + 2
+        let numbers = false
+        let text = false
+        for r in rows.body..rows.grid.rows {
+            let s = rows.at(d, r, c)
+            w = std.num.max(w, cell_width(docling.text.strip(s)))
+            if text || s.len() == 0 || std.bytes.eq(s, "True") || std.bytes.eq(s, "False") { continue }
+            if is_number(s) { numbers = true } else { text = true }
+        }
+        widths.push(w)
+        right.push(numbers && !text)
+    }
+    if m.has_returns(d) && rows.has_break(d) {
+        m.broken_rows(d, rows, right)
+        return
+    }
+    for c in 0..cols {
+        if m.full() { return }
+        let s = rows.header(c)
+        m.padded(s, docling.text.count_chars(s), widths[c], right[c], false)
+    }
+    m.out.push_str("|\n")
+    for c in 0..cols {
+        if m.full() { return }
+        m.out.push_byte('|')
+        let at = m.out.len()
+        m.out.resize(at + widths[c] + 2, '-')
+    }
+    m.out.push_byte('|')
+    for r in rows.body..rows.grid.rows {
+        m.out.push_byte('\n')
+        for c in 0..cols {
+            if m.full() { return }
+            let s = docling.text.strip(rows.at(d, r, c))
+            m.padded(s, cell_width(s), widths[c], right[c], true)
+        }
+        m.out.push_byte('|')
+    }
+}
+
+/// Whether any text of the document has a carriage return.
+fn Md.has_returns(mut m: Md, d: docling.doc.Doc) -> bool {
+    if m.returns == 0 { m.returns = if std.bytes.find_byte(d.pool.view_of(), 0, d.pool.len(), '\r') < d.pool.len() { 2 } else { 1 } }
+    m.returns == 2
+}
+
+/// Whether a cell has a carriage return. Line feeds are spaces by now.
+priv fn Rows.has_break(t: Rows, d: docling.doc.Doc) -> bool {
+    if t.text.view_of().find_byte(0, t.text.len(), '\r') < t.text.len() { return true }
+    for r in t.body..t.grid.rows {
+        for c in 0..t.grid.cols {
+            let s = docling.text.strip(t.at(d, r, c))
+            if s.find_byte(0, s.len(), '\r') < s.len() { return true }
+        }
+    }
+    false
+}
+
+/// Write a padded table with carriage returns in its cells. `tabulate` starts a new row of the output at each of them.
+priv fn Md.broken_rows(mut m: Md, d: docling.doc.Doc, rows: Rows, right: [bool]) {
+    let cols = rows.grid.cols
+    let count = rows.grid.rows - std.num.min(rows.body, rows.grid.rows) + 1
+    // The texts of the header and of all cells below it, and where each one ends.
+    let texts = std.bytes.Bytes.new()
+    let ends: Vec<u64> = Vec.with_capacity(count * cols + 1)
+    ends.push(0)
+    let widths: Vec<u64> = Vec.filled(cols, 0)
+    for r in 0..count {
+        for c in 0..cols {
+            if texts.len() > m.opts.max_bytes { m.over = true }
+            if m.full() { return }
+            let at = texts.len()
+            if r == 0 { texts.push_bytes(rows.header(c)) } else { push_cell(mut texts, docling.text.strip(rows.at(d, rows.body + r - 1, c))) }
+            ends.push(texts.len())
+            let s = texts.view_range(at, texts.len())
+            let i: u64 = 0
+            while i <= s.len() {
+                let e = s.find_byte(i, s.len(), '\r')
+                widths[c] = std.num.max(widths[c], docling.text.count_chars(s[i..e]) + if r == 0 { 2 } else { 0 })
+                i = e + 1
+            }
+        }
+    }
+    let next: Vec<u64> = Vec.filled(cols, 0)
+    for r in 0..count {
+        for c in 0..cols { next[c] = ends[r * cols + c] }
+        while true {
+            let left = false
+            for c in 0..cols { if next[c] < ends[r * cols + c + 1] { left = true } }
+            if !left { break }
+            if r > 0 { m.out.push_byte('\n') }
+            for c in 0..cols {
+                if m.full() { return }
+                let s = texts.view_range(next[c], ends[r * cols + c + 1])
+                let (e, after) = docling.text.line_end(s, 0)
+                m.padded(s[..e], docling.text.count_chars(s[..e]), widths[c], right[c], false)
+                next[c] += after
+            }
+            m.out.push_byte('|')
+            if r == 0 { m.out.push_byte('\n') }
+        }
+        if r > 0 { continue }
+        for c in 0..cols {
+            m.out.push_byte('|')
+            let at = m.out.len()
+            m.out.resize(at + widths[c] + 2, '-')
+        }
+        m.out.push_byte('|')
+    }
+}
+
+fn Rows.header(t: Rows, col: u64) -> [u8] {
+    let s = t.head[col]
+    t.text.view_range(s.off.to_u64(), s.off.to_u64() + s.len.to_u64())
+}
+
+/// Write `| text ` with spaces up to the column's width.
+fn Md.padded(mut m: Md, s: [u8], width: u64, column: u64, right: bool, raw: bool) {
+    m.out.push_str("| ")
+    let gap = if column > width { column - width } else { 0 }
+    if right { m.spaces(gap) }
+    if raw { push_cell(mut m.out, s) } else { m.out.push_bytes(s) }
+    if !right { m.spaces(gap) }
+    m.out.push_byte(' ')
+}
+
+fn Md.spaces(mut m: Md, n: u64) {
+    let at = m.out.len()
+    m.out.resize(at + n, ' ')
+}
+
+/// Whether `tabulate` takes a text for a number: what Python's `int` or `float` accept, except an
+/// overflow to infinity, or digits with thousands separators.
+priv fn is_number(all: [u8]) -> bool {
+    if has_separators(all) { return true }
+    let s = docling.text.strip(all)
+    let i: u64 = 0
+    if i < s.len() && (s[i] == '+' || s[i] == '-') { i += 1 }
+    let body = s[i..]
+    if body.len() == 0 { return false }
+    if std.text.is_ascii_alpha(body[0]) {
+        // Only the exact words count, and only without a plus sign.
+        if i == 1 && s[0] == '+' { return false }
+        if all.len() != s.len() { return false }
+        return is_word(body, "inf") || (i == 0 && is_word(body, "nan"))
+    }
+    let digits = digit_run(body, 0)
+    let p = digits
+    let any = digits > 0
+    let integer = true
+    if p < body.len() && body[p] == '.' {
+        integer = false
+        let q = digit_run(body, p + 1)
+        if q > p + 1 { any = true }
+        p = q
+    }
+    if !any { return false }
+    if p < body.len() && (body[p] == 'e' || body[p] == 'E') {
+        integer = false
+        let q = p + 1
+        if q < body.len() && (body[q] == '+' || body[q] == '-') { q += 1 }
+        let e = digit_run(body, q)
+        if e == q { return false }
+        p = e
+    }
+    if p != body.len() { return false }
+    // An integer always counts. A float does unless it overflows.
+    integer || is_finite_number(body)
+}
+
+priv fn is_word(s: [u8], word: [u8]) -> bool {
+    if s.len() != word.len() { return false }
+    for i in 0..s.len() { if std.text.ascii_lower(s[i]) != word[i] { return false } }
+    true
+}
+
+/// The end of a run of digits with single underscores between them, as Python literals allow.
+priv fn digit_run(s: [u8], from: u64) -> u64 {
+    let i = from
+    while i < s.len() {
+        if std.text.is_ascii_digit(s[i]) {
+            i += 1
+            continue
+        }
+        if s[i] < 0x80 {
+            if s[i] == '_' && i > from && i + 1 < s.len() && std.text.is_ascii_digit(s[i + 1]) {
+                i += 1
+                continue
+            }
+            return i
+        }
+        if !docling.unicode.is_decimal(docling.text.char_at(s, i)) { return i }
+        i += docling.text.char_len(s, i)
+    }
+    std.num.min(i, s.len())
+}
+
+priv fn is_finite_number(s: [u8]) -> bool {
+    let clean = std.bytes.Bytes.new()
+    for c in s { if c != '_' { clean.push_byte(c) } }
+    let text = clean.to_str() catch { _ => return false }
+    let x = std.num.parse_f64(text) catch { _ => return true }
+    x.is_finite()
+}
+
+/// Matches `^(([+-]?[0-9]{1,3})(?:,([0-9]{3}))*)?(?(1)\.[0-9]*|\.[0-9]+)?$`. Line breaks are spaces by the time upstream
+/// asks, so one at the end does not match.
+priv fn has_separators(s: [u8]) -> bool {
+    let n = s.len()
+    let i: u64 = 0
+    if i < n && (s[i] == '+' || s[i] == '-') { i += 1 }
+    let from = i
+    while i < n && i < from + 3 && std.text.is_ascii_digit(s[i]) { i += 1 }
+    let whole = i > from
+    if whole {
+        while i + 3 < n && s[i] == ',' && std.text.is_ascii_digit(s[i + 1]) && std.text.is_ascii_digit(s[i + 2])
+            && std.text.is_ascii_digit(s[i + 3]) { i += 4 }
+    } else if from > 0 {
+        return false
+    }
+    if i == n { return true }
+    if s[i] != '.' { return false }
+    i += 1
+    let frac = i
+    while i < n && std.text.is_ascii_digit(s[i]) { i += 1 }
+    i == n && (whole || i > frac)
+}

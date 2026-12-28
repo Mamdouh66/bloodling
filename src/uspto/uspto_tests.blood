@@ -1,0 +1,177 @@
+/// Unit tests for `docling.uspto` (APS text format, entity tables, raw table extraction).
+namespace docling.uspto
+
+test "superscript subscript and math italic tables" {
+    let sup = apply_superscript("0123456789+-=−()aoin")
+    let sup_s = std.text.from_utf8_slice(sup.view_of())?
+    assert(sup_s == "⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻⁼⁻⁽⁾ªºⁱⁿ")
+
+    let sub = apply_subscript("0123456789+-=−()aeox")
+    let sub_s = std.text.from_utf8_slice(sub.view_of())?
+    assert(sub_s == "₀₁₂₃₄₅₆₇₈₉₊₋₌₋₍₎ₐₑₒₓ")
+
+    // Italic 'h' must be U+210E (Planck constant), never unassigned U+1D455.
+    let it = apply_math_italic("modh")
+    let it_s = std.text.from_utf8_slice(it.view_of())?
+    assert(it_s == "\u{1D45A}\u{1D45C}\u{1D451}\u{210E}")
+}
+
+test "iso8879 greek and html entities" {
+    assert(lookup_entity("sgr") == "\u{03C3}")
+    assert(lookup_entity("sfgr") == "\u{03C2}")
+    assert(lookup_entity("agr") == "\u{03B1}")
+    assert(lookup_entity("bgr") == "\u{03B2}")
+    assert(lookup_entity("OHgr") == "\u{03A9}")
+    assert(lookup_entity("af") == "\u{2061}")
+    assert(lookup_entity("it") == "\u{2062}")
+    assert(lookup_entity("unknown_xyz") == "")
+
+    let unesc = unescape_html("A &amp; B &#66; &#x2212;2 &sgr; &sfgr; &bogus;")
+    let s = std.text.from_utf8_slice(unesc.view_of())?
+    assert(s == "A & B B \u{2212}2 \u{03C3} \u{03C2} &bogus;")
+}
+
+test "extract raw tables linear time and line leading" {
+    let content = "<p>inline <table id=\"skip\">no</table></p>\n<table id=\"t1\">\n<table id=\"nested\">\n</table>\n<table id=\"t2\">b</table> tail\n<table id=\"open\">\n"
+    let ranges = extract_raw_tables(content)
+    assert(ranges.len() == 2)
+    let (s0, e0) = ranges[0]
+    let (s1, e1) = ranges[1]
+    assert(std.text.from_utf8_slice(content[s0..e0])? == "<table id=\"t1\">\n<table id=\"nested\">\n</table>")
+    assert(std.text.from_utf8_slice(content[s1..e1])? == "<table id=\"t2\">b</table>")
+
+    // Many unterminated `<table ` lines must finish in linear time.
+    let big = std.bytes.Bytes.with_capacity(400_000)
+    big.push_str("<table id=\"t1\">a</table>\n")
+    for _ in 0..20_000 { big.push_str("<table id=\"open\">\n") }
+    let r2 = extract_raw_tables(big.view_of())
+    assert(r2.len() == 1)
+}
+
+test "aps accepts crlf and parses title abstract body claims" {
+    let src = "PATN\r\nTTL  My Patent Title\r\nABST\r\nPAL  First abstract\r\n     continued line.\r\nPAL  Second abstract.\r\nBSUM\r\nPAC  BACKGROUND\r\nPAR  Some background.\r\nCLMS\r\nNUM  1.\r\nPAR  First claim\r\n     ##STR1##\r\n     more text.\r\n"
+    let d = convert(src, docling.Info { filename: "pftaps.txt", dir: "" })?
+    assert(d.name == "pftaps.txt")
+    // Texts: title, ABSTRACT heading, abstract para, BACKGROUND heading, background para, CLAIMS heading, claim 1
+    let ts: Vec<str> = []
+    for i in 0..d.nodes.len() {
+        if d.nodes[i].kind == .Text {
+            ts.push(std.text.from_utf8_slice(d.get(d.nodes[i].text))?)
+        }
+    }
+    assert(ts.len() == 7)
+    assert(ts[0] == "My Patent Title")
+    assert(ts[1] == "ABSTRACT")
+    assert(ts[2] == "First abstract continued line. Second abstract.")
+    assert(ts[3] == "BACKGROUND")
+    assert(ts[4] == "Some background.")
+    assert(ts[5] == "CLAIMS")
+    assert(ts[6] == "First claim more text.")
+}
+
+test "ice v4 xml with claims entities and cals table" {
+    let xml = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE us-patent-application SYSTEM \"us-patent-application-v45-2014-04-03.dtd\">\n<us-patent-application><us-bibliographic-data-application><invention-title>Fast Parser</invention-title></us-bibliographic-data-application><abstract><p>Uses &agr; and H<sub>2</sub>O.</p></abstract><description><heading level=\"1\">Details</heading><p>See table:</p>\n<tables>\n<table frame=\"none\"><tgroup cols=\"2\"><colspec colname=\"1\" colwidth=\"50pt\"/><colspec colname=\"2\" colwidth=\"50pt\"/><thead><row><entry>A</entry><entry>B</entry></row></thead><tbody><row><entry>x<sup>2</sup></entry><entry>y&thinsp;&trade;</entry></row></tbody></tgroup></table></tables></description><claims><claim><claim-text>1. A method.</claim-text></claim></claims></us-patent-application>"
+    let d = convert(xml, docling.Info { filename: "ipa_test.xml", dir: "" })?
+    assert(d.name == "ipa_test.xml")
+    let tid: u32 = docling.doc.NONE
+    for i in 0..d.nodes.len() {
+        if !d.nodes[i].dead && d.nodes[i].kind == .Table { tid = i.to_u32(); break }
+    }
+    assert(tid != docling.doc.NONE)
+    let tbl = d.tables[d.nodes[tid.to_u64()].table.to_u64()]
+    assert(tbl.rows == 2 && tbl.cols == 2)
+    let md = docling.markdown.write(d, docling.markdown.Options { compact_tables: true })?
+    let s = std.text.from_utf8_slice(md.view_of())?
+    assert(std.bytes.find(s, 0, s.len(), "Fast Parser") < s.len())
+    assert(std.bytes.find(s, 0, s.len(), "\u{03B1}") < s.len())
+    assert(std.bytes.find(s, 0, s.len(), "H\u{2082}O") < s.len())
+    // Unknown entities inside <table> are dropped (matching upstream XmlTable BeautifulSoup)
+    assert(std.bytes.find(s, 0, s.len(), "| x2 | y |") < s.len())
+}
+
+test "grant v2 and app v1 xml generations" {
+    let g2 = "<!DOCTYPE PATDOC SYSTEM \"us-grant-025.dtd\">\n<PATDOC><SDOBI><B500><B540><STEXT><PDAT>Grant Title</PDAT></STEXT></B540></B500></SDOBI><SDOAB><BTEXT><PARA><PTEXT><PDAT>Abs text &bgr;.</PDAT></PTEXT></PARA></BTEXT></SDOAB><SDODE><DETDESC><BTEXT><H LVL=\"1\"><STEXT><PDAT>Desc</PDAT></STEXT></H><PARA><PTEXT><PDAT>Body.</PDAT></PTEXT></PARA></BTEXT></DETDESC></SDODE><SDOCL><CL><CLM><PARA><PTEXT><PDAT>1. Claim.</PDAT></PTEXT></PARA></CLM></CL></SDOCL></PATDOC>"
+    let dg = convert(g2, docling.Info { filename: "pg_test.xml", dir: "" })?
+    let mg = docling.markdown.write(dg, docling.markdown.Options {})?
+    let sg = std.text.from_utf8_slice(mg.view_of())?
+    assert(std.bytes.find(sg, 0, sg.len(), "Grant Title") < sg.len())
+    assert(std.bytes.find(sg, 0, sg.len(), "\u{03B2}") < sg.len())
+
+    let a1 = "<!DOCTYPE patent-application-publication SYSTEM \"pap-v15-2001-01-31.dtd\">\n<patent-application-publication><subdoc-bibliographic-information><technical-information><title-of-invention>App Title</title-of-invention></technical-information></subdoc-bibliographic-information><subdoc-abstract><paragraph>App abs.</paragraph></subdoc-abstract><subdoc-description><heading lvl=\"1\">Intro</heading><paragraph>App body.</paragraph></subdoc-description><subdoc-claims><claim><claim-text>1. App claim.</claim-text></claim></subdoc-claims></patent-application-publication>"
+    let da = convert(a1, docling.Info { filename: "pa_test.xml", dir: "" })?
+    let ma = docling.markdown.write(da, docling.markdown.Options {})?
+    let sa = std.text.from_utf8_slice(ma.view_of())?
+    assert(std.bytes.find(sa, 0, sa.len(), "App Title") < sa.len())
+    assert(std.bytes.find(sa, 0, sa.len(), "App claim.") < sa.len())
+}
+
+@overflow(wrap)
+priv fn xorshift64(mut state: u64) -> u64 {
+    let x = state
+    x = x ^ (x << 13)
+    x = x ^ (x >> 7)
+    x = x ^ (x << 17)
+    state = x
+    x
+}
+
+test "uspto hostile and mutated inputs never trap or hang" {
+    let seeds: [view str; 4] = [
+        "PATN\nTTL  Title\nABST\nPAL  Abs\nBSUM\nPAC  Head\nPAR  Body\nCLMS\nNUM  1.\nPAR  Claim\n",
+        "<!DOCTYPE us-patent-application SYSTEM \"us-patent-application-v45.dtd\">\n<us-patent-application><invention-title>T</invention-title><abstract><p>a &agr; <sup>2</sup></p></abstract><description>\n<table frame=\"none\"><tgroup cols=\"2\"><colspec colwidth=\"10pt\"/><colspec colwidth=\"10pt\"/><tbody><row><entry>1</entry><entry>2</entry></row></tbody></tgroup></table></description><claims><claim><claim-text>c</claim-text></claim></claims></us-patent-application>",
+        "<!DOCTYPE PATDOC SYSTEM \"us-grant-025.dtd\">\n<PATDOC><SDOBI><B540><PDAT>G</PDAT></B540></SDOBI><SDOAB><PARA><PDAT>A</PDAT></PARA></SDOAB><SDOCL><CLM><PARA><PDAT>C</PDAT></PARA></CLM></SDOCL></PATDOC>",
+        "<!DOCTYPE patent-application-publication SYSTEM \"pap-v15.dtd\">\n<patent-application-publication><title-of-invention>P</title-of-invention><subdoc-abstract><paragraph>A</paragraph></subdoc-abstract><subdoc-claims><claim><claim-text>C</claim-text></claim></subdoc-claims></patent-application-publication>",
+    ]
+    let tokens: [view str; 10] = [
+        "\n<table ", "</table>", "<colspec colwidth=\"0pt\"/>", "<entry namest=\"999\" nameend=\"9999\">",
+        "&agr;", "&bogus;", "&#x110000;", "<!--", "<![CDATA[", "PATN\nPAR  ",
+    ]
+    let rng: u64 = 0xDEADBEEF_87654321
+    for iter in 0..400 {
+        let base = seeds[iter % 4]
+        let buf = std.bytes.Bytes.with_capacity(base.len() + 64)
+        buf.push_str(base)
+        let nmut = (xorshift64(mut rng) % 5) + 1
+        for _ in 0..nmut {
+            let v = buf.view_of()
+            let op = xorshift64(mut rng) % 4
+            if op == 0 && v.len() > 0 {
+                let pos = xorshift64(mut rng) % v.len()
+                let byte = (xorshift64(mut rng) & 0xFF).to_u8()
+                let sl = buf.slice_mut(0, v.len())
+                sl[pos] = byte
+            } else if op == 1 {
+                let pos = if v.len() == 0 { 0u64 } else { xorshift64(mut rng) % v.len() }
+                let tok = tokens[xorshift64(mut rng) % 10]
+                let nb = std.bytes.Bytes.with_capacity(v.len() + tok.len())
+                nb.push_bytes(v[0..pos])
+                nb.push_str(tok)
+                nb.push_bytes(v[pos..v.len()])
+                buf = nb
+            } else if op == 2 && v.len() > 4 {
+                let pos = xorshift64(mut rng) % v.len()
+                let stop = std.num.min(pos + (xorshift64(mut rng) % 20) + 1, v.len())
+                let nb = std.bytes.Bytes.with_capacity(v.len())
+                nb.push_bytes(v[0..pos])
+                nb.push_bytes(v[stop..v.len()])
+                buf = nb
+            } else if v.len() > 1 {
+                let cut = xorshift64(mut rng) % v.len()
+                let nb = std.bytes.Bytes.with_capacity(cut)
+                nb.push_bytes(v[0..cut])
+                buf = nb
+            }
+        }
+        let _ = try convert(buf.view_of(), docling.Info { filename: "fuzz.xml", dir: "" })
+    }
+}
+
+test "copies of a USPTO entry that covers many columns stay within a budget" {
+    let columns = "<colspec colwidth=\"10pt\"/>".repeat(100)
+    let xml = "<table><tgroup>$columns<tbody><row><entry namest=\"1\" nameend=\"100\">text</entry></row></tbody></tgroup></table>"
+    let budget: u64 = 10000
+    let count: u64 = 0
+    if parse_cals_table(xml, mut budget)? is .Some(table) { count = table.cells.len() }
+    assert count == 100
+    assert (try parse_cals_table(xml, mut budget)) is .Err(_)
+}

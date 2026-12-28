@@ -1,0 +1,403 @@
+/// Lists: which group an item belongs to, and what its marker says. This follows upstream's state machine
+/// step by step, because the shape of the output depends on its corner cases.
+namespace docling.docx
+
+/// The list and level of a paragraph, from the paragraph itself or its style.
+fn Conv.numbering_of(c: Conv, d: docling.xml.Dom, p: u32, style: u32) -> (i64, i64) {
+    let ppr = d.child(p, c.t.ppr)
+    if ppr != docling.xml.NONE {
+        let num_pr = d.child(ppr, c.t.num_pr)
+        if num_pr != docling.xml.NONE {
+            let id = parse_int(d.child_attr(num_pr, c.t.num_id, c.t.val) ?? "")
+            return (id, limit(parse_int(d.child_attr(num_pr, c.t.ilvl, c.t.val) ?? "")))
+        }
+    }
+    if style == NONE { return (NO, NO) }
+    let s = c.styles.items[style.to_u64()]
+    if s.listed { (s.num, limit(s.ilvl)) } else { (NO, NO) }
+}
+
+/// Levels beyond any real one would make upstream build that many groups.
+priv fn limit(ilvl: i64) -> i64 { if ilvl == NO { NO } else { std.num.clamp(ilvl, -1, MAX_LEVEL) } }
+
+fn Conv.num_level(mut c: Conv, numid: i64, ilvl: i64) -> Level {
+    c.nums.level(c.t, c.styles, c.styles_dom, numid, ilvl)
+}
+
+/// The left indent of a list item.
+fn Conv.list_indent(mut c: Conv, d: docling.xml.Dom, p: u32, style: u32, numid: i64, ilvl: i64) -> i64 {
+    let left = left_indent(d, c.t, p)
+    if left == NO { left = c.num_level(numid, ilvl).left }
+    if left == NO && style != NONE { left = c.styles.items[style.to_u64()].left }
+    if left == NO { 0 } else { left }
+}
+
+/// Count one more item on a level, and start the levels below it again.
+fn Conv.count_item(mut c: Conv, numid: i64, ilvl: i64) {
+    let at = c.nums.at(numid)
+    let n = match get_counter(c.nums.nums[at].counters, ilvl) {
+        .Some(v) => v,
+        .None => c.num_level(numid, ilvl).start - 1,
+    }
+    set_counter(mut c.nums.nums[at].counters, ilvl, n + 1)
+    for x in mut c.nums.nums[at].counters {
+        if x.ilvl > ilvl { x.n = 0 }
+    }
+}
+
+/// The current count of a level, or its start value if nothing was counted yet.
+priv fn Conv.count_of(mut c: Conv, numid: i64, ilvl: i64, headings: bool) -> i64 {
+    let at = c.nums.at(numid)
+    let n = if headings { get_counter(c.nums.nums[at].headings, ilvl) } else { get_counter(c.nums.nums[at].counters, ilvl) }
+    n ?? c.num_level(numid, ilvl).start
+}
+
+/// Read `%12` at `i`: the number, and the position behind it.
+priv fn placeholder(s: [u8], i: u64, one_digit: bool) -> Option<(i64, u64)> {
+    if s[i] != '%' { return .None }
+    let e = i + 1
+    let n: i64 = 0
+    while e < s.len() && std.text.is_ascii_digit(s[e]) && e < i + 7 {
+        n = n * 10 + (s[e] - '0').to_i64()
+        e += 1
+        if one_digit { break }
+    }
+    if e == i + 1 || (one_digit && n == 0) { return .None }
+    .Some((n, e))
+}
+
+/// The pattern without its placeholders and without separators at the ends.
+priv fn literal_part(s: [u8], one_digit: bool) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < s.len() {
+        if placeholder(s, i, one_digit) is .Some(x) { i = x.1; continue }
+        out.push_byte(s[i])
+        i += 1
+    }
+    let from: u64 = 0
+    let to = out.len()
+    while from < to && is_separator(out.byte(from)) { from += 1 }
+    while to > from && is_separator(out.byte(to - 1)) { to -= 1 }
+    let cut = std.bytes.Bytes.new()
+    cut.push_bytes(out.view_range(from, to))
+    cut
+}
+
+priv fn is_separator(c: u8) -> bool { c == ' ' || c == '.' || c == ')' || c == '(' || c == ':' || c == '[' || c == ']' }
+
+/// Append the marker of a list item, such as `1.2.` or `Step 3`.
+fn Conv.push_marker(mut c: Conv, mut out: std.bytes.Bytes, numid: i64, ilvl: i64) {
+    let l = c.num_level(numid, ilvl)
+    let text = c.nums.text_of(c.t, l).to_vec()
+    let any = false
+    for i in 0..text.len() { if placeholder(text, i, false) is .Some(_) { any = true } }
+    if any && (l.fmt.is_odd() || literal_part(text, false).len() > 0) {
+        let i: u64 = 0
+        while i < text.len() {
+            if placeholder(text, i, false) is .Some(x) {
+                let at = x.0 - 1
+                let fmt = if at == ilvl { l.fmt } else { c.num_level(numid, at).fmt }
+                push_counter(mut out, c.count_of(numid, at, false), fmt)
+                i = x.1
+            } else {
+                out.push_byte(text[i])
+                i += 1
+            }
+        }
+        return
+    }
+    for k in 0i64..ilvl + 1 {
+        push_counter(mut out, c.count_of(numid, k, false), c.num_level(numid, k).fmt)
+        out.push_byte('.')
+    }
+    if ilvl < 0 { out.push_byte('.') }
+}
+
+/// Append the marker of a numbered heading and return true, or return false if the plain numbers that
+/// the caller built say the same.
+fn Conv.push_heading_marker(mut c: Conv, mut out: std.bytes.Bytes, numid: i64, ilvl: i64) -> bool {
+    let l = c.num_level(numid, ilvl)
+    if l.node == NONE { return false }
+    let text = c.nums.text_of(c.t, l).to_vec()
+    let next: i64 = 0
+    let in_order = true
+    let decimal = true
+    let i: u64 = 0
+    while i < text.len() {
+        if placeholder(text, i, true) is .Some(x) {
+            if x.0 - 1 != next { in_order = false }
+            next += 1
+            if c.num_level(numid, x.0 - 1).fmt.is_odd() { decimal = false }
+            i = x.1
+        } else {
+            i += 1
+        }
+    }
+    if in_order && next == ilvl + 1 && decimal && literal_part(text, true).len() == 0 { return false }
+    i = 0
+    while i < text.len() {
+        if placeholder(text, i, true) is .Some(x) {
+            let fmt = c.num_level(numid, x.0 - 1).fmt
+            if fmt != Fmt.None && fmt != Fmt.Bullet { push_counter(mut out, c.count_of(numid, x.0 - 1, true), fmt) }
+            i = x.1
+        } else {
+            out.push_byte(text[i])
+            i += 1
+        }
+    }
+    true
+}
+
+/// Captions such as `Table 2-1` get their number from a list whose pattern has words and a higher level.
+/// Puts the marker in front of the first text and returns true if this is one.
+fn Conv.number_caption(mut c: Conv, mut w: Para, numid: i64, ilvl: i64, label: Label) -> bool {
+    if numid == NO || ilvl == NO || label.title || label.heading_exact || label.code || label.plain { return false }
+    let l = c.num_level(numid, ilvl)
+    let text = c.nums.text_of(c.t, l).to_vec()
+    let higher = false
+    for i in 0..text.len() {
+        if placeholder(text, i, false) is .Some(x) && x.0 - 1 < ilvl { higher = true }
+    }
+    if !higher { return false }
+    let words = false
+    let literal = literal_part(text, false)
+    let i: u64 = 0
+    while i < literal.len() {
+        let ch = docling.text.char_at(literal, i)
+        if docling.unicode.is_alnum(ch) && !(ch < 0x80 && std.text.is_ascii_digit(ch.to_u8())) { words = true }
+        i += docling.text.char_len(literal, i)
+    }
+    if !words { return false }
+    c.count_item(numid, ilvl)
+    let from = w.buf.len()
+    c.push_marker(mut w.buf, numid, ilvl)
+    if w.buf.len() == from { return false }
+    for k in 0..w.parts.len() {
+        let s = w.parts[k]
+        if s.to == s.from { continue }
+        w.buf.push_byte(' ')
+        let copy = w.seg(s).to_vec()
+        w.buf.push_bytes(copy)
+        w.parts[k].from = from.to_u32()
+        w.parts[k].to = w.buf.len().to_u32()
+        break
+    }
+    true
+}
+
+/// The last item of a list group, as the parent for a list inside that item; else `parent` itself.
+priv fn Conv.sub_list_parent(c: Conv, parent: u32) -> u32 {
+    if c.is_label(parent, .List) {
+        let last = c.doc.nodes[parent.to_u64()].last
+        if c.is_label(last, .ListItem) { return last }
+    }
+    parent
+}
+
+priv fn Conv.can_reuse(c: Conv, numid: i64, parent: u32) -> bool {
+    c.last_numid == numid && c.lists.group != NONE && c.lists.group_numid == numid && c.lists.group_parent == parent
+}
+
+/// Whether only empty texts follow the last list group under `parent`. Those texts are then dropped at
+/// the end, so that the list goes on as if they were not there.
+priv fn Conv.resumes(mut c: Conv, parent: u32) -> bool {
+    let i = c.last_child(parent)
+    let empty: Vec<u32> = []
+    while i != docling.doc.NONE {
+        let n = c.doc.nodes[i.to_u64()]
+        if n.kind == docling.doc.Kind.Text && docling.text.strip_start(c.doc.get(n.text)) == n.text.len.to_u64() {
+            empty.push(i)
+            i = n.prev
+            continue
+        }
+        if i != c.lists.group { return false }
+        for e in empty { c.defer_removal(e) }
+        return true
+    }
+    false
+}
+
+priv fn Conv.defer_removal(mut c: Conv, id: u32) {
+    for d in c.deferred { if d == id { return } }
+    c.deferred.push(id)
+}
+
+priv fn Conv.list_layer(c: Conv) -> docling.doc.Layer { c.layer_around ?? c.layer }
+
+/// The group for a new run of items of list `numid` under `parent`.
+priv fn Conv.list_group(mut c: Conv, numid: i64, parent: u32, mut refs: Vec<u32>) -> u32 {
+    if c.can_reuse(numid, parent) && c.resumes(parent) { return c.lists.group }
+    let g = c.doc.group(.List, "list", or_body(parent))
+    c.doc.set_layer(g, c.list_layer())
+    refs.push(g)
+    c.lists.group = g
+    c.lists.group_numid = numid
+    c.lists.group_parent = parent
+    g
+}
+
+/// The level in `Lists.parents` for a Word level.
+priv fn Lists.slot(l: Lists, ilvl: i64) -> i64 {
+    let up = if ilvl == NO { 0i64 } else { ilvl }
+    if l.nested.len() > 0 {
+        let n = l.nested[l.nested.len() - 1]
+        return n.slot + std.num.max(0, up - n.start)
+    }
+    (if l.base == NO { 0i64 } else { l.base }) + std.num.max(0, up - l.base_ilvl)
+}
+
+/// A list that has not been seen counts from its start value.
+priv fn Conv.start_list(mut c: Conv, numid: i64) {
+    let at = c.nums.at(numid)
+    if c.nums.nums[at].started { return }
+    for x in mut c.nums.nums[at].counters { x.n = 0 }
+    c.nums.nums[at].started = true
+}
+
+/// Open and close list groups for an item. Returns the level whose parent takes the item.
+priv fn Conv.arrange(mut c: Conv, numid: i64, ilvl: i64, left: i64, mut refs: Vec<u32>) -> i64 {
+    let level = c.lists.level()
+    let prev_numid = c.lists.prev_numid
+    let prev_ilvl = c.lists.prev_ilvl
+    if c.lists.cached is .Some(_) && c.can_reuse(numid, c.lists.parent(level - 1)) && c.resumes(c.lists.group_parent) {
+        let old = c.lists.cached.clone() ?? return level
+        prev_numid = old.prev_numid
+        prev_ilvl = old.prev_ilvl
+        let Cached { parents, base, base_ilvl, nested, last_left, .. } = move old
+        c.lists.parents = parents
+        c.lists.base = base
+        c.lists.base_ilvl = base_ilvl
+        c.lists.nested = nested
+        c.lists.last_left = last_left
+        level = c.lists.level()
+        c.lists.forget()
+    }
+    if prev_numid != NO && prev_numid != numid && c.lists.base != NO && c.is_label(c.lists.parent(level - 1), .List) {
+        let closed: Option<Nested> = .None
+        while c.lists.nested.len() > 0 {
+            let n = c.lists.nested[c.lists.nested.len() - 1]
+            if left > n.outer_left { break }
+            closed = .Some(n)
+            c.lists.nested.truncate(c.lists.nested.len() - 1)
+        }
+        if closed is .Some(n) {
+            c.lists.close(n.slot)
+            level = c.lists.level()
+            prev_numid = n.outer_numid
+            prev_ilvl = n.outer_ilvl
+        } else if left > c.lists.last_left {
+            let outer_left = c.lists.last_left
+            c.lists.nested.push(Nested { slot: level, start: ilvl, outer_numid: prev_numid, outer_ilvl: prev_ilvl, outer_left })
+        }
+    }
+    let use_level = level - 1
+    let same = prev_numid == numid
+    if prev_numid == NO || (same && c.lists.base == NO) {
+        c.lists.base = level
+        c.lists.base_ilvl = ilvl
+        c.lists.nested.clear()
+        c.start_list(numid)
+        let parent = c.sub_list_parent(c.lists.parent(level - 1))
+        let g = c.list_group(numid, parent, mut refs)
+        c.lists.set(level, g)
+        use_level = level
+        c.last_numid = numid
+    } else if same && prev_ilvl != NO && prev_ilvl < ilvl {
+        for i in c.lists.slot(prev_ilvl) + 1..c.lists.slot(ilvl) + 1 {
+            let parent = c.sub_list_parent(c.lists.parent(i - 1))
+            let g = c.doc.group(.List, "list", or_body(parent))
+            c.doc.set_layer(g, c.list_layer())
+            c.lists.set(i, g)
+            refs.push(g)
+        }
+        use_level = c.lists.slot(ilvl)
+    } else if same && prev_ilvl != NO && ilvl < prev_ilvl {
+        use_level = c.lists.slot(ilvl)
+        c.lists.close(use_level + 1)
+    } else if same && c.is_label(c.lists.parent(level - 1), .List) {
+        // The next item on the same level.
+    } else {
+        if c.lists.base != NO {
+            use_level = c.lists.slot(ilvl)
+            c.lists.close(use_level + 1)
+        } else {
+            use_level = level
+            c.lists.base = use_level
+            c.lists.base_ilvl = ilvl
+            c.lists.nested.clear()
+        }
+        c.start_list(numid)
+        let parent = c.sub_list_parent(c.lists.parent(use_level - 1))
+        let g = c.list_group(numid, parent, mut refs)
+        c.lists.set(use_level, g)
+        c.last_numid = numid
+    }
+    c.lists.last_left = left
+    use_level
+}
+
+/// Add a paragraph as a list item.
+fn Conv.list_item(mut c: Conv, w: Para, numid: i64, ilvl: i64, left: i64, visible: bool, mut refs: Vec<u32>) {
+    if w.eqs.len() == 0 && w.parts.len() == 0 { return }
+    let level = c.arrange(numid, ilvl, left, mut refs)
+    let marker = std.bytes.Bytes.new()
+    if visible {
+        c.count_item(numid, ilvl)
+        c.push_marker(mut marker, numid, ilvl)
+    }
+    let parent = c.lists.parent(level)
+    if !c.is_label(parent, .List) { return }
+    let single = w.eqs.len() == 0 && w.parts.len() == 1
+    if single {
+        let s = w.parts[0]
+        if s.to == s.from { return }
+        let id = c.doc.list_item(w.seg(s), visible, marker, parent)
+        c.doc.nodes[id.to_u64()].fmt = s.fmt
+        c.doc.nodes[id.to_u64()].href = s.href
+        c.doc.set_layer(id, c.layer)
+        return
+    }
+    let id = c.doc.list_item("", visible, marker, parent)
+    c.doc.set_layer(id, c.layer)
+    let inline = c.add_group(.Inline, "group", id)
+    if w.eqs.len() > 0 {
+        let unused: Vec<u32> = []
+        c.add_equations(w, docling.text.strip(w.text()), inline, mut unused)
+        return
+    }
+    for s in w.parts {
+        if s.to > s.from { let _ = c.add_seg(w, s, .Text, inline) }
+    }
+}
+
+/// A table ends the list in front of it.
+fn Conv.end_list_at_table(mut c: Conv) {
+    if c.lists.prev_numid == NO { return }
+    c.last_numid = c.outer_numid()
+    c.lists.nested.clear()
+    c.lists.forget()
+    // Upstream tests the level for truth, so a list on level 0 stays noted as the current one.
+    let base = c.lists.base
+    c.close_list()
+    if base == 0 { c.lists.base = 0 }
+    c.lists.prev_numid = NO
+    c.lists.prev_ilvl = NO
+}
+
+/// The number of the outermost open list.
+fn Conv.outer_numid(c: Conv) -> i64 {
+    if c.lists.nested.len() > 0 && c.lists.base != NO { c.lists.nested[0].outer_numid } else { c.lists.prev_numid }
+}
+
+/// Close the levels that the current list opened.
+fn Conv.close_list(mut c: Conv) {
+    if c.lists.base != NO {
+        c.lists.close(c.lists.base)
+        c.level = std.num.max(0, c.lists.base - 1)
+        c.lists.base = NO
+    } else {
+        c.lists.close(0)
+        c.level = 0
+    }
+}

@@ -1,0 +1,241 @@
+/// Reading ZIP archives that sit in memory. Follows Python's `zipfile`, which upstream uses: the
+/// central directory is the truth, bytes in front of the archive are allowed, and checksums count.
+namespace docling.zip
+
+/// Upstream's limits.
+pub const MAX_MEMBER: u64 = 268_435_456
+pub const MAX_TOTAL: u64 = 1_073_741_824
+pub const MAX_COUNT: u64 = 10_000
+
+@derive(Copy)
+pub struct Entry {
+    name_at: u64
+    name_len: u64
+    /// Bit 11 of the flags: the name is UTF-8, not code page 437.
+    pub utf8_name: bool
+    encrypted: bool
+    method: u16
+    crc: u32
+    packed: u64
+    /// Expanded size, as the directory states it.
+    pub size: u64
+    offset: u64
+}
+
+pub struct Zip {
+    data: view [u8]
+    entries: Vec<Entry>
+    /// Open-addressed hash table over the names; 0 is empty, `n` stands for entry `n - 1`.
+    slots: Vec<u32>
+    /// Bytes that `read_at` may still produce.
+    budget: u64
+}
+
+priv fn bad() -> docling.Error { docling.Error.Malformed { what: "not a readable ZIP archive" } }
+
+@inline
+priv fn u16_at(d: [u8], i: u64) -> u64 { d[i].to_u64() | (d[i + 1].to_u64() << 8) }
+
+@inline
+priv fn u32_at(d: [u8], i: u64) -> u64 { u16_at(d, i) | (u16_at(d, i + 2) << 16) }
+
+priv fn u64_at(d: [u8], i: u64) -> u64 { u32_at(d, i) | (u32_at(d, i + 4) << 32) }
+
+/// Where the name of a member is and how long it is. The plain name starts at `at`. The extra field behind it can hold
+/// the name in UTF-8, which Python then takes instead.
+priv fn unicode_name(d: [u8], at: u64, len: u64, extra: u64) -> (u64, u64) {
+    let x = at + len
+    let end = x + extra
+    while x + 4 <= end {
+        let next = x + 4 + u16_at(d, x + 2)
+        if next > end { break }
+        // The checksum tells whether somebody changed the plain name later on.
+        if u16_at(d, x) == 0x7075 && next > x + 9 && d[x + 4] == 1 && u32_at(d, x + 5) == std.hash.crc32(d[at..at + len]).to_u64() {
+            return (x + 9, next - x - 9)
+        }
+        x = next
+    }
+    (at, len)
+}
+
+/// Where the end-of-directory record starts.
+priv fn find_end(d: [u8]) -> u64 fails { docling.Error } {
+    if d.len() < 22 { fail bad() }
+    let i = d.len() - 22
+    let stop = if i > 65_535 { i - 65_535 } else { 0 }
+    while true {
+        if d[i] == 'P' && d[i + 1] == 'K' && d[i + 2] == 5 && d[i + 3] == 6 { return i }
+        if i == stop { fail bad() }
+        i -= 1
+    }
+    fail bad()
+}
+
+/// Read the directory. No member is expanded yet.
+pub fn open(data: [u8]) -> Zip fails { docling.Error } {
+    let end = find_end(data)?
+    let count = u16_at(data, end + 10)
+    let size = u32_at(data, end + 12)
+    let offset = u32_at(data, end + 16)
+    let dir_end = end
+    if end >= 20 && u32_at(data, end - 20) == 0x07064B50 {
+        // ZIP64: a locator in front of the record points at a wider one.
+        let at = u64_at(data, end - 12)
+        if end - 20 >= 56 {
+            // Python looks right in front of the locator, which also works with a prefix.
+            let z = end - 20 - 56
+            if at <= z && u32_at(data, z) == 0x06064B50 {
+                count = u64_at(data, z + 32)
+                size = u64_at(data, z + 40)
+                offset = u64_at(data, z + 48)
+                dir_end = z
+            }
+        }
+    }
+    if size > dir_end || offset > dir_end - size { fail bad() }
+    let start = dir_end - size
+    // Bytes in front of the archive shift every offset by the same amount.
+    let shift = start - offset
+    let entries: Vec<Entry> = []
+    let p = start
+    let total: u64 = 0
+    while p < dir_end {
+        if dir_end - p < 46 || u32_at(data, p) != 0x02014B50 { fail bad() }
+        let flags = u16_at(data, p + 8)
+        let name_len = u16_at(data, p + 28)
+        let extra_len = u16_at(data, p + 30)
+        let next = p + 46 + name_len + extra_len + u16_at(data, p + 32)
+        if next > dir_end { fail bad() }
+        let packed = u32_at(data, p + 20)
+        let plain = u32_at(data, p + 24)
+        let at = u32_at(data, p + 42)
+        if plain == 0xFFFF_FFFF || packed == 0xFFFF_FFFF || at == 0xFFFF_FFFF {
+            let x = p + 46 + name_len
+            let x_end = x + extra_len
+            while x + 4 <= x_end {
+                let len = u16_at(data, x + 2)
+                if x + 4 + len > x_end { fail bad() }
+                if u16_at(data, x) == 1 {
+                    let f = x + 4
+                    let f_end = f + len
+                    if plain == 0xFFFF_FFFF {
+                        if f + 8 > f_end { fail bad() }
+                        plain = u64_at(data, f)
+                        f += 8
+                    }
+                    if packed == 0xFFFF_FFFF {
+                        if f + 8 > f_end { fail bad() }
+                        packed = u64_at(data, f)
+                        f += 8
+                    }
+                    if at == 0xFFFF_FFFF {
+                        if f + 8 > f_end { fail bad() }
+                        at = u64_at(data, f)
+                    }
+                    break
+                }
+                x += 4 + len
+            }
+        }
+        if entries.len() == MAX_COUNT { fail docling.Error.TooLarge { what: "the archive has too many members" } }
+        if plain > MAX_MEMBER { fail docling.Error.TooLarge { what: "an archive member expands to more than 256 MiB" } }
+        total += plain
+        if total > MAX_TOTAL { fail docling.Error.TooLarge { what: "the archive expands to more than 1 GiB" } }
+        if at > start || shift > start - at { fail bad() }
+        let (name_at, name_size) = unicode_name(data, p + 46, name_len, extra_len)
+        entries.push(Entry {
+            name_at
+            name_len: name_size
+            utf8_name: name_at != p + 46 || (flags & 0x800) != 0
+            encrypted: (flags & 1) != 0
+            method: u16_at(data, p + 10).to_u16()
+            crc: u32_at(data, p + 16).to_u32()
+            packed
+            size: plain
+            offset: at + shift
+        })
+        p = next
+    }
+    if entries.len() != count && count != 0xFFFF { fail bad() }
+    let cap: u64 = 16
+    while cap < entries.len() * 2 { cap *= 2 }
+    let slots: Vec<u32> = std.Vec.filled(cap, 0u32)
+    for i in 0..entries.len() {
+        let e = entries[i]
+        let name = data[e.name_at..e.name_at + e.name_len]
+        let h = std.hash.xxh64(name, 0) & (cap - 1)
+        while slots[h] != 0 {
+            let o = entries[slots[h].to_u64() - 1]
+            // A repeated name replaces the earlier member.
+            if data[o.name_at..o.name_at + o.name_len] == name { break }
+            h = (h + 1) & (cap - 1)
+        }
+        slots[h] = (i + 1).to_u32()
+    }
+    Zip { data, entries, slots, budget: MAX_TOTAL * 2 }
+}
+
+pub fn Zip.count(z: Zip) -> u64 { z.entries.len() }
+
+/// The raw bytes of a member name.
+pub fn Zip.name(z: Zip, i: u64) -> [u8] {
+    let e = z.entries[i]
+    z.data[e.name_at..e.name_at + e.name_len]
+}
+
+pub fn Zip.entry(z: Zip, i: u64) -> Entry { z.entries[i] }
+
+/// The index of the member with this name.
+pub fn Zip.find(z: Zip, name: [u8]) -> Option<u64> {
+    let mask = z.slots.len() - 1
+    let h = std.hash.xxh64(name, 0) & mask
+    while z.slots[h] != 0 {
+        let i = z.slots[h].to_u64() - 1
+        if z.name(i) == name { return .Some(i) }
+        h = (h + 1) & mask
+    }
+    .None
+}
+
+/// The expanded bytes of the member with this name, or `None` if there is none.
+pub fn Zip.read(mut z: Zip, name: [u8]) -> Option<Vec<u8>> fails { docling.Error } {
+    if z.find(name) is .Some(i) { return .Some(z.read_at(i)?) }
+    .None
+}
+
+/// The expanded bytes of member `i`. All reads together stop at twice `MAX_TOTAL`, so a document that
+/// names the same member again and again cannot run up memory.
+pub fn Zip.read_at(mut z: Zip, i: u64) -> Vec<u8> fails { docling.Error } {
+    let e = z.entries[i]
+    if e.size > z.budget { fail docling.Error.TooLarge { what: "the document reads too much from its archive" } }
+    z.budget -= e.size
+    extract(z.data, e)?
+}
+
+priv fn extract(d: [u8], e: Entry) -> Vec<u8> fails { docling.Error } {
+    if e.encrypted { fail docling.Error.Unsupported { what: "the archive is encrypted" } }
+    if e.offset > d.len() || d.len() - e.offset < 30 || u32_at(d, e.offset) != 0x04034B50 { fail bad() }
+    let start = e.offset + 30 + u16_at(d, e.offset + 26) + u16_at(d, e.offset + 28)
+    if start > d.len() || e.packed > d.len() - start { fail bad() }
+    let out = expand(d[start..start + e.packed], e)?
+    if std.hash.crc32(out) != e.crc { fail bad() }
+    out
+}
+
+priv fn expand(raw: [u8], e: Entry) -> Vec<u8> fails { docling.Error } {
+    if e.method == 0 {
+        if e.packed != e.size { fail bad() }
+        return raw.to_vec()
+    }
+    if e.method != 8 { fail docling.Error.Unsupported { what: "this compression method in a ZIP archive" } }
+    // Deflate cannot expand by more than 1032 to 1, so a bigger claim is a lie, and it must not size an
+    // allocation.
+    if e.size / 1032 > e.packed { fail bad() }
+    // A stream longer than the directory says is cut at the stated size upstream, and then the checksum
+    // decides. Here it is an error at once.
+    let out: Vec<u8> = []
+    let opts = std.compress.deflate.Options { max_out: e.size, max_blocks: std.u64.MAX, size_hint: e.size }
+    let n = try { std.compress.deflate.inflate_into(raw, opts, mut out)? } catch { _ => fail bad() }
+    if n != e.size { fail bad() }
+    out
+}

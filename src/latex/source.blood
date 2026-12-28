@@ -1,0 +1,228 @@
+// SPDX-FileCopyrightText: The Docling Contributors
+// SPDX-FileCopyrightText: 2015-2019 Philippe Faist (pylatexenc)
+// SPDX-License-Identifier: MIT
+namespace docling.latex
+
+/// Auxiliary files are supplied by the caller. The parser never opens a path.
+pub struct Resource {
+    pub path: str
+    pub bytes: Vec<u8>
+    pub dpi: u32 = 0
+}
+
+priv fn relative(path: str, tex: bool) -> str {
+    if path.is_empty() || path.len() > 4096 || path.starts_with("/") || path.contains("\\") ||
+        path.contains(":") || path.contains("\x00") { return "" }
+    let start: u64 = 0
+    let result = ""
+    let b: [u8] = path
+    let suffix = false
+    let depth: u64 = 0
+    while start < b.len() {
+        let end = b.find_byte(start,b.len(),'/')
+        let part = path[start..end]
+        if part == ".." { return "" }
+        if part != "" && part != "." {
+            if !result.is_empty() { result.push("/") }
+            result.push(part)
+            suffix = part.contains(".") && !part.ends_with(".")
+            depth += 1
+        }
+        start = end+1
+    }
+    if depth == 0 || depth > 32 { return "" }
+    if tex && !suffix { result.push(".tex") }
+    result
+}
+
+priv fn read_at(dir: std.os.DirFd, path: str, max: u64) -> Option<Vec<u8>> needs { std.sys.Fs, std.os.Libc } {
+    let b: [u8] = path
+    let slash = b.find_byte(0,b.len(),'/')
+    if slash < b.len() {
+        let sub = dir.open_dir_at_nofollow(path[..slash]) ?? return .None
+        defer sub.close_quiet()
+        return read_at(sub,path[slash+1..],max)
+    }
+    let flags = std.sys.open_flags(.ReadNonBlockNoFollow)
+    let fd = dir.open_at_bytes(b,flags,0) ?? return .None
+    defer std.os.close_quiet(move fd)
+    let data = std.sys.Fs.read_regular_bounded_fd(fd,max) ?? return .None
+    .Some(data.into_vec())
+}
+
+/// The end of the `[...]` at i. A bracket inside braces doesn't close it.
+priv fn option_end(s: [u8], start: u64) -> u64 {
+    let i = start
+    while i < s.len() {
+        match s[i] {
+            92 => i += 1,
+            '%' => { i = s.find_byte(i,s.len(),10); continue },
+            '{' => { i = balanced(s,i,'{','}'); continue },
+            ']' => return i+1,
+            _ => {},
+        }
+        i += 1
+    }
+    s.len()
+}
+
+/// Skip an optional argument, spaces and comments, then read one mandatory argument.
+priv fn literal(s: str) -> (u64,u64) {
+    let b: [u8] = s
+    let i: u64 = 0
+    let option = true
+    while i < b.len() {
+        if b[i] == '%' { i = skip(b,comment_end(b,i)); continue }
+        if space(b,i) { i = skip(b,i); continue }
+        if b[i] == '[' && option {
+            i = option_end(b,i)
+            option = false
+            continue
+        }
+        if b[i] == '{' {
+            let end = balanced(b,i,'{','}')
+            return (i,end)
+        }
+        return (i,token_end(b,i))
+    }
+    (i,i)
+}
+
+/// The names of the files that a source may read, in one pass. A name inside a
+/// macro definition is kept, because a call can bring it into the document.
+/// The walker isn't used here: definitions with unbalanced environments make
+/// it read the rest of the source again and again.
+priv fn references(source: str) -> Vec<Reference> fails { docling.Error } {
+    let s: [u8] = source
+    let found: Vec<Reference> = []
+    // Paths over 4096 bytes are never opened, so an argument that doesn't
+    // close costs 8 kB, and all of them together have a limit too.
+    let budget: u64 = 134217728
+    let i: u64 = 0
+    while i < s.len() {
+        i = s.find_byte2(i,s.len(),92,'%')
+        if i+1 >= s.len() { break }
+        if s[i] == '%' { i = s.find_byte(i,s.len(),10); continue }
+        if !letter(s,i+1) { i += 1+docling.text.char_len(s,i+1); continue }
+        let end = word_end(s,i+1)
+        let key = source[i+1..end]
+        i = end
+        if key != "input" && key != "include" && key != "includegraphics" { continue }
+        let rest: view str = source[end..source.floor_char_boundary(std.num.min(s.len(),end+8192))]
+        let (lo,hi) = literal(rest)
+        if hi > budget { fail limit() }
+        budget -= hi
+        let value: view str = if rest[lo..hi].starts_with("{") { ungroup(rest,lo,hi,'}') } else { rest[lo..hi] }
+        let tex = key != "includegraphics"
+        let path = relative(value.trim().replace("\\_","_"),tex)
+        if !path.is_empty() { found.push(Reference { path, tex }) }
+    }
+    found
+}
+
+priv struct Reference { path: str, tex: bool }
+
+priv fn load_files(data: [u8], dir: std.os.DirFd, mut files: Vec<Resource>, mut budget: u64, depth: u32)
+    needs { std.sys.Fs, std.os.Libc } fails { docling.Error } {
+    if depth > 10 { return }
+    let source = decode(data)?
+    for r in references(source)? {
+        let seen = for f in files { if f.path == r.path { break true } } else { false }
+        if seen { continue }
+        if files.len() >= 512 { fail .TooLarge { what: "LaTeX auxiliary files" } }
+        let max: u64 = if r.tex { 16777216 } else { 67108864 }
+        let bytes = read_at(dir,r.path,std.num.min(max,budget)) ?? []
+        budget -= bytes.len()
+        let id = files.len()
+        files.push(Resource { path: r.path.clone(), bytes })
+        if r.tex && !files[id].bytes.is_empty() {
+            let next = files[id].bytes.clone()
+            load_files(next,dir,mut files,mut budget,depth+1)?
+        }
+    }
+}
+
+/// Invoke an opt-in renderer through pipes. A decoder error, timeout or
+/// missing dependency leaves the picture without a bitmap, as upstream does.
+priv fn render_pdf(program: str, pdf: [u8], limit: u64) -> Option<Vec<u8>> needs { std.sys.Process } {
+    let command = std.sys.command(program)
+    command.timeout_ns = 5000000000
+    let child = std.sys.spawn_io(command,std.sys.SpawnOptions.piped()) ?? return .None
+    let png = std.bytes.Bytes.new()
+    let complete = try {
+        child.write_all(pdf)?
+        child.close_stdin()
+        while png.len() <= limit && child.read_stdout_some(mut png)? > 0 {}
+        png.len() <= limit
+    } catch { std.sys.IoError { .. } => false }
+    if !complete { child.abort(); return .None }
+    let status = child.close_exit() ?? return .None
+    if status != (std.sys.Exit.Code { code: 0 }) { return .None }
+    .Some(png.into_vec())
+}
+
+pub fn pdf_renderer() -> str needs { std.sys.Env } {
+    std.sys.Env.var("DOCLING_PDF_RENDERER") ?? ""
+}
+
+pub fn resources(data: [u8], folder: str, helper: str) -> Vec<Resource>
+    needs { std.sys.Fs, std.os.Libc, std.sys.Process } fails { docling.Error } {
+    let files: Vec<Resource> = []
+    if folder.is_empty() || data.find_byte(0,data.len(),92) == data.len() { return files }
+    let dir = std.os.DirFd.open_dir(folder) ?? return files
+    defer dir.close_quiet()
+    let budget: u64 = 134217728
+    load_files(data,dir,mut files,mut budget,0)?
+    if !helper.starts_with("/") { return files }
+    let pages: u64 = 0
+    for i in 0..files.len() {
+        if docling.extension(files[i].path) != "pdf" || files[i].bytes.is_empty() { continue }
+        if pages >= 64 || budget == 0 { break }
+        pages += 1
+        if render_pdf(helper,files[i].bytes,std.num.min(67108864u64,budget)) is .Some(png) {
+            budget -= png.len()
+            files[i].bytes = png
+            files[i].dpi = 144
+        }
+    }
+    files
+}
+
+priv fn include_source(mut c: Conv, t: Walker, i: u64, f: Frame) fails { docling.Error } {
+    let value = argument(mut c,t,t.nodes[i].last)?
+    if value.is_empty() { return }
+    let graphic = name(t,i) == "includegraphics"
+    let path = relative(value,!graphic)
+    let id = c.files.len()
+    for j in 0..c.files.len() {
+        if c.files[j].path == path { id = j; break }
+    }
+    if graphic {
+        let cap = NONE
+        if !c.in_figure { cap = c.d.text(.Caption,"Image: $value",docling.doc.BODY) }
+        let picture = c.d.picture(f.parent)
+        if cap != NONE { c.d.add_caption(picture,cap) }
+        if id < c.files.len() { graphic_data(mut c,id,picture)? }
+        return
+    }
+    if id == c.files.len() || c.stack.len() >= 10 || c.stack.contains(id) { return }
+    let size = c.files[id].bytes.len()
+    if size == 0 { return }
+    charge(mut c,size+1024)?
+    c.stack.push(id)
+    let source = decode(c.files[id].bytes)?.replace("\r\n","\n").replace("\r","\n")
+    let nested = parse(source,[])?
+    process(mut c,nested,1,nested.nodes.len(),f)?
+    let _ = c.stack.try_pop()
+}
+
+priv fn graphic_data(mut c: Conv, id: u64, picture: u32) fails { docling.Error } {
+    let bytes = c.files[id].bytes
+    if docling.image.size(bytes) is .Some(size) {
+        let (w,h) = size
+        let dpi = if c.files[id].dpi == 0 { docling.image.density(bytes) } else { c.files[id].dpi.to_f64() }
+        if dpi <= 0.0 || dpi > 4294967295.0 { dpi = 72.0 }
+        charge(mut c,bytes.len())?
+        c.d.set_image(picture,bytes.clone(),"image/png",w.to_f64(),h.to_f64(),std.num.max(1u32,dpi.to_u32()))
+    }
+}

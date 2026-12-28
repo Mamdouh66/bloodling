@@ -1,0 +1,95 @@
+/// The names of the output files, and which files they must not replace.
+namespace docling.cli
+
+/// A name as a file system that ignores case compares it.
+priv fn folded(name: str) -> str {
+    let out = ""
+    for c in std.text.lower(name).chars() { out.push_char(std.text.fold_char(c)) }
+    out
+}
+
+/// Files with the same name would overwrite each other's output, so all of them keep their extension. Names that only
+/// differ in case count as the same, because they are one file on most Macs. All systems get the same names this way.
+priv fn rename_clashes(mut jobs: Vec<Job>) {
+    if jobs.len() < 2 { return }
+    let key: [u8; 16] = [0; 16]
+    std.bytes.store_u64_le_slice(mut key, 0, std.hash.wyhash(jobs[0].path, 1))
+    std.bytes.store_u64_le_slice(mut key, 8, std.hash.wyhash(jobs[jobs.len() - 1].path, 2))
+    let seen = std.SecureMap.with_key<str, u64>(std.crypto.SipKey.from_bytes(key))
+    for j in jobs {
+        let n = seen.get_cloned(folded(j.name)) ?? 0
+        seen.insert(folded(j.name), n + 1)
+    }
+    for i in 0..jobs.len() {
+        if (seen.get_cloned(folded(jobs[i].name)) ?? 0) > 1 { jobs[i].name = docling.file_name(jobs[i].path).to_owned() }
+    }
+    // Two folders can contain the same file name. Reserve all output names first, so a suffix
+    // cannot take the name of a later job. The value is the last suffix used (1 for no suffix).
+    let used = std.SecureMap.with_key<str, u64>(std.crypto.SipKey.from_bytes(key))
+    for j in jobs { used.insert(folded(j.name), 0) }
+    for j in mut jobs {
+        let key = folded(j.name)
+        let n = used.get_cloned(key) ?? 0
+        if n == 0 {
+            used.insert(key, 1)
+            continue
+        }
+        n += 1
+        while used.contains("$key-$n") { n += 1 }
+        used.insert("$key-$n", 1)
+        used.insert(key, n)
+        j.name = "${j.name}-$n"
+    }
+}
+
+/// Which file a path leads to, through links and other spellings. `None` if there is no such file.
+priv fn identity(path: str) -> Option<std.sys.FileId> needs { std.sys.Fs } {
+    match try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) {
+        .Ok(s) => s.file_id(),
+        .Err(_) => .None,
+    }
+}
+
+priv fn output_base(output: str, name: str) -> str { if output == "/" { "/$name" } else { "$output/$name" } }
+
+priv fn targets_of(a: Args) -> Vec<Target> { if a.to.len() == 0 { [.Markdown] } else { a.to.clone() } }
+
+/// Take out the files with an output that would replace one of the input files, and return an error for each. `others` are
+/// files of the input folders that are not converted.
+priv fn refuse_replacing(a: Args, mut jobs: Vec<Job>, others: [str]) -> Vec<str> needs { std.sys.Fs } {
+    let there: Vec<(std.sys.FileId, u64, str)> = []
+    let targets = targets_of(a)
+    for i in 0..jobs.len() {
+        let base = output_base(a.output, jobs[i].name)
+        for t in targets {
+            let path = "$base.${extension(t)}"
+            if identity(path) is .Some(id) { there.push((id, i, path)) }
+        }
+    }
+    let errors: Vec<str> = []
+    // Most folders have no output yet, and then no input has to be looked up.
+    if there.is_empty() { return errors }
+    let inputs: Vec<std.sys.FileId> = []
+    for j in jobs { if identity(j.path) is .Some(id) { inputs.push(id) } }
+    for path in others { if identity(path) is .Some(id) { inputs.push(id) } }
+    inputs.sort()
+    let refused: Vec<u64> = []
+    for (id, i, path) in there {
+        if (try inputs.binary_search(id)) is .Err(_) { continue }
+        if refused.len() > 0 && refused[refused.len() - 1] == i { continue }
+        refused.push(i)
+        errors.push("${jobs[i].path}: the output would replace the input file $path: choose another folder with --output")
+    }
+    if refused.is_empty() { return errors }
+    let kept: Vec<Job> = []
+    let next: u64 = 0
+    for i in 0..jobs.len() {
+        if next < refused.len() && refused[next] == i {
+            next += 1
+            continue
+        }
+        kept.push(jobs[i].clone())
+    }
+    jobs = kept
+    errors
+}

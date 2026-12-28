@@ -1,0 +1,198 @@
+/// Charts: a picture with a classification, the data as a table, and the title as the caption.
+namespace docling.docx
+
+/// Upstream's limits.
+priv const MAX_CELLS: u64 = 100_000
+priv const MAX_CATEGORY_LEVELS: u64 = 16
+
+/// A column of the data table. Missing points are absent spans.
+priv struct Column { name: docling.doc.Span, values: Vec<docling.doc.Span> }
+
+/// Add the chart that the relationship `id` of the main part names.
+fn Conv.chart(mut c: Conv, id: [u8]) -> u32 fails { docling.Error } {
+    let parent = c.lists.parent(c.lists.level() - 1)
+    let rel = c.main_rels.find(id)
+    let d = docling.xml.Dom.none()
+    if rel != 0 && !c.main_rels.items[rel].external {
+        let target = c.main_rels.items[rel].target.clone()
+        let data = c.zip.read(target)? ?? []
+        // A broken chart leaves an empty picture.
+        d = try { docling.xml.parse(mut c.names, move data, docling.xml.Options {})? } catch { _ => docling.xml.Dom.none() }
+    }
+    if d.len() == 0 { return c.add_picture(parent, false) }
+    let kind = c.chart_kind(d)
+    let table = c.chart_table(d)
+    let title = c.chart_title(d)
+    let caption = NONE
+    if title.len() > 0 { caption = c.add_text(.Caption, title, parent) }
+    let picture = c.add_picture(parent, false)
+    if caption != NONE { c.doc.add_caption(picture, caption) }
+    let name = c.doc.put(kind)
+    let m = c.doc.meta(picture)
+    c.doc.metas[m].classification = name
+    c.doc.metas[m].chart = table
+    picture
+}
+
+priv fn Conv.chart_kind(c: Conv, d: docling.xml.Dom) -> str {
+    let area = d.find(docling.xml.ROOT, c.t.plot_area)
+    if area == docling.xml.NONE { return "other_chart" }
+    let k = d.first(area)
+    while k != docling.xml.NONE {
+        let name = std.bytes.to_str(c.names.local(d.name(k))) ?? ""
+        match name {
+            "barChart" | "bar3DChart" => return "bar_chart",
+            "lineChart" | "line3DChart" => return "line_chart",
+            "pieChart" | "pie3DChart" | "doughnutChart" => return "pie_chart",
+            "scatterChart" => return "scatter_chart",
+            "areaChart" | "area3DChart" => return "other_chart",
+            _ => {}
+        }
+        k = d.next(k)
+    }
+    "other_chart"
+}
+
+/// The cached points below `node`, by index.
+priv fn Conv.chart_points(mut c: Conv, d: docling.xml.Dom, node: u32, max_rows: u64) -> Vec<docling.doc.Span> {
+    let out: Vec<docling.doc.Span> = []
+    if node == docling.xml.NONE { return out }
+    let cache = docling.xml.NONE
+    let numeric = false
+    for tag in [c.t.num_cache, c.t.str_cache, c.t.num_lit, c.t.str_lit] {
+        if cache != docling.xml.NONE { break }
+        cache = d.find(node, tag)
+        numeric = tag == c.t.num_cache || tag == c.t.num_lit
+    }
+    if cache == docling.xml.NONE { return out }
+    c.read_points(d, cache, max_rows, numeric)
+}
+
+priv fn Conv.read_points(mut c: Conv, d: docling.xml.Dom, holder: u32, max_rows: u64, numeric: bool) -> Vec<docling.doc.Span> {
+    let out: Vec<docling.doc.Span> = []
+    let p = d.child(holder, c.t.pt)
+    while p != docling.xml.NONE {
+        let at = parse_int(d.attr(p, c.t.idx) ?? "0")
+        if at >= 0 && at.to_u64() < max_rows {
+            let v = d.child(p, c.t.cv)
+            let text = if v == docling.xml.NONE { d.head_text(p)[0..0] } else { d.head_text(v) }
+            while out.len() <= at.to_u64() { out.push(docling.doc.EMPTY) }
+            let s = if numeric { c.put_number(text) } else { c.doc.put(text) }
+            out[at.to_u64()] = s
+        }
+        p = d.next_named(p, c.t.pt)
+    }
+    out
+}
+
+/// Numbers are written as Python writes them; whole ones without a fraction.
+priv fn Conv.put_number(mut c: Conv, text: [u8]) -> docling.doc.Span {
+    let t = std.bytes.to_str(docling.text.strip(text)) ?? ""
+    let x = std.num.parse_f64(t) ?? return c.doc.put(text)
+    let out = std.bytes.Bytes.new()
+    docling.text.push_float(mut out, x)
+    if x == x.trunc() && x.abs() < 1.0e15 {
+        out.clear()
+        out.push_i64(x.to_i64())
+    }
+    c.doc.put(out)
+}
+
+priv fn Conv.series_name(mut c: Conv, d: docling.xml.Dom, series: u32) -> docling.doc.Span {
+    let tx = d.child(series, c.t.tx)
+    if tx == docling.xml.NONE { return docling.doc.EMPTY }
+    let cached = c.chart_points(d, tx, 1)
+    if cached.len() > 0 { return cached[0] }
+    let v = d.child(tx, c.t.cv)
+    if v == docling.xml.NONE { docling.doc.EMPTY } else { c.doc.put(d.head_text(v)) }
+}
+
+priv fn Conv.chart_title(mut c: Conv, d: docling.xml.Dom) -> Vec<u8> {
+    let none = docling.xml.NONE
+    let chart = d.child(docling.xml.ROOT, c.t.chart)
+    if chart == none { return [] }
+    let title = d.child(chart, c.t.title)
+    if title == none { return [] }
+    let out = std.bytes.Bytes.new()
+    for i in title + 1..d.end(title) { if d.name(i) == c.t.at { out.push_bytes(d.head_text(i)) } }
+    let text = docling.text.strip(out)
+    if text.len() > 0 { return text.to_vec() }
+    let cached = c.chart_points(d, title, 1)
+    if cached.len() == 0 { return [] }
+    docling.text.strip(c.doc.get(cached[0])).to_vec()
+}
+
+/// Category labels on several levels, outermost first. A label holds until the next one on its level.
+priv fn Conv.category_levels(mut c: Conv, d: docling.xml.Dom, cat: u32, max_rows: u64) -> Vec<Column> {
+    let out: Vec<Column> = []
+    if cat == docling.xml.NONE { return out }
+    let holder = d.child(cat, c.t.multi_ref)
+    if holder == docling.xml.NONE { return out }
+    let cache = d.child(holder, c.t.multi_cache)
+    if cache == docling.xml.NONE { return out }
+    let l = d.child(cache, c.t.clvl)
+    while l != docling.xml.NONE && out.len() < MAX_CATEGORY_LEVELS {
+        out.push(Column { name: docling.doc.EMPTY, values: c.read_points(d, l, max_rows, false) })
+        l = d.next_named(l, c.t.clvl)
+    }
+    out.reverse()
+    let rows: u64 = 0
+    for x in out { rows = std.num.max(rows, x.values.len()) }
+    for x in mut out { while x.values.len() < rows { x.values.push(docling.doc.EMPTY) } }
+    for r in 1..rows {
+        let first: u64 = 0
+        for k in 0..out.len() { if out[k].values[r].len > 0 { first = k; break } }
+        for k in 0..first { out[k].values[r] = out[k].values[r - 1] }
+    }
+    out
+}
+
+/// The data of a chart as a table. Returns its index in `Doc.tables`, or `NONE`.
+priv fn Conv.chart_table(mut c: Conv, d: docling.xml.Dom) -> u32 {
+    let none = docling.xml.NONE
+    let series = all_below(d, docling.xml.ROOT, c.t.ser)
+    if series.len() == 0 { return NONE }
+    let max_rows = max_data_rows(1 + series.len())
+    let columns: Vec<Column> = []
+    for s in series {
+        let cat = d.child(s, c.t.cat)
+        columns = c.category_levels(d, cat, max_rows)
+        if columns.len() > 0 { break }
+        let values = c.chart_points(d, if cat == none { d.child(s, c.t.xval) } else { cat }, max_rows)
+        if values.len() > 0 {
+            columns.push(Column { name: docling.doc.EMPTY, values })
+            break
+        }
+    }
+    if columns.len() == 0 { columns.push(Column { name: docling.doc.EMPTY, values: [] }) }
+    let categories = columns.len()
+    for s in series {
+        let val = d.child(s, c.t.cval)
+        let values = c.chart_points(d, if val == none { d.child(s, c.t.yval) } else { val }, max_rows)
+        columns.push(Column { name: c.series_name(d, s), values })
+    }
+    // Rows after the last one with content are left out.
+    let rows: u64 = 0
+    for x in columns {
+        for r in 0..x.values.len() { if x.values[r].len > 0 { rows = std.num.max(rows, r + 1) } }
+    }
+    if rows == 0 { return NONE }
+    if (rows + 1) * columns.len() > MAX_CELLS { rows = max_data_rows(columns.len()) }
+    let cells: Vec<docling.doc.Cell> = []
+    for k in 0..columns.len() { cells.push(cell_at(0, k, columns[k].name, docling.doc.COL_HEADER)) }
+    for r in 0..rows {
+        for k in 0..columns.len() {
+            let text = if r < columns[k].values.len() { columns[k].values[r] } else { docling.doc.EMPTY }
+            cells.push(cell_at(r + 1, k, text, if k < categories { docling.doc.ROW_HEADER } else { 0 }))
+        }
+    }
+    c.doc.table_data(cells, (rows + 1).to_u32(), columns.len().to_u32())
+}
+
+priv fn max_data_rows(cols: u64) -> u64 { std.num.max(2, MAX_CELLS / std.num.max(1, cols)) - 1 }
+
+priv fn cell_at(row: u64, col: u64, text: docling.doc.Span, flags: u8) -> docling.doc.Cell {
+    docling.doc.Cell {
+        row: row.to_u32(), row_end: row.to_u32() + 1, col: col.to_u32(), col_end: col.to_u32() + 1, text, flags,
+    }
+}

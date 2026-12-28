@@ -1,0 +1,49 @@
+/// The dense view of a table: which cell covers each position.
+namespace docling.doc
+
+/// Cell indices, one per position, row by row. `NONE` marks a position that no cell covers.
+pub struct Grid {
+    pub rows: u64
+    pub cols: u64
+    pub at: Vec<u32>
+}
+
+/// Lay out a table. A spanning cell fills every position it covers; if cells overlap, the last one
+/// wins. The cost is bounded by the grid size plus the cell count times the clipped span, so callers
+/// must check `rows * cols` against `MAX_GRID` when they build tables from untrusted input.
+pub fn Grid.new(d: Doc, table: u32) -> Grid {
+    let t = d.tables[table.to_u64()]
+    let rows = t.rows.to_u64()
+    let cols = t.cols.to_u64()
+    let at: Vec<u32> = Vec.filled(rows * cols, NONE)
+    for i in 0..t.count {
+        let id = t.start + i
+        let c = d.cells[id.to_u64()]
+        let r1 = std.num.min(c.row_end.to_u64(), rows)
+        let c1 = std.num.min(c.col_end.to_u64(), cols)
+        for r in c.row.to_u64()..r1 {
+            for k in c.col.to_u64()..c1 { at[r * cols + k] = id }
+        }
+    }
+    Grid { rows, cols, at }
+}
+
+/// The cell index at a position, or `NONE`.
+@inline
+pub fn Grid.index(g: Grid, row: u64, col: u64) -> u32 { g.at[row * g.cols + col] }
+
+/// The cell at a position. A position without one reads as an empty cell of its own.
+pub fn Grid.cell(g: Grid, d: Doc, row: u64, col: u64) -> Cell {
+    let i = g.index(row, col)
+    if i != NONE { return d.cells[i.to_u64()] }
+    Cell {
+        row: row.to_u32()
+        row_end: row.to_u32() + 1
+        col: col.to_u32()
+        col_end: col.to_u32() + 1
+        text: EMPTY
+    }
+}
+
+/// Upstream's default limit on the positions of one table (`max_table_cells`).
+pub const MAX_GRID: u64 = 1_000_000

@@ -1,0 +1,183 @@
+// SPDX-FileCopyrightText: The Docling Contributors
+// SPDX-License-Identifier: MIT
+namespace docling.pptx
+
+priv fn run_text(mut out: std.bytes.Bytes, x: docling.office.Part, node: u32) {
+    let text = x.text(x.child(node, "a:t"))
+    let sym = x.child(x.child(node, "a:rPr"), "a:sym")
+    let face = docling.text.strip(x.attr(sym, "typeface"))
+    if sym == NONE || !std.bytes.eq_ignore_ascii_case(face, 0, face.len(), "symbol") {
+        out.push_bytes(text)
+        return
+    }
+    let i: u64 = 0
+    while i < text.len() {
+        let c = docling.text.char_at(text, i)
+        let _ = out.push_scalar(if c >= 0xf000 && c <= 0xf0ff { docling.docx.symbol(c) } else { c })
+        i += docling.text.char_len(text, i)
+    }
+}
+
+/// Notes and table cells use plain text, and preserve explicit line breaks.
+priv fn frame_text(mut out: std.bytes.Bytes, x: docling.office.Part, body: u32) {
+    let p = x.child(body, "a:p")
+    while p != NONE {
+        let c = x.first(p)
+        while c != NONE {
+            let tag = x.name(c)
+            if std.bytes.eq(tag, "a:br") { out.push_byte(11) }
+            else if std.bytes.eq(tag, "a:r") || std.bytes.eq(tag, "a:fld") { run_text(mut out, x, c) }
+            c = x.next(c)
+        }
+        p = x.same(p)
+        if p != NONE { out.push_byte(10) }
+    }
+}
+
+priv fn formatting(x: docling.office.Part, props: u32) -> u8 {
+    let fmt = docling.doc.PLAIN
+    if docling.office.truth(x.attr(props, "b")) { fmt |= docling.doc.BOLD }
+    if docling.office.truth(x.attr(props, "i")) { fmt |= docling.doc.ITALIC }
+    let u = x.attr(props, "u")
+    if u.len() > 0 && !std.bytes.eq(u, "none") { fmt |= docling.doc.UNDERLINE }
+    fmt
+}
+
+priv fn link(x: docling.office.Part, props: u32, rels: docling.office.Rels) -> u32 {
+    let click = x.child(props, "a:hlinkClick")
+    if click == NONE { return NONE }
+    let action = x.attr(click, "action")
+    if action.len() != 0 && !action.starts_with("ppaction://hlinkfile") { return NONE }
+    let idx = rels.index(x.attr(click, "r:id"))
+    if idx == NONE { return NONE }
+    let rel = rels.items[idx.to_u64()]
+    if !rel.external || rel.target.is_empty() || rel.target.len() > 16384 { return NONE }
+    idx
+}
+
+priv fn hyperlink(mut d: docling.doc.Doc, id: u32, rels: docling.office.Rels, idx: u32) {
+    if idx == NONE { return }
+    let buf = std.bytes.Bytes.new()
+    if docling.url.hyperlink(mut buf, rels.items[idx.to_u64()].target) { d.set_href(id, buf) }
+}
+
+@derive(Copy)
+priv struct Run {
+    priv start: u64 = 0
+    priv end: u64 = 0
+    priv fmt: u8 = 0
+    priv link: u32 = NONE
+    priv math: bool = false
+}
+
+priv struct Paragraph {
+    priv text: std.bytes.Bytes
+    priv runs: Vec<Run> = []
+    priv equations: bool = false
+    priv plain: bool = false
+}
+
+priv fn choice(x: docling.office.Part, id: u32) -> u32 {
+    let c = x.child(id, "mc:Choice")
+    while c != NONE {
+        let s = x.attr(c, "Requires")
+        let valid = false
+        let i: u64 = 0
+        while i < s.len() {
+            if s[i] <= 32 { i += 1; continue }
+            let start = i
+            while i < s.len() && s[i] > 32 { i += 1 }
+            valid = std.bytes.eq(s[start..i], "m") || std.bytes.eq(s[start..i], "a14")
+            if !valid { break }
+        }
+        if valid { return c }
+        c = x.same(c)
+    }
+    x.child(id, "mc:Fallback")
+}
+
+priv fn collect(mut p: Paragraph, x: docling.office.Part, rels: docling.office.Rels, math: docling.omml.Tags,
+    container: u32, depth: u32) fails { docling.Error } {
+    if depth > docling.MAX_DEPTH { fail .TooLarge { what: "PowerPoint paragraph nesting" } }
+    let child = x.first(container)
+    while child != NONE {
+        let node = child
+        child = x.next(node)
+        let tag = x.name(node)
+        let run = Run { start: p.text.len() }
+        if std.bytes.eq(tag, "mc:AlternateContent") {
+            collect(mut p, x, rels, math, choice(x, node), depth + 1)?
+            continue
+        }
+        if std.bytes.eq(tag, "a14:m") || std.bytes.eq(tag, "m:oMathPara") {
+            collect(mut p, x, rels, math, node, depth + 1)?
+            continue
+        }
+        if std.bytes.eq(tag, "a:br") { p.text.push_byte(' ') }
+        else if std.bytes.eq(tag, "a:r") || std.bytes.eq(tag, "a:fld") {
+            let props = x.child(node, "a:rPr")
+            run.fmt = formatting(x, props)
+            run.link = link(x, props, rels)
+            run_text(mut p.text, x, node)
+        } else if std.bytes.eq(tag, "m:oMath") {
+            let latex = std.bytes.Bytes.new()
+            docling.omml.push_latex(mut latex, x.tree, x.names, math, node)
+            let formula = docling.text.strip(latex)
+            if formula.len() == 0 { continue }
+            p.text.push_bytes(formula)
+            p.equations = true
+            run.math = true
+        } else { continue }
+        run.end = p.text.len()
+        if !run.math && docling.text.strip(p.text.view_range(run.start, run.end)).len() > 0 { p.plain = true }
+        if !run.math && p.runs.len() > 0 {
+            let last = p.runs.len() - 1
+            let prev = p.runs[last]
+            if !prev.math && prev.fmt == run.fmt && prev.link == run.link {
+                p.runs[last].end = run.end
+                continue
+            }
+        }
+        p.runs.push(run)
+    }
+}
+
+/// Trim the edges of multi-run blocks only. Internal whitespace and the outer
+/// spaces of single-run blocks are significant in the exported document.
+priv fn trim_runs(mut p: Paragraph) {
+    let n: u64 = 0
+    for i in 0..p.runs.len() {
+        let r = p.runs[i]
+        if r.end != r.start || r.math {
+            p.runs[n] = r
+            n += 1
+        }
+    }
+    p.runs.truncate(n)
+    if n <= 1 && !p.equations { return }
+    let start: u64 = 0
+    while start < n {
+        let r = p.runs[start]
+        if r.math { break }
+        let offset = docling.text.strip_start(p.text.view_range(r.start, r.end))
+        if r.start + offset < r.end {
+            p.runs[start].start += offset
+            break
+        }
+        start += 1
+    }
+    while n > start {
+        let r = p.runs[n-1]
+        if r.math { break }
+        let end = docling.text.strip_end(p.text.view_range(r.start, r.end))
+        if end > 0 {
+            p.runs[n-1].end = r.start + end
+            break
+        }
+        n -= 1
+    }
+    if start > 0 {
+        for i in start..n { p.runs[i-start] = p.runs[i] }
+    }
+    p.runs.truncate(n - start)
+}

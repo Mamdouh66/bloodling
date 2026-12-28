@@ -1,0 +1,91 @@
+// SPDX-FileCopyrightText: The Docling Contributors
+// SPDX-License-Identifier: MIT
+namespace docling_pdfium
+
+/// The library path comes from the operator's environment. Only the bytes
+/// on stdin come from the document. PDFium has process-global state, so one
+/// worker handles one page and exits, even for a multithreaded caller.
+priv extern service Pdf {
+    fn open(path: std.ffi.CStr, flags: i32) -> u64 = "dlopen"
+    fn symbol(handle: u64, name: std.ffi.CStr) -> u64 = "dlsym"
+    @indirect fn init(fp: u64)
+    @indirect fn load(fp: u64, @ptr bytes: [u8], size: u64, password: u64) -> u64
+    @indirect fn page(fp: u64, document: u64, index: i32) -> u64
+    @indirect fn size(fp: u64, page: u64) -> f32
+    @indirect fn bitmap(fp: u64, w: i32, h: i32, format: i32, @ptr mut pixels: [u8], stride: i32) -> u64
+    @indirect fn render(fp: u64, bitmap: u64, page: u64, x: i32, y: i32, w: i32, h: i32, rotation: i32, flags: i32)
+    @indirect fn close(fp: u64, object: u64)
+}
+
+priv fn keep(_data: [u8]) {}
+
+priv fn render(lib: u64, data: [u8]) -> Option<Vec<u8>> needs { Pdf } {
+    let init = Pdf.symbol(lib,c"FPDF_InitLibrary")
+    let load = Pdf.symbol(lib,c"FPDF_LoadMemDocument64")
+    let page = Pdf.symbol(lib,c"FPDF_LoadPage")
+    let width = Pdf.symbol(lib,c"FPDF_GetPageWidthF")
+    let height = Pdf.symbol(lib,c"FPDF_GetPageHeightF")
+    let bitmap = Pdf.symbol(lib,c"FPDFBitmap_CreateEx")
+    let draw = Pdf.symbol(lib,c"FPDF_RenderPageBitmap")
+    let free = Pdf.symbol(lib,c"FPDFBitmap_Destroy")
+    let close_page = Pdf.symbol(lib,c"FPDF_ClosePage")
+    let close_doc = Pdf.symbol(lib,c"FPDF_CloseDocument")
+    let destroy = Pdf.symbol(lib,c"FPDF_DestroyLibrary")
+    if init == 0 || load == 0 || page == 0 || width == 0 || height == 0 || bitmap == 0 ||
+        draw == 0 || free == 0 || close_page == 0 || close_doc == 0 || destroy == 0 { return .None }
+
+    defer keep(data)
+    Pdf.init(init)
+    defer Pdf.init(destroy)
+    let doc = Pdf.load(load,data,data.len(),0)
+    if doc == 0 { return .None }
+    defer Pdf.close(close_doc,doc)
+    let first = Pdf.page(page,doc,0)
+    if first == 0 { return .None }
+    defer Pdf.close(close_page,first)
+    let w = std.f64.ceil(Pdf.size(width,first).to_f64()*2.0)
+    let h = std.f64.ceil(Pdf.size(height,first).to_f64()*2.0)
+    if !(w >= 1.0 && h >= 1.0 && w <= 32768.0 && h <= 32768.0 && w*h <= 16777216.0) { return .None }
+    let pixels: Vec<u8> = Vec.filled(w.to_u64()*h.to_u64()*4,255u8)
+    // Use the same BGR bitmap and annotation flag as page.render().
+    // PDFium blends edges differently when the target has an alpha channel.
+    let buffer = Pdf.bitmap(bitmap,w.to_i32(),h.to_i32(),2,mut pixels,w.to_i32()*3)
+    if buffer == 0 { return .None }
+    Pdf.render(draw,buffer,first,0,0,w.to_i32(),h.to_i32(),0,1)
+    Pdf.close(free,buffer)
+    to_rgba(mut pixels)
+    let png = image.png_encode(image.Image { w: w.to_u32(), h: h.to_u32(), pixels }) ?? return .None
+    .Some(png)
+}
+
+/// Expand in reverse so no write overwrites a pixel still to be read.
+@budget(max_heap_allocs: 0)
+priv fn to_rgba(mut pixels: [u8]) {
+    let i = pixels.len()/4
+    while i > 0 {
+        i -= 1
+        let b = pixels[i*3]
+        let g = pixels[i*3+1]
+        let r = pixels[i*3+2]
+        pixels[i*4] = r
+        pixels[i*4+1] = g
+        pixels[i*4+2] = b
+        pixels[i*4+3] = 255
+    }
+}
+
+pub fn main() -> u8 fails { std.sys.IoError } {
+    provide { std.sys.Host, std.Unsafe } {
+        provide { Pdf, std.mem.Arena } {
+            let path = std.sys.Env.var("DOCLING_PDFIUM") ?? return 2
+            if !path.starts_with("/") { return 2 }
+            let data = std.sys.Stdio.read_all_bytes(67108864)?
+            if data.is_empty() { return 1 }
+            let lib = Pdf.open(std.ffi.CStr.from_str(path) ?? return 2,2)
+            if lib == 0 { return 2 }
+            let png = render(lib,data) ?? return 1
+            std.sys.Stdio.write_out(png)?
+            0
+        }
+    }
+}

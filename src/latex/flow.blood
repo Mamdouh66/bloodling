@@ -1,0 +1,185 @@
+// SPDX-FileCopyrightText: The Docling Contributors
+// SPDX-FileCopyrightText: 2015-2019 Philippe Faist (pylatexenc)
+// SPDX-License-Identifier: MIT
+namespace docling.latex
+
+@derive(Copy)
+priv struct Frame {
+    parent: u32 = docling.doc.BODY
+    label: docling.doc.Label = .Text
+    heading: u32 = 0
+    metadata: bool = false
+    numbered: bool = false
+}
+
+@derive(Copy)
+priv struct Formula { start: u64, end: u64 }
+
+priv struct Line {
+    text: str = ""
+    formulas: Vec<Formula> = []
+    trim_next: bool = false
+}
+
+priv fn is_item(d: docling.doc.Doc, f: Frame) -> bool {
+    d.nodes[f.parent.to_u64()].label == .ListItem &&
+        (f.label == .Text || f.label == .Paragraph || f.label == .ListItem)
+}
+
+priv fn last_real(d: docling.doc.Doc, parent: u32) -> u32 {
+    let last = d.nodes[parent.to_u64()].last
+    while last != NONE && d.nodes[last.to_u64()].label == .Footnote { last = d.nodes[last.to_u64()].prev }
+    last
+}
+
+priv fn empty_item(d: docling.doc.Doc, parent: u32) -> bool {
+    d.nodes[parent.to_u64()].text.len == 0 && last_real(d,parent) == NONE
+}
+
+priv fn current(c: Conv, parent: u32) -> bool {
+    c.item == parent && c.line != NONE && c.line == last_real(c.d,parent)
+}
+
+priv fn item_line(mut c: Conv, parent: u32) -> u32 {
+    c.item = parent
+    c.line = c.d.group(.Inline,"group",parent)
+    let first = c.d.nodes[parent.to_u64()].first
+    if first != c.line {
+        c.d.unlink(c.line)
+        c.d.nodes[parent.to_u64()].first = c.line
+        c.d.nodes[first.to_u64()].prev = c.line
+        c.d.nodes[c.line.to_u64()].next = first
+        c.d.nodes[c.line.to_u64()].parent = parent
+    }
+    c.line
+}
+
+priv fn paragraph(mut d: docling.doc.Doc, f: Frame, text: str) -> u32 {
+    if f.heading > 0 { return d.heading(text,f.heading,f.parent) }
+    if f.label == .ListItem { return d.list_item(text,f.numbered,"",f.parent) }
+    d.text(f.label,text,f.parent)
+}
+
+priv fn add_text(mut c: Conv, f: Frame, text: str) {
+    if is_item(c.d,f) && text.contains("\n\n") {
+        let start: u64 = 0
+        while start < text.len() {
+            let end = docling.text.find(text,start,"\n\n")
+            add_piece(mut c,f,text[start..end])
+            start = end+2
+        }
+    } else { add_piece(mut c,f,text) }
+}
+
+priv fn add_piece(mut c: Conv, f: Frame, text: str) {
+    let trimmed = strip(text)
+    if trimmed.is_empty() { return }
+    let value = normalize(trimmed,false)
+    if is_item(c.d,f) {
+        if current(c,f.parent) {
+            if docling.text.strip_start(text) != 0 { value = " $value" }
+            let _ = c.d.text(f.label,value,c.line)
+            return
+        }
+        if empty_item(c.d,f.parent) {
+            c.d.set_text(f.parent,value)
+            c.d.set_orig(f.parent,"")
+            return
+        }
+    }
+    let _ = paragraph(mut c.d,f,value)
+}
+
+priv fn display(mut c: Conv, f: Frame, value: str) {
+    let parent = f.parent
+    if is_item(c.d,f) {
+        if current(c,parent) { parent = c.line }
+        else if empty_item(c.d,parent) { parent = item_line(mut c,parent) }
+    }
+    let _ = c.d.text(.Formula,value,parent)
+}
+
+priv fn inline_formula(mut line: Line, value: str) {
+    let start = line.text.len()
+    line.text.push(value)
+    line.formulas.push(Formula { start, end: line.text.len() })
+}
+
+priv fn flush(mut c: Conv, f: Frame, mut line: Line) fails { docling.Error } {
+    charge(mut c,line.text.len())?
+    if line.formulas.is_empty() { add_text(mut c,f,line.text) }
+    else {
+        let group = NONE
+        let continuing = false
+        if is_item(c.d,f) && f.heading == 0 {
+            if current(c,f.parent) { group = c.line; continuing = true }
+            else if empty_item(c.d,f.parent) { group = item_line(mut c,f.parent) }
+        }
+        if group == NONE {
+            let id = paragraph(mut c.d,f,"")
+            group = c.d.group(.Inline,"group",id)
+        }
+        let start: u64 = 0
+        for eq in line.formulas {
+            let text: view str = line.text[start..eq.start]
+            if start == 0 && !continuing { text = text[docling.text.strip_start(text)..] }
+            if !text.is_empty() { let _ = c.d.text(.Text,normalize(text,false),group) }
+            let formula = strip(normalize(line.text[eq.start..eq.end],false)).to_owned()
+            let _ = c.d.text(.Formula,formula,group)
+            start = eq.end
+        }
+        let rest = line.text[start..]
+        let end = rest[..docling.text.strip_end(rest)]
+        if !end.is_empty() { let _ = c.d.text(.Text,normalize(end,false),group) }
+    }
+    line.text = ""
+    line.formulas.clear()
+}
+
+priv fn chars(mut c: Conv, f: Frame, mut line: Line, text: str) fails { docling.Error } {
+    let start = if line.trim_next { docling.text.strip_start(text) } else { 0u64 }
+    line.trim_next = false
+    let first = true
+    while start < text.len() {
+        let i = docling.text.find(text,start,"\n\n")
+        if i == text.len() { break }
+        if first {
+            line.text.push(text[start..i])
+            flush(mut c,f,mut line)?
+            if c.item == f.parent { c.line = NONE }
+            first = false
+        } else {
+            let middle = f
+            if middle.label == .Text && !middle.metadata { middle.label = .Paragraph }
+            middle.heading = 0
+            add_text(mut c,middle,text[start..i])
+        }
+        start = i+2
+    }
+    line.text.push(text[start..])
+}
+
+priv fn has_math(c: Conv, t: Walker, start: u64, end: u64) -> bool {
+    for i in start..end {
+        let k = t.nodes[i].k
+        if k == .Inline || k == .Display || (k == .Environment && name(t,i) == "math") { return true }
+        if k == .Macro {
+            let key = name(t,i)
+            if key == "ensuremath" { return true }
+            if custom(c,key) is .Some(id) {
+                if c.defs.items[id].math { return true }
+            }
+        }
+    }
+    false
+}
+
+priv fn text_only(t: Walker, start: u64, end: u64) -> bool {
+    let i = start
+    while i < end {
+        let n = t.nodes[i]
+        if n.k == .Environment || (n.k == .Macro && is_macros_structural(name(t,i))) { return false }
+        i = if n.k == .Group { i+1 } else { n.end }
+    }
+    true
+}

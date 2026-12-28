@@ -1,0 +1,121 @@
+// SPDX-FileCopyrightText: The Docling Contributors
+// SPDX-License-Identifier: MIT
+namespace docling.pptx
+
+@derive(Copy, Eq)
+priv enum Kind { Unset, Plain, Bullet, Number }
+
+@derive(Copy)
+priv struct Marker {
+    priv kind: Kind = .Unset
+    priv alphabet: bool = false
+    priv roman: bool = false
+    priv upper: bool = false
+    priv left: bool = false
+    priv right: bool = false
+}
+
+priv fn scheme(s: [u8]) -> Marker {
+    let m = Marker { kind: .Number }
+    if s.len() < 8 { return m }
+    let alpha = std.bytes.eq(s[..5], "alpha")
+    if !alpha && !std.bytes.eq(s[..5], "roman") { return m }
+    let upper = std.bytes.eq(s[5..7], "Uc")
+    if !upper && !std.bytes.eq(s[5..7], "Lc") { return m }
+    let left = std.bytes.eq(s[7..], "ParenBoth")
+    let right = left || std.bytes.eq(s[7..], "ParenR")
+    if !right && !std.bytes.eq(s[7..], "Period") { return m }
+    Marker { kind: .Number, alphabet: alpha, roman: !alpha, upper, left, right }
+}
+
+priv fn marker(x: docling.office.Part, props: u32) -> Marker {
+    if props == NONE { return Marker {} }
+    if x.child(props, "a:buNone") != NONE { return Marker { kind: .Plain } }
+    if x.child(props, "a:buChar") != NONE { return Marker { kind: .Bullet } }
+    let auto = x.child(props, "a:buAutoNum")
+    if auto != NONE { return scheme(x.attr(auto, "type")) }
+    if x.child(props, "a:buBlip") != NONE { return Marker { kind: .Bullet } }
+    Marker {}
+}
+
+priv const LEVELS: [str; 9] = [
+    "a:lvl1pPr", "a:lvl2pPr", "a:lvl3pPr", "a:lvl4pPr", "a:lvl5pPr",
+    "a:lvl6pPr", "a:lvl7pPr", "a:lvl8pPr", "a:lvl9pPr"
+]
+
+/// An explicit buNone at any step overrides the levels below it.
+priv fn resolve_marker(x: docling.office.Part, s: Shape, layout: Layout, body: u32, pr: u32, level: u32) -> Marker {
+    let m = marker(x, pr)
+    if m.kind != .Unset { return m }
+    if level < 9 {
+        let tag = LEVELS[level.to_u64()]
+        let local = marker(x, x.child(x.child(body, "a:lstStyle"), tag))
+        if local.kind != .Unset { return local }
+        if s.base != NONE {
+            let l = layout.slide
+            let text = l.child(s.base, "p:txBody")
+            let inherited = marker(l, l.child(l.child(text, "a:lstStyle"), tag))
+            if inherited.kind != .Unset { return inherited }
+            let ph = x.attr(s.ph, "type")
+            let style = if ph.len() == 0 || std.bytes.eq(ph, "obj") || std.bytes.eq(ph, "body") { "p:bodyStyle" }
+                else if std.bytes.eq(ph, "title") { "p:titleStyle" } else { "p:otherStyle" }
+            let master = layout.master
+            let base = marker(master, master.child(master.child(layout.styles, style), tag))
+            if base.kind != .Unset { return base }
+        }
+    }
+    if level > 0 { return Marker { kind: .Bullet } }
+    Marker { kind: .Plain }
+}
+
+priv fn number(mut out: std.bytes.Bytes, m: Marker, count: u32) {
+    if m.left { out.push_byte('(') }
+    if m.alphabet {
+        let ch: u8 = if m.upper { 'A' } else { 'a' }
+        let c = ch + ((count-1) % 26).to_u8()
+        for _ in 0..((count-1)/26+1).to_u64() { out.push_byte(c) }
+    } else if m.roman {
+        let amounts: [u32; 13] = [1000,900,500,400,100,90,50,40,10,9,5,4,1]
+        let caps = ["M","CM","D","CD","C","XC","L","XL","X","IX","V","IV","I"]
+        let small = ["m","cm","d","cd","c","xc","l","xl","x","ix","v","iv","i"]
+        let n = count
+        for i in 0..13 {
+            while n >= amounts[i] {
+                n -= amounts[i]
+                if m.upper { out.push_str(caps[i]) } else { out.push_str(small[i]) }
+            }
+        }
+    } else { out.push_u64(count.to_u64()) }
+    out.push_byte(if m.right { ')' } else { '.' })
+}
+
+@derive(Copy)
+priv struct OpenList {
+    priv group: u32
+    priv level: u32
+    priv last: u32 = NONE
+    priv count: u32 = 0
+}
+
+priv fn list_item(mut d: docling.doc.Doc, mut lists: Vec<OpenList>, slide: u32, layer: docling.doc.Layer,
+    m: Marker, level: u32, start: u32, text: [u8]) -> u32 fails { docling.Error } {
+    if lists.len() == 0 || level > lists[lists.len()-1].level {
+        if lists.len() >= 64 { fail .TooLarge { what: "PowerPoint list nesting" } }
+        let parent = if lists.len() == 0 { slide } else { lists[lists.len()-1].last }
+        let group = d.group(.List, "list", parent)
+        d.set_layer(group, layer)
+        lists.push(OpenList { group, level })
+    }
+    let i = lists.len()-1
+    let marker = std.bytes.Bytes.new()
+    if m.kind == .Number {
+        let count = if lists[i].count > 0 { lists[i].count + 1 }
+            else if start > 0 && start <= 32767 { start } else { 1 }
+        lists[i].count = count
+        number(mut marker, m, count)
+    }
+    let item = d.list_item(text, m.kind == .Number, marker, lists[i].group)
+    d.set_layer(item, layer)
+    lists[i].last = item
+    item
+}

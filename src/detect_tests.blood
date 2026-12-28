@@ -1,0 +1,21 @@
+namespace docling
+
+priv fn archive(first: str) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_bytes(b"PK\x03\x04\x14\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00")
+    b.push_str(first)
+    while b.len() < 100 { b.push_byte(' ') }
+    b.view_of().to_vec()
+}
+
+test "the first members of an archive count more than the extension" {
+    assert detect("a.docx", archive("mimetypeapplication/vnd.oasis.opendocument.text")) == .Odf
+    assert detect("a.docx", archive("xl/workbook.xml")) == .Xlsx
+    assert detect("a.xlsx", archive("word/document.xml")) == .Docx
+    assert detect("a.docx", archive("other")) == .Docx
+    assert detect("a.epub", archive("mimetypeapplication/epub+zip")) == .Epub
+    let two = archive("[Content_Types].xml")
+    for b in archive("ppt/presentation.xml") { two.push(b) }
+    assert detect("a.docx", two) == .Pptx
+    assert detect("a.docx", b"PK\x03\x04") == .Docx
+}

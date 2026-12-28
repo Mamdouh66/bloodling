@@ -1,0 +1,260 @@
+/// Local Hugging Face tokenizer files. The counting path ignores sequence
+/// padding and truncation, as transformers.tokenize does.
+namespace docling.chunk
+
+priv fn malformed(s: str) -> docling.Error { .Malformed { what: "tokenizer $s" } }
+priv fn unsupported(s: str) -> docling.Error { .Unsupported { what: "tokenizer $s" } }
+
+priv fn json_object(s: [u8]) -> std.json.Value fails { docling.Error } {
+    if s.len() > 16_777_216 { fail docling.Error.TooLarge { what: "tokenizer JSON" } }
+    // Even a short, deeply nested array can allocate a large JSON tree.
+    if std.bytes.count_byte(s, ',') > 1_000_000 || std.bytes.count_byte(s, '[') > 500_000 {
+        fail docling.Error.TooLarge { what: "tokenizer JSON entries" }
+    }
+    let obj = std.json.Value.parse_bytes(s) catch {
+        std.json.Bad { .. } => { fail malformed("JSON") }
+    }
+    if !obj.is_object() { fail malformed("JSON object") }
+    obj
+}
+
+priv fn required(v: std.json.Value, k: str) -> view std.json.Value from { v } fails { docling.Error } {
+    if v.get_view(k) is .Some(x) { return x }
+    fail malformed("missing $k")
+}
+
+priv fn string_field(v: std.json.Value, k: str) -> str fails { docling.Error } {
+    let x = required(v, k)?
+    if x.as_str() is .Some(s) { return s }
+    fail malformed("expected string in $k")
+}
+
+priv fn number_field(v: std.json.Value, k: str) -> u64 fails { docling.Error } {
+    let x = required(v, k)?
+    if x.as_u64() is .Some(n) { return n }
+    fail malformed("expected positive integer in $k")
+}
+
+priv fn flag(v: std.json.Value, k: str) -> bool fails { docling.Error } {
+    let x = required(v, k)?
+    if x.as_bool() is .Some(b) { return b }
+    fail malformed("expected boolean in $k")
+}
+
+priv fn read_special(mut t: Tokenizer, obj: std.json.Value) fails { docling.Error } {
+    if obj.get_view("added_tokens") is .Some(tokens) {
+        if !tokens.is_array() { fail malformed("added_tokens") }
+        if tokens.len() > 256 { fail unsupported("more than 256 added tokens") }
+        for i in 0..tokens.len() {
+            if tokens.at_view(i) is .Some(a) {
+                let token = string_field(a, "content")?
+                if !flag(a, "special")? || flag(a, "normalized")? || flag(a, "single_word")?
+                    || flag(a, "lstrip")? || flag(a, "rstrip")? {
+                    fail unsupported("added tokens must be literal, unnormalized special tokens")
+                }
+                if token.len() == 0 || token.len() > 256 {
+                    fail unsupported("special tokens must contain 1 to 256 bytes")
+                }
+                let j: u64 = 0
+                while j < token.len() {
+                    if docling.text.is_space(docling.text.char_at(token, j)) { fail unsupported("spaces in added tokens") }
+                    j += docling.text.char_len(token, j)
+                }
+                t.special.push(move token)
+            }
+        }
+    }
+}
+
+/// Number of tokens a single sequence's post-processor adds to a model input.
+priv fn reserved(obj: std.json.Value) -> u64 fails { docling.Error } {
+    if obj.get_view("post_processor") is .Some(p) {
+        if p.is_null() { return 0 }
+        let kind = string_field(p, "type")?
+        if kind == "ByteLevel" { return 0 }
+        if kind == "BertProcessing" { return 2 }
+        if kind != "TemplateProcessing" { fail unsupported("post-processor $kind") }
+        let seq = required(p, "single")?
+        let tokens = required(p, "special_tokens")?
+        let n: u64 = 0
+        let has_input = false
+        if !seq.is_array() || seq.len() > 256 || tokens.len() > 256 { fail unsupported("post-processor template") }
+        for i in 0..seq.len() {
+            if seq.at_view(i) is .Some(x) {
+                if x.get_view("SpecialToken") is .Some(s) {
+                    let def = required(tokens, string_field(s, "id")?)?
+                    let ids = required(def, "ids")?
+                    if !ids.is_array() { fail malformed("special token ids") }
+                    n += ids.len()
+                } else if x.get_view("Sequence") is .Some(s) {
+                    if has_input || string_field(s, "id")? != "A" { fail unsupported("post-processor sequence") }
+                    has_input = true
+                } else { fail unsupported("post-processor template entry") }
+            }
+        }
+        if !has_input { fail malformed("post-processor missing sequence") }
+        return n
+    }
+    0
+}
+
+priv fn words_from_json(mut t: Tokenizer, obj: std.json.Value, mut words: Vec<str>) fails { docling.Error } {
+    if obj.get_view("version") is .Some(_) && string_field(obj, "version")? != "1.0" {
+        fail unsupported("JSON version")
+    }
+    let m = required(obj, "model")?
+    // Early tokenizer.json writers omitted the model tag on GPT-2 files.
+    let kind = if m.get_view("type") is .None && m.get_view("merges") is .Some(_) {
+        "BPE"
+    } else { string_field(m, "type")? }
+    if kind == "BPE" {
+        read_special(mut t, obj)?
+        load_bpe(mut t, obj)?
+        return
+    }
+    if kind != "WordPiece" { fail unsupported("model $kind (expected WordPiece or byte-level BPE)") }
+    if string_field(m, "continuing_subword_prefix")? != "##" { fail unsupported("WordPiece continuation prefix") }
+    t.max_word = number_field(m, "max_input_chars_per_word")?
+    if t.max_word == 0 || t.max_word > 256 { fail unsupported("WordPiece word limit outside 1 to 256") }
+    let norm = required(obj, "normalizer")?
+    if string_field(norm, "type")? != "BertNormalizer" { fail unsupported("normalizer (expected BertNormalizer)") }
+    let pre = required(obj, "pre_tokenizer")?
+    if string_field(pre, "type")? != "BertPreTokenizer" { fail unsupported("pre-tokenizer (expected BertPreTokenizer)") }
+    if obj.get_view("decoder") is .Some(dec) && !dec.is_null() {
+        if string_field(dec, "type")? != "WordPiece" || string_field(dec, "prefix")? != "##" {
+            fail unsupported("decoder (expected WordPiece)")
+        }
+    }
+    t.lower = flag(norm, "lowercase")?
+    t.clean = flag(norm, "clean_text")?
+    t.chinese = flag(norm, "handle_chinese_chars")?
+    t.accents = if required(norm, "strip_accents")?.is_null() { t.lower } else { flag(norm, "strip_accents")? }
+    read_special(mut t, obj)?
+    let vocab = required(m, "vocab")?
+    if vocab is .Object { keys, values } {
+        if keys.len() > 500_000 { fail docling.Error.TooLarge { what: "WordPiece vocabulary" } }
+        let unknown = string_field(m, "unk_token")?
+        let found = false
+        for i in 0..keys.len() {
+            let w = keys.get(i)
+            if w == unknown { found = true }
+            if values.get(i).as_u64() is .None { fail malformed("vocabulary id") }
+            words.push(w.clone())
+        }
+        if !found { fail malformed("missing unknown token in vocabulary") }
+    } else { fail malformed("WordPiece vocabulary") }
+}
+
+priv fn words_from_text(mut t: Tokenizer, data: [u8], mut words: Vec<str>) fails { docling.Error } {
+    if data.len() > 16_777_216 { fail docling.Error.TooLarge { what: "WordPiece vocabulary" } }
+    let start: u64 = 0
+    while start < data.len() {
+        let end = start
+        while end < data.len() && data[end] != '\n' { end += 1 }
+        let stop = if end > start && data[end-1] == '\r' { end-1 } else { end }
+        let word = std.text.from_utf8_slice(data[start..stop]) catch {
+            std.Malformed { .. } => { fail malformed("vocabulary is not UTF-8") }
+        }
+        if words.len() >= 500_000 { fail docling.Error.TooLarge { what: "WordPiece vocabulary" } }
+        words.push(move word)
+        start = end+1
+    }
+    t.special = ["[PAD]", "[UNK]", "[CLS]", "[SEP]", "[MASK]"]
+    if !words.contains("[UNK]") { fail malformed("missing [UNK] in vocabulary") }
+}
+
+/// Reject configuration that would rebuild a different normalization or
+/// change which pieces transformers isolates before the vocabulary lookup.
+priv fn configure(mut t: Tokenizer, cfg: std.json.Value, plain: bool) fails { docling.Error } {
+    if t.bpe is .Some(_) {
+        if cfg.get_view("add_prefix_space") is .Some(_) && flag(cfg, "add_prefix_space")? {
+            fail unsupported("ByteLevel add_prefix_space=true")
+        }
+        if cfg.get_view("do_lower_case") is .Some(_) && flag(cfg, "do_lower_case")? {
+            fail unsupported("ByteLevel do_lower_case=true")
+        }
+    }
+    if cfg.get_view("do_basic_tokenize") is .Some(_) && !flag(cfg, "do_basic_tokenize")? {
+        fail unsupported("do_basic_tokenize=false")
+    }
+    if cfg.get_view("split_special_tokens") is .Some(_) && flag(cfg, "split_special_tokens")? {
+        fail unsupported("split_special_tokens=true")
+    }
+    if cfg.get_view("never_split") is .Some(v) && !v.is_null() && v.len() > 0 {
+        fail unsupported("never_split")
+    }
+    if cfg.get_view("do_lower_case") is .Some(_) {
+        let lower = flag(cfg, "do_lower_case")?
+        if plain { t.lower = lower; t.accents = lower }
+        else if lower != t.lower { fail unsupported("conflicting do_lower_case in tokenizer_config.json") }
+    }
+    if cfg.get_view("strip_accents") is .Some(v) && !v.is_null() {
+        let strip = flag(cfg, "strip_accents")?
+        if plain { t.accents = strip }
+        else if strip != t.accents { fail unsupported("conflicting strip_accents in tokenizer_config.json") }
+    }
+    if cfg.get_view("tokenize_chinese_chars") is .Some(_) {
+        let handle = flag(cfg, "tokenize_chinese_chars")?
+        if plain { t.chinese = handle }
+        else if handle != t.chinese { fail unsupported("conflicting tokenize_chinese_chars in tokenizer_config.json") }
+    }
+    for name in ["cls_token", "pad_token", "mask_token", "sep_token", "unk_token", "bos_token", "eos_token"] {
+        if cfg.get_view(name) is .Some(v) && !v.is_null() {
+            let token = if v.is_object() { string_field(v, "content")? } else { string_field(cfg, name)? }
+            if !t.special.contains(token) { fail unsupported("conflicting $name in tokenizer_config.json") }
+        }
+    }
+    if cfg.get_view("additional_special_tokens") is .Some(tokens) && !tokens.is_null() {
+        if !tokens.is_array() || tokens.len() > 256 { fail unsupported("additional_special_tokens") }
+        for i in 0..tokens.len() {
+            if tokens.at_view(i) is .Some(v) {
+                if v.as_str_view() is .Some(word) && t.special.contains(word) { continue }
+                fail unsupported("additional_special_tokens must be present in tokenizer.json")
+            }
+        }
+    }
+    if cfg.get_view("added_tokens_decoder") is .Some(extra) && !extra.is_null() {
+        if extra is .Object { keys, values } {
+            if keys.len() > 256 { fail unsupported("added_tokens_decoder size") }
+            for i in 0..keys.len() {
+                let a = values.get(i)
+                if !t.special.contains(string_field(a, "content")?) || !flag(a, "special")? || flag(a, "normalized")?
+                    || flag(a, "single_word")? || flag(a, "lstrip")? || flag(a, "rstrip")? {
+                    fail unsupported("conflicting added_tokens_decoder in tokenizer_config.json")
+                }
+            }
+        } else { fail malformed("added_tokens_decoder") }
+    }
+}
+
+/// Read tokenizer.json, or a BERT vocab.txt if 'plain' is true. Pass the
+/// two optional sibling configuration files as byte slices, empty if absent.
+/// A positive override is the content budget and does not lose special tokens.
+pub fn tokenizer(data: [u8], plain: bool, config: [u8], sentence: [u8], limit: u64) -> Tokenizer fails { docling.Error } {
+    let t = Tokenizer { max_tokens: limit }
+    let words: Vec<str> = []
+    let extra: u64 = 2
+    if plain {
+        words_from_text(mut t, data, mut words)?
+    } else {
+        let obj = json_object(data)?
+        words_from_json(mut t, obj, mut words)?
+        extra = reserved(obj)?
+    }
+    let length: u64 = 0
+    if config.len() > 0 {
+        let cfg = json_object(config)?
+        configure(mut t, cfg, plain)?
+        if cfg.get_view("model_max_length") is .Some(x) {
+            if x.as_u64() is .Some(n) && n <= 1_000_000 { length = n }
+        }
+    }
+    if limit == 0 {
+        if sentence.len() > 0 { length = number_field(json_object(sentence)?, "max_seq_length")? }
+        if length <= extra { fail malformed("has no usable maximum length, pass --chunks-max-tokens N") }
+        t.max_tokens = length-extra
+    }
+    if t.bpe is .None { t.compile(mut words)? }
+    t.prepare_specials()
+    t
+}

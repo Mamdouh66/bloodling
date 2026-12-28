@@ -1,0 +1,123 @@
+/// RFC 2047 encoded words, read as mail-parser reads them.
+namespace docling.email
+
+/// One encoded word `=?charset?encoding?text?=` without white space in it.
+priv struct Word {
+    charset: std.bytes.Bytes
+    base64: bool
+    payload: std.bytes.Bytes
+    end: u64
+}
+
+/// The encoded word that starts at `i`, if there is one.
+priv fn word_at(s: [u8], i: u64) -> Option<Word> {
+    let n = s.len()
+    if i + 1 >= n || s[i] != '=' || s[i + 1] != '?' { return .None }
+    let a = i + 2
+    while a < n && s[a] != '?' && py_space_len(s, a) == 0 { a += 1 }
+    if a == i + 2 || a + 2 >= n || s[a] != '?' || s[a + 2] != '?' { return .None }
+    let kind = std.text.ascii_lower(s[a + 1])
+    if kind != 'b' && kind != 'q' { return .None }
+    let b = a + 3
+    while b < n && s[b] != '?' && py_space_len(s, b) == 0 { b += 1 }
+    if b + 1 >= n || s[b] != '?' || s[b + 1] != '=' { return .None }
+    .Some(Word { charset: make_bytes(s[i + 2..a]), base64: kind == 'b', payload: make_bytes(s[a + 3..b]), end: b + 2 })
+}
+
+/// The text of an encoded word, or nothing if mail-parser would leave the word as it is.
+priv fn word_text(w: Word) -> Option<std.bytes.Bytes> {
+    let full = w.charset.view_of()
+    let name = full[0..full.find_byte(0, full.len(), '*')]
+    if !is_charset_name(name) { return .None }
+    let p = w.payload.view_of()
+    let raw = std.bytes.Bytes.new()
+    if w.base64 {
+        let data = p.len()
+        while data > 0 && p[data - 1] == '=' { data -= 1 }
+        if data == 0 || p.len() - data > 2 || data % 4 == 1 { return .None }
+        for i in 0..data { if base64_value(p[i]) < 0 { return .None } }
+        raw = decode_base64(p[0..data])
+    } else {
+        if p.len() == 0 { return .None }
+        raw = decode_q(p)
+    }
+    docling.html.decode_charset(raw.view_of(), name, false)
+}
+
+priv fn is_charset_name(name: [u8]) -> bool {
+    if name.len() == 0 || name.len() > 40 { return false }
+    for b in name {
+        let ok = is_alnum(b) || match b {
+            '!' | '#' | '$' | '%' | '&' | '\'' | '+' | '^' | '_' | '`' | '{' | '}' | '~' | '-' => true,
+            _ => false,
+        }
+        if !ok { return false }
+    }
+    true
+}
+
+/// The Q encoding of a header. Characters that are no ASCII are the bytes of Latin-1, or a `\u` escape.
+priv fn decode_q(p: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(p.len())
+    let i: u64 = 0
+    while i < p.len() {
+        let b = p[i]
+        if b == '_' {
+            out.push_byte(' ')
+        } else if b == '=' && i + 2 < p.len() && hex_val(p[i + 1]) >= 0 && hex_val(p[i + 2]) >= 0 {
+            out.push_byte(((hex_val(p[i + 1]) << 4) | hex_val(p[i + 2])).to_u8())
+            i += 2
+        } else if (b == 0xC2 || b == 0xC3) && i + 1 < p.len() {
+            out.push_byte(if b == 0xC3 { p[i + 1] + 0x40 } else { p[i + 1] })
+            i += 1
+        } else {
+            out.push_byte(b)
+        }
+        i += 1
+    }
+    out
+}
+
+/// The text of a header such as Subject or of a file name. If one of its encoded words can't be read, all of it stays
+/// as it was written, with the bytes from 0x80 as `\udcXX`.
+pub fn decode_header_text(raw: [u8]) -> std.bytes.Bytes {
+    if (try std.bytes.validate_utf8(raw)) is .Err(_) { return written(raw) }
+    let unfolded = std.bytes.Bytes.with_capacity(raw.len())
+    for i in 0..raw.len() {
+        let at = if raw[i] == '\r' && i + 1 < raw.len() && raw[i + 1] == '\n' { i + 1 } else { i }
+        if raw[at] == '\n' && at + 1 < raw.len() && (raw[at + 1] == ' ' || raw[at + 1] == '\t') { continue }
+        unfolded.push_byte(raw[i])
+    }
+    let s = unfolded.view_of()
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let from: u64 = 0
+    let i = s.find_byte(0, s.len(), '=')
+    while i < s.len() {
+        if word_at(s, i) is .Some(w) {
+            if from == 0 || trim_ascii_ws(s[from..i]).len() > 0 { out.push_bytes(s[from..i]) }
+            let end = w.end
+            let .Some(text) = word_text(w) else { return written(raw) }
+            out.push_bytes(text.view_of())
+            from = end
+            i = s.find_byte(end, s.len(), '=')
+        } else {
+            i = s.find_byte(i + 1, s.len(), '=')
+        }
+    }
+    out.push_bytes(s[from..])
+    make_bytes(py_strip(out.view_of()))
+}
+
+/// Text that could not be decoded, as Python shows it.
+priv fn written(raw: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    for b in raw { if b < 0x80 { out.push_byte(b) } else { push_escape(mut out, b) } }
+    make_bytes(py_strip(out.view_of()))
+}
+
+priv fn push_escape(mut out: std.bytes.Bytes, b: u8) {
+    let hex: str = "0123456789abcdef"
+    out.push_str("\\udc")
+    out.push_byte(hex.byte((b >> 4).to_u64()))
+    out.push_byte(hex.byte((b & 15).to_u64()))
+}

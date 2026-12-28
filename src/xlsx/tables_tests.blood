@@ -1,0 +1,64 @@
+namespace docling.xlsx
+
+priv fn from_xml(s: [u8], gap: u32) -> docling.doc.Doc fails { docling.Error } {
+    let doc = docling.doc.Doc.new("sheet")
+    let sheet = Sheet {}
+    let budget = Budget {}
+    let shared: Vec<docling.doc.Span> = []
+    let styles: Vec<Style> = [Style {}]
+    scan(s, mut doc, mut sheet, styles, mut shared, false, false, mut budget)?
+    prepare(mut sheet, mut doc, mut budget)
+    let page = Page { no: 1, parent: docling.doc.BODY, layer: .Body }
+    let _ = tables(mut doc, page, sheet, Options { gap_tolerance: gap }, mut budget)?
+    doc
+}
+
+test "Sheet components use four neighbors and respect gaps" {
+    let source = """
+        <worksheet><sheetData>
+        <row><c r="A1"><v>1</v></c><c r="C1"><v>3</v></c></row>
+        <row><c r="B2"><v>2</v></c><c r="C2"><v>4</v></c></row>
+        <row r="1048576"><c r="XFD1048576"><v>5</v></c></row>
+        </sheetData></worksheet>
+        """
+    let strict = from_xml(source, 0)?
+    assert strict.tables.len() == 3
+    assert strict.tables[1].rows == 2 && strict.tables[1].cols == 2
+    assert strict.provs[2].b == 1048576.0
+    let tolerant = from_xml(source, 1)?
+    assert tolerant.tables.len() == 2
+    assert tolerant.tables[0].count == 6
+    assert tolerant.cells[1].text.len == 0
+}
+
+test "Sheet section title does not swallow the column headers" {
+    let doc = from_xml("""
+        <worksheet><sheetData>
+        <row><c t="str"><v>Title</v></c></row>
+        <row><c t="str"><v>Name</v></c><c t="str"><v>Price</v></c></row>
+        <row><c r="A3" t="str"><v>Tea</v></c><c><v>4</v></c></row>
+        </sheetData><mergeCells><mergeCell ref="A1:XFD1"/></mergeCells></worksheet>
+        """, 0)?
+    assert doc.nodes[2].kind == .Text
+    assert std.bytes.eq(doc.get(doc.nodes[2].text), "Title")
+    assert doc.tables[0].rows == 2 && doc.tables[0].cols == 2
+    assert doc.provs[1].t == 1.0 && doc.provs[1].r == 2.0
+    assert doc.cells[0].flags == docling.doc.COL_HEADER
+}
+
+test "Sparse merged rows and missing anchors retain spans" {
+    let doc = from_xml("""
+        <worksheet><sheetData>
+        <row><c r="A1"><v>1</v></c></row>
+        <row><c r="D3"><v>3</v></c></row>
+        </sheetData><mergeCells><mergeCell ref="A2:B2"/></mergeCells></worksheet>
+        """, 0)?
+    assert doc.tables.len() == 2 && doc.tables[0].count == 3
+    assert doc.cells[2].col_span == 2
+    assert doc.cells[2].text.len == 0
+}
+
+test "Whole-sheet merges cannot explode document size" {
+    let doc = from_xml("<worksheet><c r='A1'><v>9</v></c><mergeCell ref='A1:XFD1048576'/></worksheet>", 0)?
+    assert doc.tables.len() == 1 && doc.cells.len() == 1
+}

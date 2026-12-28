@@ -1,0 +1,264 @@
+/// Word documents: a port of `docling/backend/msword_backend.py`.
+///
+/// The body is walked once. For each block a scan over its nodes tells which special things it holds
+/// (pictures, text boxes, equations, ...), so that plain paragraphs skip all the lookups for them.
+namespace docling.docx
+
+/// List state that a table cell saves and restores.
+struct Lists {
+    /// The open parent on each level, from level -1 (always none) on. `NONE` is the document itself.
+    parents: Vec<u32>
+    /// The level where the current list started, or `NO`.
+    base: i64
+    /// The Word level of the first item of that list.
+    base_ilvl: i64
+    nested: Vec<Nested>
+    last_left: i64
+    prev_numid: i64
+    prev_ilvl: i64
+    /// The last top list group, for a list that goes on after an interruption.
+    group: u32
+    group_numid: i64
+    group_parent: u32
+    /// The list that empty paragraphs interrupted.
+    cached: Option<Cached>
+}
+
+struct Cached {
+    parents: Vec<u32>
+    base: i64
+    base_ilvl: i64
+    nested: Vec<Nested>
+    last_left: i64
+    prev_numid: i64
+    prev_ilvl: i64
+}
+
+/// A list inside another one that has a different number.
+@derive(Copy)
+struct Nested { slot: i64, start: i64, outer_numid: i64, outer_ilvl: i64, outer_left: i64 }
+
+/// A paragraph that comments point to.
+struct Marked {
+    part: u32
+    node: u32
+    comments: Vec<str>
+    items: Vec<u32>
+}
+
+struct Conv {
+    doc: docling.doc.Doc
+    zip: docling.zip.Zip
+    names: docling.xml.Names
+    t: Tags
+    math_tags: docling.omml.Tags
+    /// Feature bit of each name.
+    features: Vec<u32>
+    styles: Styles
+    styles_dom: docling.xml.Dom
+    nums: Numbering
+    /// Relationships of the main part; charts are always looked up there.
+    main_rels: Rels
+    lists: Lists
+    level: i64
+    last_numid: i64
+    /// Counts of the numbered headings on levels 1 to 9, or -1 if the level had none yet.
+    headings: [i64; 12]
+    layer: docling.doc.Layer
+    /// The layer around a hidden paragraph while it is converted.
+    layer_around: Option<docling.doc.Layer>
+    /// Some part of the package uses `w:vanish`.
+    hides: bool
+    /// Text boxes that are done, by node; only for the current part.
+    done: Vec<bool>
+    /// A number for the current part, so that nodes of different parts are not mixed up.
+    part_no: u32
+    marked: Vec<Marked>
+    deferred: Vec<u32>
+    force_code: bool
+    blank_code_lines: u64
+    /// Images that are in the document already: part name, index in `Doc.images`, spacer.
+    images: Vec<Seen>
+    para: Para
+}
+
+struct Seen { name: str, image: u32, spacer: bool }
+
+const LEVELS: u64 = 10
+
+priv fn Lists.new() -> Lists {
+    Lists {
+        parents: std.Vec.filled(LEVELS + 1, NONE), base: NO, base_ilvl: 0, nested: [], last_left: 0, prev_numid: NO,
+        prev_ilvl: NO, group: NONE, group_numid: NO, group_parent: NONE, cached: .None,
+    }
+}
+
+/// The open parent on level `k`.
+fn Lists.parent(l: Lists, k: i64) -> u32 {
+    if k < -1 || k + 1 >= l.parents.len().to_i64() { return NONE }
+    l.parents[(k + 1).to_u64()]
+}
+
+fn Lists.set(mut l: Lists, k: i64, id: u32) {
+    if k < -1 || k > 2 * MAX_LEVEL { return }
+    let at = (k + 1).to_u64()
+    while l.parents.len() <= at { l.parents.push(NONE) }
+    l.parents[at] = id
+}
+
+/// Close all levels from `k` on.
+fn Lists.close(mut l: Lists, k: i64) {
+    let at = std.num.max(k + 1, 0).to_u64()
+    while at < l.parents.len() {
+        l.parents[at] = NONE
+        at += 1
+    }
+}
+
+/// The first level without an open parent.
+fn Lists.level(l: Lists) -> i64 {
+    for i in 1..l.parents.len() {
+        if l.parents[i] == NONE { return i.to_i64() - 1 }
+    }
+    0
+}
+
+/// Forget the list that could go on.
+fn Lists.forget(mut l: Lists) {
+    l.group = NONE
+    l.group_numid = NO
+    l.group_parent = NONE
+    l.cached = .None
+}
+
+/// Read a document from the bytes of a `.docx` file.
+pub fn convert(data: [u8], info: docling.Info) -> docling.doc.Doc fails { docling.Error } {
+    let zip = docling.zip.open(data)?
+    let names = docling.xml.Names.new()
+    let t = Tags.new(mut names)
+    let math_tags = docling.omml.Tags.new(mut names)
+    let root = load_rels(mut zip, "")?
+    let main = root.by_kind("officeDocument")
+    if main.len() == 0 { fail docling.Error.Malformed { what: "the package has no main document" } }
+    let part = load_part(mut zip, mut names, main)?
+    let body = part.dom.child(docling.xml.ROOT, t.body)
+    if body == docling.xml.NONE { fail docling.Error.Malformed { what: "not a Word document" } }
+    let styles_dom = load_styles_dom(mut zip, mut names, part.rels.by_kind("styles"))?
+    let numbering = load_numbering(load_dom(mut zip, mut names, part.rels.by_kind("numbering"))?, t)
+    let styles = if styles_dom.len() > 0 { load_styles(styles_dom, t) } else { Styles.empty() }
+    let doc = docling.doc.Doc.new(info.stem())
+    doc.origin = .Some(docling.doc.Origin {
+        mime: "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+        hash: 0
+        filename: info.filename.clone()
+    })
+    let features = t.features(names)
+    let c = Conv {
+        doc, zip, names, t, math_tags, features, styles, styles_dom, nums: numbering, main_rels: Rels.none(),
+        lists: Lists.new(), level: 0, last_numid: NO, headings: [-1i64; 12], layer: .Body, layer_around: .None, hides: false,
+        done: [], part_no: 0, marked: [], deferred: [], force_code: false, blank_code_lines: 0, images: [], para: Para.new(),
+    }
+    c.main_rels = part.rels.clone()
+    c.hides = c.uses_hidden_text(part.dom)?
+    let refs: Vec<u32> = []
+    c.walk(part, body, mut refs)?
+    c.headers_and_footers(part, body)?
+    c.comments(part)?
+    for i in 0..part.dom.comment_count() {
+        let source = part.dom.comment(i)
+        let text = std.bytes.Bytes.new()
+        // XML reads every line end as "\n".
+        for k in 0..source.len() {
+            if source[k] != '\r' { text.push_byte(source[k]) } else if k + 1 == source.len() || source[k + 1] != '\n' { text.push_byte('\n') }
+        }
+        let trimmed = docling.text.strip(text)
+        if trimmed.len() == 0 { continue }
+        let id = c.doc.text(.Text, trimmed, docling.doc.BODY)
+        c.doc.set_layer(id, .Notes)
+    }
+    c.notes(part, "footnotes", c.t.footnote)?
+    c.notes(part, "endnotes", c.t.endnote)?
+    if c.deferred.len() > 0 {
+        let gone = std.mem.take(mut c.deferred)
+        c.doc.remove_all(gone)
+    }
+    let Conv { doc, .. } = move c
+    doc
+}
+
+/// The tree of a part, or an empty one if there is no such part.
+fn load_dom(mut z: docling.zip.Zip, mut names: docling.xml.Names, name: str) -> docling.xml.Dom fails { docling.Error } {
+    if name.len() == 0 { return docling.xml.Dom.none() }
+    let data = z.read(name)? ?? return docling.xml.Dom.none()
+    docling.xml.parse(mut names, move data, docling.xml.Options { drop_blank: true })?
+}
+
+/// The tree of the style sheet, without the table formatting and the list of built-in styles. They are
+/// most of a typical style sheet, and nothing here looks at them.
+fn load_styles_dom(mut z: docling.zip.Zip, mut names: docling.xml.Names, name: str) -> docling.xml.Dom fails { docling.Error } {
+    if name.len() == 0 { return docling.xml.Dom.none() }
+    let data = z.read(name)? ?? return docling.xml.Dom.none()
+    let skip = [names.id("w:latentStyles"), names.id("w:tblStylePr"), names.id("w:tblPr")]
+    docling.xml.parse(mut names, move data, docling.xml.Options { drop_blank: true, skip })?
+}
+
+fn load_part(mut z: docling.zip.Zip, mut names: docling.xml.Names, name: str) -> Part fails { docling.Error } {
+    let dom = load_dom(mut z, mut names, name)?
+    if dom.len() == 0 { fail docling.Error.Malformed { what: "the package has no part $name" } }
+    Part { name: name.clone(), dom, rels: load_rels(mut z, name)? }
+}
+
+/// Whether any part of the package may hide text. Looking for the word is enough: the answer only
+/// decides whether the slower checks run.
+priv fn Conv.uses_hidden_text(mut c: Conv, main: docling.xml.Dom) -> bool fails { docling.Error } {
+    if main.len() > 0 && main.find(docling.xml.ROOT, c.t.vanish) != docling.xml.NONE { return true }
+    if c.styles_dom.len() > 0 && c.styles_dom.find(docling.xml.ROOT, c.t.vanish) != docling.xml.NONE { return true }
+    for i in 1..c.main_rels.items.len() {
+        let k = c.main_rels.items[i].kind.clone()
+        if c.main_rels.items[i].external || !(k == "header" || k == "footer" || k == "footnotes" || k == "endnotes") { continue }
+        let name = c.main_rels.items[i].target.clone()
+        let data = c.zip.read(name)? ?? continue
+        if docling.text.find(data, 0, "vanish") < data.len() { return true }
+    }
+    false
+}
+
+/// The features of everything below `node`, and of the node itself.
+fn Conv.scan(c: Conv, d: docling.xml.Dom, node: u32) -> u32 {
+    let mask: u32 = 0
+    for i in node..d.end(node) {
+        let n = d.name(i).to_u64()
+        if n < c.features.len() { mask |= c.features[n] }
+    }
+    mask
+}
+
+/// `NONE` means the document body.
+@inline
+fn or_body(id: u32) -> u32 { if id == NONE { docling.doc.BODY } else { id } }
+
+fn Conv.add_text(mut c: Conv, label: docling.doc.Label, text: [u8], parent: u32) -> u32 {
+    let id = c.doc.text(label, text, or_body(parent))
+    c.doc.set_layer(id, c.layer)
+    id
+}
+
+fn Conv.add_group(mut c: Conv, label: docling.doc.Label, name: [u8], parent: u32) -> u32 {
+    let id = c.doc.group(label, name, or_body(parent))
+    c.doc.set_layer(id, c.layer)
+    id
+}
+
+/// Add part `s` of a paragraph as a text item.
+fn Conv.add_seg(mut c: Conv, w: Para, s: Seg, label: docling.doc.Label, parent: u32) -> u32 {
+    let id = c.add_text(label, w.seg(s), parent)
+    c.doc.nodes[id.to_u64()].fmt = s.fmt
+    c.doc.nodes[id.to_u64()].href = s.href
+    id
+}
+
+fn Conv.is_label(c: Conv, id: u32, label: docling.doc.Label) -> bool {
+    id != NONE && c.doc.nodes[id.to_u64()].label == label
+}
+
+fn Conv.last_child(c: Conv, parent: u32) -> u32 { c.doc.nodes[or_body(parent).to_u64()].last }

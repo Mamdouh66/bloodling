@@ -1,0 +1,126 @@
+// SPDX-FileCopyrightText: The Docling Contributors
+// SPDX-License-Identifier: MIT
+namespace docling.latex
+
+priv fn read(s: [u8], move options: Options) -> docling.doc.Doc fails { docling.Error } {
+    convert_with(s,docling.Info { filename: "article.tex", dir: "" },move options)?
+}
+
+priv fn has(d: docling.doc.Doc, kind: docling.doc.Label, value: str) -> bool {
+    for n in d.nodes { if n.label == kind && std.bytes.eq(d.get(n.text),value) { return true } }
+    false
+}
+
+test "LaTeX metadata, accents, comments and formula groups survive preamble processing" {
+    let d = read("\\documentclass{article}\\title{Na\\\"ive}\\begin{document}Hello% ignored\nthere $$x_1$$.\\end{document}",Options {})?
+    assert has(d,.Title,"Naïve")
+    assert has(d,.Formula,"x_1")
+    assert has(d,.Text,"Hellothere ")
+    assert has(d,.Text,".")
+    assert has(d,.Text,"\\documentclass{article}")
+}
+
+test "LaTeX table preserves spans, coverage and formula text" {
+    let d = read("\\begin{tabular}{cc}\\multicolumn{2}{c}{Head}\\\\\\multirow{2}{*}{A} & $$x$$ \\\\ & B\\end{tabular}",Options {})?
+    let t = d.tables[d.nodes[2].table.to_u64()]
+    assert t.cols == 2 && t.rows == 3
+    assert d.cells[0].col_span == 2 && d.cells[1].row_span == 2
+    assert d.cells[2].rich != NONE && has(d,.Formula,"x")
+    assert std.bytes.eq(d.get(d.cells[3].text),"B")
+}
+
+test "LaTeX list input splices items and rejects self-inclusion, parent paths and missing files" {
+    let files: Vec<Resource> = [
+        Resource { path: "folder/items.tex", bytes: b"\\item B\\input{folder/items}\\item C".to_vec() },
+        Resource { path: "../outside.tex", bytes: b"\\item secret".to_vec() },
+    ]
+    let d = read("\\begin{enumerate}[start=4]\\item A\\input{./folder/items}\\input{../outside}\\input{missing}\\item D\\end{enumerate}",
+        Options { resources: files })?
+    assert d.nodes.len() == 7
+    assert has(d,.ListItem,"A") && has(d,.ListItem,"B") && has(d,.ListItem,"C") && has(d,.ListItem,"D")
+    assert std.bytes.eq(d.get(d.nodes[6].marker),"7.")
+    for path in ["../file", "/etc/passwd", "dir/../file", "..\\file", "C:/file", "file\x00suffix"] {
+        assert relative(path,true).is_empty()
+    }
+}
+
+test "LaTeX invocation with missing arguments keeps the definition and input tokens" {
+    let d = read("\\newcommand{\\pair}[2][X]{#1:#2}\\begin{document}\\pair[A] end\\end{document}",Options {})?
+    assert has(d,.Text,"#1:#2[A] end")
+}
+
+test "LaTeX macro budget bounds doubling but preserves the rest of a document" {
+    let s = "\\newcommand{\\double}[1]{#1#1}\\newcommand{\\quad}[1]{\\double{\\double{#1}}}\\begin{document}Start \\quad{abc} end.\\end{document}"
+    let full = read(s,Options {})?
+    assert has(full,.Text,"Start abcabcabcabc end.")
+    let limited = read(s,Options { max_macro_expansion_chars: 5 })?
+    assert has(limited,.Text,"Start \\quadabc end.")
+    let math = read("\\def\\x{\\x\\x}\\begin{document}$$\\x$$ end.\\end{document}",Options { max_macro_expansions: 3 })?
+    assert has(math,.Formula,"\\x\\x\\x\\x") && has(math,.Text," end.")
+}
+
+test "LaTeX protects nested and unclosed input, including unbounded declaration scans" {
+    let d = read("\\begin{quote}a\\begin{quote}b",Options {})?
+    assert has(d,.Text,"a") && has(d,.Text,"b")
+    assert (try read("{".repeat(50000),Options {})).is_err()
+    assert (try read("\\begin{quote}".repeat(50000),Options {})).is_err()
+    assert (try read("\\def\\z".repeat(100000),Options {})).is_err()
+    assert (try read("\\newcommand{".repeat(3000),Options {})).is_err()
+}
+
+test "LaTeX consumes BOM-marked UTF-16, UTF-8 and Western encodings" {
+    assert decode(b"\xff\xfeA\x00\xe9\x00")? == "Aé"
+    assert decode(b"\xef\xbb\xbfabc")? == "abc"
+    assert decode(b"\x80")? == "€"
+}
+
+test "a LaTeX newline is a text item of its own, but not at the start of a list item" {
+    let d = read("\\begin{document}a\\newline b\\begin{itemize}\\item \\newline c $$x$$\\newline\n$$y$$\\end{itemize}\\end{document}",Options {})?
+    let breaks: u64 = 0
+    for n in d.nodes { if n.label == .Text && std.bytes.eq(d.get(n.text)," ") { breaks += 1 } }
+    assert breaks == 2
+    assert has(d,.Text,"a") && has(d,.Text,"b") && has(d,.Formula,"x") && has(d,.Formula,"y")
+}
+
+test "minted without a language keeps its begin and end in the code text" {
+    let d = read("\\begin{document}\\begin{minted}{python}\nx = 1\n\\end{minted}\\begin{minted}y\\end{minted}\\end{document}",Options {})?
+    assert has(d,.Code,"x = 1")
+    assert has(d,.Code,"\\begin{minted}y\\end{minted}")
+}
+
+test "enumitem's resume continues an enumerate nested in the list" {
+    let d = read("\\begin{document}\\begin{enumerate}[resume]\\item a \\begin{enumerate}\\item b\\end{enumerate}\\item c\\end{enumerate}\\end{document}",Options {})?
+    let markers = std.bytes.Bytes.new()
+    for n in d.nodes {
+        if n.label != .ListItem { continue }
+        markers.push_bytes(d.get(n.text))
+        markers.push_bytes(d.get(n.marker))
+        markers.push_byte(' ')
+    }
+    assert std.bytes.eq(markers.view_of(),"a2. b c3. ")
+}
+
+test "A structural newline separates inline formulas inside a list item" {
+    let d = read("\\begin{enumerate}\\item Left $$x$$\\newline\n$$y$$.\\end{enumerate}", Options {})?
+    assert has(d, .Text, " ")
+    assert has(d, .Formula, "x")
+    assert has(d, .Formula, "y")
+}
+
+test "LaTeX text loses every Unicode space at its ends, as in Python" {
+    let d = read("\\begin{document}\\section{\u{a0}h}\u{2003}p\u{a0}\n\n\\begin{tabular}{l}\u{a0}c\\end{tabular}\\end{document}",Options {})?
+    assert has(d,.SectionHeader,"h") && has(d,.Text,"p")
+    assert std.bytes.eq(d.get(d.cells[0].text),"c")
+}
+
+test "the space after a formatted text stays when it follows a label" {
+    let d = read("\\begin{document}\\begin{itemize}\\item[k] \\textbf{a} b\\item[l]\\emph{c} d\\end{itemize}\\section{{\\it \\label{x} e}}\\end{document}",Options {})?
+    assert has(d,.ListItem,"k: a b") && has(d,.ListItem,"l: c d") && has(d,.Text,"e")
+}
+
+test "a definition on the line after a verbatim block is a plain macro, as in docling" {
+    let next = read("\\begin{document}\\begin{verbatim}\na\n\\end{verbatim}\n\\renewcommand{\\zz}{x}c \\zz\\end{document}",Options {})?
+    let later = read("\\begin{document}\\begin{verbatim}\na\n\\end{verbatim}\n\n\\renewcommand{\\zz}{x}c \\zz\\end{document}",Options {})?
+    assert next.nodes[0].layer == .Body && next.nodes.len()+1 == later.nodes.len()
+    assert has(next,.Text,"c x") && has(later,.Text,"c x") && has(later,.Text,"\\renewcommand{\\zz}{x}")
+}

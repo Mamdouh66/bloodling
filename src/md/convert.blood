@@ -1,0 +1,409 @@
+/// Markdown to a document, as upstream's `md_backend.py` does it with its default options.
+namespace docling.md
+
+/// An item that waits for the first text inside it.
+@derive(Copy, Eq)
+priv enum Pending {
+    No
+    Heading { level: u32 }
+    Item { list: u32 }
+}
+
+@derive(Copy)
+priv struct ListInfo {
+    priv group: u32
+    priv ordered: bool
+    /// The number of the next item.
+    priv number: u64
+    /// The item that was added last.
+    priv last: u32 = NONE
+}
+
+priv struct Conv {
+    priv doc: docling.doc.Doc
+    priv inl: Inline
+    priv defs: Definitions
+    priv lists: Vec<ListInfo>
+    priv pending: Pending = .No
+    /// Line breaks since the last text: forced ones, and whether a line just went on.
+    priv hard: u64 = 0
+    priv soft: bool = false
+    /// The text item that was added last.
+    priv last_text: u32 = NONE
+    /// Code items that stand for HTML blocks.
+    priv html: Vec<u32>
+}
+
+/// What inline text gets from the elements around it.
+@derive(Copy)
+priv struct Style {
+    priv fmt: u8 = 0
+    priv href: docling.doc.Span
+}
+
+priv const PLAIN_STYLE: Style = Style { href: docling.doc.NO_SPAN }
+
+/// Convert a Markdown file.
+pub fn convert(data: [u8], info: docling.Info) -> docling.doc.Doc fails { docling.Error } {
+    if data.len() > 0x2000_0000 { fail docling.Error.TooLarge { what: "Markdown over 512 MB" } }
+    let text = prepare(data)?
+    let buf = text.view_of()
+    let (tree, first) = parse_blocks(buf)?
+    let Tree { blocks, text: body, cells, defs, .. } = move tree
+    let c = Conv {
+        doc: docling.doc.Doc.new(info.stem())
+        inl: new_inline()
+        defs: move defs
+        lists: []
+        html: []
+    }
+    c.doc.origin = .Some(docling.doc.Origin { mime: "text/markdown", hash: 0, filename: info.filename.clone() })
+    let t = Source { blocks, cells, text: body.view_of(), buf }
+    let id = first
+    while id != NONE {
+        convert_block(mut c, t, id, docling.doc.BODY, NONE)?
+        id = t.blocks[id.to_u64()].next
+    }
+    if c.html.len() > 0 { return through_html(c, data, info)? }
+    let Conv { doc, .. } = move c
+    doc
+}
+
+/// Convert a document that has HTML blocks. Upstream writes the whole document as a web page and reads that.
+priv fn through_html(c: Conv, data: [u8], info: docling.Info) -> docling.doc.Doc fails { docling.Error } {
+    let pictures = "data:application/x-docling-md-picture,${std.enc.hex_str(std.crypto.sha256(data))}/"
+    let page = docling.webpage.write_raw(c.doc, c.html, pictures)?
+    let doc = docling.doc.Doc.new(info.stem())
+    let hash = docling.hash_of(page.view_of())
+    doc.origin = .Some(docling.doc.Origin { mime: "text/html", hash, filename: info.filename.clone() })
+    docling.html.fill(move doc, page.view_of(), docling.html.Options { title: false, furniture: false })?
+}
+
+/// The parsed document, which does not change any more.
+@derive(Copy)
+priv struct Source {
+    priv blocks: [Block]
+    priv cells: [Piece]
+    priv text: [u8]
+    /// The source, for the definitions of links.
+    priv buf: [u8]
+}
+
+@inline
+priv fn slice(s: [u8], p: Piece) -> [u8] { s[p.a.to_u64()..p.b.to_u64()] }
+
+/// Add a block under `parent`. `list` is the index of the list around it, if it is the item of one.
+priv fn convert_block(mut c: Conv, t: Source, id: u32, parent: u32, list: u32) fails { docling.Error } {
+    // A line break only joins texts of the same paragraph.
+    c.hard = 0
+    c.soft = false
+    let b = t.blocks[id.to_u64()]
+    match b.kind {
+        .Paragraph => {
+            let kids = parse_inline(mut c.inl, mut c.defs, slice(t.text, b.text), t.buf)?
+            paragraph_items(mut c, kids, parent)
+        },
+        .Heading => {
+            let kids = parse_inline(mut c.inl, mut c.defs, slice(t.text, b.text), t.buf)?
+            heading_items(mut c, b, kids, parent)
+        },
+        .Code => {
+            let text = without_blank_lines(slice(t.text, b.text))
+            if text.len() > 0 {
+                let lang = docling.language.detect(text, slice(t.text, b.lang))
+                c.last_text = c.doc.code(text, lang, parent)
+            }
+        },
+        .Html => {
+            c.last_text = c.doc.code(docling.text.trim(slice(t.text, b.text)), "", parent)
+            c.html.push(c.last_text)
+        },
+        .Quote => {
+            let k = b.first
+            while k != NONE {
+                convert_block(mut c, t, k, parent, NONE)?
+                k = t.blocks[k.to_u64()].next
+            }
+        },
+        .List => {
+            let k = b.first
+            while k != NONE && t.blocks[k.to_u64()].first == NONE { k = t.blocks[k.to_u64()].next }
+            if k == NONE { return }
+            let group = c.doc.group(.List, "list", parent)
+            let at = c.lists.len().to_u32()
+            c.lists.push(ListInfo { group, ordered: b.level == 1, number: b.start.to_u64() })
+            k = b.first
+            while k != NONE {
+                convert_block(mut c, t, k, group, at)?
+                k = t.blocks[k.to_u64()].next
+            }
+        },
+        .Item => item_blocks(mut c, t, b, parent, list)?,
+        .Table => convert_table(mut c, t, b, parent)?,
+        .Blank | .Rule | .Definition => {},
+    }
+}
+
+/// Code without the blank lines before it and the whitespace after it.
+priv fn without_blank_lines(s: [u8]) -> [u8] {
+    let from: u64 = 0
+    while true {
+        let i = from
+        while i < s.len() && (s[i] == ' ' || s[i] == '\t') { i += 1 }
+        if i == s.len() || s[i] != '\n' { break }
+        from = i + 1
+    }
+    docling.text.trim_end(s[from..])
+}
+
+/// Whether nodes are only text and line breaks, with at least one break. They make one item then.
+priv fn only_breaks(w: Inline, kids: Nodes) -> bool {
+    let k = kids.first
+    let found = false
+    while k != NONE {
+        let n = w.nodes[k.to_u64()]
+        match n.kind {
+            .SoftBreak | .HardBreak => { found = true },
+            .Text => {},
+            _ => return false,
+        }
+        k = n.next
+    }
+    found
+}
+
+/// Whether nodes need several items.
+@inline
+priv fn is_rich(w: Inline, kids: Nodes) -> bool { kids.count > 1 && !only_breaks(w, kids) }
+
+priv fn paragraph_items(mut c: Conv, kids: Nodes, parent: u32) {
+    let under = if is_rich(c.inl, kids) { c.doc.group(.Inline, "group", parent) } else { parent }
+    inline_items(mut c, kids.first, under, PLAIN_STYLE)
+}
+
+priv fn heading_items(mut c: Conv, b: Block, kids: Nodes, parent: u32) {
+    if kids.count == 0 { return }
+    let under = parent
+    if is_rich(c.inl, kids) {
+        under = add_heading(mut c, b.level, docling.doc.EMPTY, parent, PLAIN_STYLE)
+        if !b.underlined { under = c.doc.group(.Inline, "group", under) }
+    } else {
+        c.pending = .Heading { level: b.level }
+    }
+    let k = kids.first
+    while k != NONE {
+        convert_inline(mut c, k, under, PLAIN_STYLE)
+        settle_pending(mut c, under)
+        k = c.inl.nodes[k.to_u64()].next
+    }
+}
+
+/// Add the item that still waits for text without any.
+priv fn settle_pending(mut c: Conv, parent: u32) {
+    if c.pending != .No { let _ = flush(mut c, docling.doc.EMPTY, parent, PLAIN_STYLE) }
+}
+
+priv fn add_heading(mut c: Conv, level: u32, text: docling.doc.Span, parent: u32, st: Style) -> u32 {
+    let label: docling.doc.Label = if level == 1 { .Title } else { .SectionHeader }
+    let id = c.doc.add(docling.doc.Node {
+        kind: .Text, label, layer: .Body, fmt: st.fmt, href: st.href, text, orig: text, level: if level == 1 { 1 } else { level - 1 }
+    }, parent)
+    c.last_text = id
+    id
+}
+
+/// Add an item to a list, which is `parent`.
+priv fn add_item(mut c: Conv, list: u32, text: docling.doc.Span, parent: u32, st: Style) -> u32 {
+    let info = c.lists[list.to_u64()]
+    let marker = docling.doc.EMPTY
+    if info.ordered {
+        let from = c.doc.pool.len()
+        c.doc.pool.push_u64(info.number)
+        c.doc.pool.push_byte('.')
+        marker = since(c, from)
+    }
+    let id = c.doc.add(docling.doc.Node {
+        kind: .Text, label: .ListItem, layer: .Body, fmt: st.fmt, href: st.href, text, orig: text, enumerated: info.ordered, marker
+    }, parent)
+    c.lists[list.to_u64()].number += 1
+    c.lists[list.to_u64()].last = id
+    c.last_text = id
+    id
+}
+
+@inline
+priv fn since(c: Conv, from: u64) -> docling.doc.Span {
+    docling.doc.Span { off: from.to_u32(), len: (c.doc.pool.len() - from).to_u32() }
+}
+
+/// Add the item that waits for text (`_flush_creation_stack`). Return what later text goes under.
+priv fn flush(mut c: Conv, text: docling.doc.Span, parent: u32, st: Style) -> u32 {
+    let p = c.pending
+    c.pending = .No
+    match p {
+        .No => parent,
+        .Heading { level } => {
+            let _ = add_heading(mut c, level, text, parent, st)
+            parent
+        },
+        .Item { list } => add_item(mut c, list, text, parent, st),
+    }
+}
+
+priv fn item_blocks(mut c: Conv, t: Source, b: Block, parent: u32, list: u32) fails { docling.Error } {
+    let k = b.first
+    if k == NONE { return }
+    let under = parent
+    if t.blocks[k.to_u64()].kind == .Paragraph {
+        let kids = parse_inline(mut c.inl, mut c.defs, slice(t.text, t.blocks[k.to_u64()].text), t.buf)?
+        if is_rich(c.inl, kids) {
+            under = add_item(mut c, list, docling.doc.EMPTY, parent, PLAIN_STYLE)
+        } else if kids.count > 0 {
+            c.pending = .Item { list }
+        }
+        paragraph_items(mut c, kids, under)
+        settle_pending(mut c, under)
+        k = t.blocks[k.to_u64()].next
+    }
+    while k != NONE {
+        // A list inside an item goes under the item, and so does what follows it.
+        if t.blocks[k.to_u64()].kind == .List && under == parent && c.lists[list.to_u64()].last != NONE {
+            under = c.lists[list.to_u64()].last
+        }
+        convert_block(mut c, t, k, under, NONE)?
+        k = t.blocks[k.to_u64()].next
+    }
+}
+
+priv fn inline_items(mut c: Conv, first: u32, parent: u32, st: Style) {
+    let k = first
+    while k != NONE {
+        convert_inline(mut c, k, parent, st)
+        k = c.inl.nodes[k.to_u64()].next
+    }
+}
+
+/// Copy a text of the inline tree into the document.
+priv fn keep(mut c: Conv, p: Piece) -> docling.doc.Span {
+    let from = c.doc.pool.len()
+    c.doc.pool.push_bytes(c.inl.out.view_range(p.a.to_u64(), p.b.to_u64()))
+    since(c, from)
+}
+
+priv fn add_text(mut c: Conv, label: docling.doc.Label, text: docling.doc.Span, parent: u32, st: Style) -> u32 {
+    let id = c.doc.add(docling.doc.Node { kind: .Text, label, layer: .Body, fmt: st.fmt, href: st.href, text, orig: text }, parent)
+    c.last_text = id
+    id
+}
+
+@inline
+priv fn with_format(st: Style, bit: u8) -> Style { Style { fmt: st.fmt | bit | docling.doc.PLAIN, href: st.href } }
+
+/// The target of a link, or no span if it is not a valid one.
+priv fn link_target(mut c: Conv, dest: Piece) -> docling.doc.Span {
+    let from = c.doc.pool.len()
+    let ok = docling.url.hyperlink(mut c.doc.pool, c.inl.out.view_range(dest.a.to_u64(), dest.b.to_u64()))
+    if ok { return since(c, from) }
+    c.doc.pool.truncate(from)
+    docling.doc.NO_SPAN
+}
+
+/// Add an inline node and its children.
+priv fn convert_inline(mut c: Conv, id: u32, parent: u32, st: Style) {
+    let n = c.inl.nodes[id.to_u64()]
+    match n.kind {
+        .Emphasis => inline_items(mut c, n.first, parent, with_format(st, docling.doc.ITALIC)),
+        .Strong => inline_items(mut c, n.first, parent, with_format(st, docling.doc.BOLD)),
+        .Strike => inline_items(mut c, n.first, parent, with_format(st, docling.doc.STRIKE)),
+        .Link => {
+            let href = link_target(mut c, n.dest)
+            inline_items(mut c, n.first, parent, Style { fmt: st.fmt, href })
+        },
+        .Image => image(mut c, n, parent, st),
+        .Text => text_item(mut c, n, parent, st),
+        .Code => code_item(mut c, n, parent, st),
+        .SoftBreak => { c.soft = true },
+        .HardBreak => { c.hard += 1 },
+        .Html => {},
+    }
+}
+
+priv fn image(mut c: Conv, n: Inl, parent: u32, st: Style) {
+    let under = parent
+    if n.count == 0 { under = flush(mut c, docling.doc.EMPTY, parent, st) }
+    if c.hard > 0 {
+        let text = put_break(mut c)
+        let _ = add_text(mut c, .Text, text, under, PLAIN_STYLE)
+        c.soft = false
+    }
+    let _ = picture(mut c, n, under, st)
+    inline_items(mut c, n.first, under, st)
+}
+
+/// Add a picture with its title as the caption.
+priv fn picture(mut c: Conv, n: Inl, parent: u32, st: Style) -> u32 {
+    let id = c.doc.picture(parent)
+    if n.title.b > n.title.a {
+        let text = keep(mut c, n.title)
+        let caption = add_text(mut c, .Caption, text, id, st)
+        c.doc.add_caption(id, caption)
+    }
+    id
+}
+
+/// The text of the breaks since the last text, which are over then.
+priv fn put_break(mut c: Conv) -> docling.doc.Span {
+    let from = c.doc.pool.len()
+    if c.hard == 0 && c.soft { c.doc.pool.push_byte(' ') }
+    for _ in 0..c.hard { c.doc.pool.push_byte('\n') }
+    c.hard = 0
+    since(c, from)
+}
+
+priv fn text_item(mut c: Conv, n: Inl, parent: u32, st: Style) {
+    if n.text.a == n.text.b { return }
+    if c.pending != .No {
+        // Whitespace alone never becomes a heading or a list item.
+        if n.core.a == n.core.b { return }
+        let text = keep(mut c, n.core)
+        let _ = flush(mut c, text, parent, st)
+    } else if (c.hard > 0 || c.soft) && may_join(c, parent, st) {
+        let more = c.inl.out.view_range(n.text.a.to_u64(), n.text.b.to_u64())
+        if c.hard > 0 { c.doc.join_text(c.last_text, "\n", c.hard, more) } else { c.doc.join_text(c.last_text, " ", 1, more) }
+    } else {
+        let from = c.doc.pool.len()
+        let _ = put_break(mut c)
+        let _ = keep(mut c, n.text)
+        let text = since(c, from)
+        let _ = add_text(mut c, .Text, text, parent, st)
+    }
+    c.hard = 0
+    c.soft = false
+}
+
+/// Whether text after a break can go on in the last text item: nothing came between the two, and they look
+/// the same.
+priv fn may_join(c: Conv, parent: u32, st: Style) -> bool {
+    if c.last_text == NONE { return false }
+    let last = c.doc.nodes[c.last_text.to_u64()]
+    let p = c.doc.nodes[parent.to_u64()]
+    let adjacent = p.last == c.last_text || (parent == c.last_text && p.first == NONE)
+    adjacent && last.label != .Code && last.fmt == st.fmt && last.href.is_some() == st.href.is_some()
+        && (!st.href.is_some() || c.doc.get(last.href) == c.doc.get(st.href))
+}
+
+priv fn code_item(mut c: Conv, n: Inl, parent: u32, st: Style) {
+    if c.pending != .No && n.core.b > n.core.a {
+        let text = keep(mut c, n.core)
+        let _ = flush(mut c, text, parent, st)
+    } else {
+        if c.hard > 0 || c.soft {
+            let text = put_break(mut c)
+            let _ = add_text(mut c, .Text, text, parent, PLAIN_STYLE)
+        }
+        let text = keep(mut c, n.core)
+        let _ = add_text(mut c, .Code, text, parent, st)
+    }
+    c.hard = 0
+    c.soft = false
+}

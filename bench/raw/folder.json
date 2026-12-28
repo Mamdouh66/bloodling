@@ -1,0 +1,78 @@
+{
+ "date": "2026-12-28",
+ "commit": "0fa0d67",
+ "machine": "Apple M4 Pro, 14 cores, 48 GB, macOS",
+ "docling": "2.159.2",
+ "runtime": "Python 3.12.13",
+ "blood": "0.0.25",
+ "data": {
+  "files": 10000,
+  "bytes": 355305333,
+  "cores": 14,
+  "before": [
+   {
+    "wall": 87.1643089579884,
+    "cpu": 445.938357,
+    "memory": 5363497504,
+    "said": "converted 9831 of 10000 files"
+   },
+   {
+    "wall": 111.8150863328483,
+    "cpu": 486.708098,
+    "memory": 5278841136,
+    "said": "converted 9831 of 10000 files"
+   },
+   {
+    "wall": 92.81830254103988,
+    "cpu": 409.521885,
+    "memory": 5425150472,
+    "said": "converted 9831 of 10000 files"
+   },
+   {
+    "wall": 105.60487687494606,
+    "cpu": 484.327625,
+    "memory": 5557566104,
+    "said": "converted 9831 of 10000 files"
+   },
+   {
+    "wall": 117.28229029197246,
+    "cpu": 481.96441799999997,
+    "memory": 5805898368,
+    "said": "converted 9831 of 10000 files"
+   }
+  ],
+  "after": [
+   {
+    "wall": 1.3186948329675943,
+    "cpu": 11.180948,
+    "memory": 851297888,
+    "said": "converted 9831 of 10000 files, 169 failed"
+   },
+   {
+    "wall": 1.3157397918403149,
+    "cpu": 10.766694000000001,
+    "memory": 867731016,
+    "said": "converted 9831 of 10000 files, 169 failed"
+   },
+   {
+    "wall": 1.3475245421286672,
+    "cpu": 10.949061,
+    "memory": 883344968,
+    "said": "converted 9831 of 10000 files, 169 failed"
+   },
+   {
+    "wall": 1.431001832941547,
+    "cpu": 11.121546,
+    "memory": 841467416,
+    "said": "converted 9831 of 10000 files, 169 failed"
+   },
+   {
+    "wall": 1.343868917087093,
+    "cpu": 11.030641,
+    "memory": 883394120,
+    "said": "converted 9831 of 10000 files, 169 failed"
+   }
+  ],
+  "converted": 9831
+ }
+}

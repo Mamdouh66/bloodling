@@ -1,0 +1,146 @@
+/// Which format a file has, from its name and, where the name is not enough, from its first bytes.
+namespace docling
+
+/// Enough of a file to tell the XML formats apart.
+priv const HEAD: u64 = 8192
+
+/// The extension of a path in lower case, without the dot. Empty if there is none.
+pub fn extension(path: str) -> str {
+    let name = file_name(path)
+    let i = name.len()
+    while i > 1 {
+        i -= 1
+        if name.byte(i) == '.' { return std.text.ascii_lower_str(name[i + 1..].clone()).clone() }
+    }
+    ""
+}
+
+/// The format of a file. `.Unknown` means that nothing here can read it.
+pub fn detect(path: str, data: [u8]) -> Format {
+    let named = by_extension(extension(path))
+    let inside = zip_format(data[0..std.num.min(data.len(), HEAD)])
+    if !(inside is .Unknown) { return inside }
+    match named {
+        .Unknown => if starts_calendar(data[0..std.num.min(data.len(), HEAD)]) { .Calendar } else { .Unknown },
+        .Md => if extension(path) == "txt" { text_format(data[0..std.num.min(data.len(), HEAD)]) } else { .Md },
+        .Jats => xml_format(data[0..std.num.min(data.len(), HEAD)]),
+        f => f,
+    }
+}
+
+/// What a ZIP archive holds, if its first members tell, whatever the file is called. Office programs write these first.
+priv fn zip_format(s: [u8]) -> Format {
+    if !s.starts_with(b"PK\x03\x04") || s.len() < 80 { return .Unknown }
+    let name = s[30..]
+    if name.starts_with("mimetypeapplication/vnd.oasis.opendocument.") {
+        let kind = name[43..]
+        if kind.starts_with("text") || kind.starts_with("spreadsheet") || kind.starts_with("presentation") { return .Odf }
+        return .Unknown
+    }
+    let at: u64 = 0
+    for i in 0..5 {
+        let name = s[std.num.min(at + 30, s.len())..]
+        if name.starts_with("word/") { return .Docx }
+        if name.starts_with("ppt/") { return .Pptx }
+        if name.starts_with("xl/") { return .Xlsx }
+        if i == 0 && !name.starts_with("[Content_Types].xml") && !name.starts_with("_rels/.rels") && !name.starts_with("docProps") {
+            return .Unknown
+        }
+        at = docling.text.find(s, at + 4, b"PK\x03\x04")
+        if at >= s.len() { return .Unknown }
+    }
+    .Unknown
+}
+
+/// Which kind of OpenDocument file this is: `odt`, `ods` or `odp`. The start of the file decides, then the extension.
+pub fn odf_kind(path: str, data: [u8]) -> str {
+    if data.len() > 80 && data[30..].starts_with("mimetypeapplication/vnd.oasis.opendocument.") {
+        let kind = data[73..]
+        if kind.starts_with("text") { return "odt" }
+        if kind.starts_with("spreadsheet") { return "ods" }
+        if kind.starts_with("presentation") { return "odp" }
+    }
+    match extension(path) { "ods" | "ots" => "ods", "odp" | "otp" => "odp", _ => "odt" }
+}
+
+/// The format that an extension stands for. The XML formats share theirs: `.Jats` means "look inside".
+pub fn by_extension(ext: str) -> Format {
+    match ext {
+        "docx" | "dotx" | "docm" | "dotm" => .Docx,
+        "pptx" | "potx" | "ppsx" | "pptm" | "potm" | "ppsm" => .Pptx,
+        "xlsx" | "xlsm" | "xltx" | "xltm" => .Xlsx,
+        "html" | "htm" | "xhtml" => .Html,
+        "md" | "markdown" | "txt" | "text" | "qmd" | "rmd" => .Md,
+        "csv" => .Csv,
+        "adoc" | "asciidoc" | "asc" => .Asciidoc,
+        "vtt" => .Webvtt,
+        "epub" => .Epub,
+        "odt" | "ott" | "ods" | "ots" | "odp" | "otp" => .Odf,
+        "tex" | "latex" => .Latex,
+        "eml" | "msg" => .Email,
+        "ics" | "ical" | "ifb" | "icalendar" => .Calendar,
+        "json" => .Json,
+        "boxnote" => .Boxnote,
+        "ebc" | "ebcdic" => .Ebcdic,
+        "mhtml" | "mht" => .Mhtml,
+        "xml" | "nxml" => .Jats,
+        _ => .Unknown,
+    }
+}
+
+/// The full text of a patent from before 2001 starts like this.
+priv fn starts_patent(s: [u8]) -> bool { s.starts_with("PATN\n") || s.starts_with("PATN\r\n") }
+
+/// A `.txt` file can be a web page, an XML article or a patent, as upstream sees it.
+priv fn text_format(head: [u8]) -> Format {
+    if starts_patent(head) { return .Uspto }
+    let i: u64 = 0
+    while i < head.len() {
+        if std.text.is_ascii_space(head[i]) {
+            i += 1
+        } else if head[i..].starts_with("<!--") {
+            i = std.num.min(docling.text.find(head, i, "-->") + 3, head.len())
+        } else {
+            break
+        }
+    }
+    let start = head[i..std.num.min(i + 64, head.len())].to_vec()
+    for k in 0..start.len() { start[k] = std.text.ascii_lower(start[k]) }
+    let s: [u8] = start
+    if s.starts_with("<!doctype html") || s.starts_with("<html") || s.starts_with("<head") || s.starts_with("<body") { return .Html }
+    if s.starts_with("<?xml") || s.starts_with("<!doctype ") { return xml_format(head) }
+    .Md
+}
+
+/// An iCalendar file starts with `BEGIN:VCALENDAR` (allowing UTF-8 or UTF-16 BOM and leading blank space).
+priv fn starts_calendar(head: [u8]) -> bool {
+    let decoded = if head.len() >= 2 && ((head[0] == 0xFF && head[1] == 0xFE) || (head[0] == 0xFE && head[1] == 0xFF)) {
+        docling.html.decode_charset(head, "utf-16", true) ?? std.bytes.Bytes.new()
+    } else {
+        let s = if head.len() >= 3 && head[0] == 0xEF && head[1] == 0xBB && head[2] == 0xBF { head[3..head.len()] } else { head }
+        let b = std.bytes.Bytes.with_capacity(s.len())
+        b.push_bytes(s)
+        b
+    }
+    let b = decoded.view_of()
+    let i: u64 = 0
+    while i < b.len() && (b[i] == ' ' || b[i] == '\t' || b[i] == '\r' || b[i] == '\n') { i += 1 }
+    if b.len() - i < 15 { return false }
+    if !b.eq_ignore_ascii_case(i, i + 15, "BEGIN:VCALENDAR") { return false }
+    if i + 15 == b.len() { return true }
+    let next = b[i + 15]
+    !((next >= 'A' && next <= 'Z') || (next >= 'a' && next <= 'z') || (next >= '0' && next <= '9') || next == '_')
+}
+
+priv fn xml_format(head: [u8]) -> Format {
+    let lower = head.to_vec()
+    for i in 0..lower.len() { lower[i] = std.text.ascii_lower(lower[i]) }
+    let h: [u8] = lower
+    // The document type decides, as it does upstream. Files without one are told by their root element.
+    for name in ["us-patent-application-v4", "us-patent-grant-v4", "us-grant-025", "patent-application-publication"] {
+        if docling.text.find(h, 0, name) < h.len() { return .Uspto }
+    }
+    if docling.text.find(h, 0, "<us-patent-") < h.len() || docling.text.find(h, 0, "<patdoc") < h.len() { return .Uspto }
+    if docling.text.find(h, 0, "jats-") < h.len() || docling.text.find(h, 0, "<article") < h.len() { return .Jats }
+    .Unknown
+}

@@ -1,0 +1,10 @@
+// SPDX-FileCopyrightText: The Docling Contributors
+// SPDX-License-Identifier: MIT
+namespace docling.pptx
+
+priv fn dpi(s: [u8]) -> u32 {
+    let density = docling.image.density(s)
+    let rounded = std.f64.round_ties_even(density)
+    if rounded < 1.0 || rounded > 2048.0 { return docling.image.DPI }
+    rounded.to_u32()
+}

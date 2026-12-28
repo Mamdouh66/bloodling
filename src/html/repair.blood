@@ -1,0 +1,448 @@
+/// The changes upstream makes to the tree before it reads the document: hidden content goes, items
+/// with a missing end tag come out of each other, and `<p>` elements are split around blocks.
+namespace docling.html
+
+/// The node is in a removed part of the tree.
+priv const N_DEAD: u32 = 1
+/// There is text that counts as content in the node or below it.
+priv const N_TEXT: u32 = 2
+/// There is an element below the node that may not be inside a `<p>`.
+priv const N_BREAKER: u32 = 4
+
+/// Repair the tree and return the element to read: `<body>`, or the whole document.
+priv fn repair(mut d: Dom) -> u32 {
+    let body = remove_hidden(mut d)
+    if d.nested { close_implied(mut d) }
+    if d.broken {
+        fix_paragraphs(mut d)
+        // A paragraph without text goes, and it can take the body along.
+        if body != 0 && !is_attached(d, body) { body = find_body(d) }
+    }
+    let marks = d.src.find(0, d.src.len(), BR_MARK) < d.src.len() || d.aux.view_of().find(5, d.aux.len(), BR_MARK) < d.aux.len()
+    for i in 1..d.nodes.len() {
+        let n = d.nodes[i].clone()
+        if (n.bits & N_DEAD) != 0 { continue }
+        if n.kind != K_TAG {
+            if marks { drop_marks(mut d, i.to_u32()) }
+            continue
+        }
+        match n.tag {
+            T_BR => {
+                d.nodes[i].kind = K_TEXT
+                d.nodes[i].seen = 0
+                d.nodes[i].off = 2
+                d.nodes[i].len = 3
+                d.nodes[i].aux = true
+            },
+            T_Q => add_quotes(mut d, i.to_u32()),
+            T_TFOOT => move_footer(mut d, i.to_u32()),
+            T_INLINE_FORMULA => flatten_formula(mut d, i.to_u32()),
+            _ => {},
+        }
+    }
+    body
+}
+
+priv fn is_attached(d: Dom, id: u32) -> bool {
+    let up = id
+    while d.nodes[up.to_u64()].parent != NONE { up = d.nodes[up.to_u64()].parent }
+    up == 0
+}
+
+/// The first `<body>` that is still in the tree, or 0.
+priv fn find_body(d: Dom) -> u32 {
+    let id = following(d, 0, 0)
+    while id != NONE && !is_tag(d, id, T_BODY) { id = following(d, id, 0) }
+    if id == NONE { 0 } else { id }
+}
+
+/// Take out scripts, styles, inert templates and elements with a `hidden` attribute.
+priv fn remove_hidden(mut d: Dom) -> u32 {
+    let body: u32 = 0
+    for i in 1..d.nodes.len() {
+        let n = d.nodes[i].clone()
+        if (d.nodes[n.parent.to_u64()].bits & N_DEAD) != 0 {
+            d.nodes[i].bits = N_DEAD
+            continue
+        }
+        if n.kind != K_TAG { continue }
+        let gone = (n.seen & (1u32 << A_HIDDEN.to_u32())) != 0
+        if !gone && (TAG_FLAGS[n.tag.to_u64()] & F_REMOVED) != 0 {
+            let mode = attr_text(d, i.to_u32(), A_SHADOWROOTMODE)
+            let m = mode.len()
+            gone = n.tag != T_TEMPLATE
+                || !(mode.eq_ignore_ascii_case(0, m, "open") || mode.eq_ignore_ascii_case(0, m, "closed"))
+        }
+        if gone {
+            // The node keeps its parent, so that what is below it can be told apart above.
+            detach(mut d, i.to_u32())
+            d.nodes[i].bits = N_DEAD
+        } else if n.tag == T_BODY && body == 0 {
+            body = i.to_u32()
+        }
+    }
+    body
+}
+
+/// Inside a node, the nearest item that a new `<li>`, `<dt>`, `<td>` or `<tr>` would close.
+@derive(Copy)
+priv struct Near {
+    priv li: u32 = NONE
+    priv dd: u32 = NONE
+    priv cell: u32 = NONE
+    priv row: u32 = NONE
+}
+
+/// Move each item with an omitted end tag before it out of the item it closes, with all that follows.
+priv fn close_implied(mut d: Dom) {
+    let near = Vec.filled<Near>(d.nodes.len(), Near {})
+    let id = following(d, 0, 0)
+    while id != NONE {
+        let n = d.nodes[id.to_u64()].clone()
+        if n.kind == K_TAG {
+            if (TAG_FLAGS[n.tag.to_u64()] & F_IMPLIED) != 0 {
+                while true {
+                    let up = near[d.nodes[id.to_u64()].parent.to_u64()].clone()
+                    let open = match n.tag {
+                        T_LI => up.li,
+                        T_DT | T_DD => up.dd,
+                        T_TR => up.row,
+                        _ => up.cell,
+                    }
+                    if open == NONE { break }
+                    move_after(mut d, id, open)
+                }
+            }
+            let in_here = near[d.nodes[id.to_u64()].parent.to_u64()].clone()
+            match n.tag {
+                T_LI => { in_here.li = id },
+                T_UL | T_OL | T_MENU => { in_here.li = NONE },
+                T_DT | T_DD => { in_here.dd = id },
+                T_DL => { in_here.dd = NONE },
+                T_TD | T_TH => { in_here.cell = id; in_here.row = id },
+                T_TR => { in_here.row = id; in_here.cell = NONE },
+                T_TABLE => { in_here.row = NONE; in_here.cell = NONE },
+                T_THEAD | T_TBODY | T_TFOOT => { in_here.row = NONE },
+                _ => {},
+            }
+            near[id.to_u64()] = in_here
+        }
+        id = following(d, id, 0)
+    }
+}
+
+/// Move `id`, and everything that follows it inside `open`, to after `open`.
+priv fn move_after(mut d: Dom, id: u32, open: u32) {
+    let parent = d.nodes[open.to_u64()].parent
+    let at = d.nodes[open.to_u64()].next
+    let level = id
+    let from = id
+    while level != open {
+        let up = d.nodes[level.to_u64()].parent
+        // Cut `from` and its next siblings off, and put them before what follows `open`.
+        if from != NONE {
+            let before = d.nodes[from.to_u64()].prev
+            d.nodes[up.to_u64()].last = before
+            if before == NONE { d.nodes[up.to_u64()].first = NONE } else { d.nodes[before.to_u64()].next = NONE }
+        }
+        while from != NONE {
+            let next = d.nodes[from.to_u64()].next
+            link_before(mut d, from, at, parent)
+            from = next
+        }
+        level = up
+        if level != open { from = d.nodes[level.to_u64()].next }
+    }
+}
+
+/// The empty `<p>` elements at the start of a parent's children, up to `last`.
+///
+/// Upstream finds the place of a `<p>` with `list.index`, which compares by content. A `<p>` that was
+/// just emptied equals an earlier empty one, so its content moves to there.
+@derive(Copy)
+priv struct Empties {
+    priv last: u32 = NONE
+    priv count: u64 = 0
+    priv ids: [u32; 4] = [NONE; 4]
+}
+
+priv struct Splitter {
+    /// Index into `memos` for each parent, or `NONE`.
+    priv memo_of: Vec<u32>
+    priv memos: Vec<Empties>
+    priv out: Vec<u32>
+    /// How many more siblings may be looked at twice.
+    priv budget: u64 = 20_000_000
+}
+
+/// Split each `<p>` that has blocks inside: text goes to new paragraphs, and blocks stand alone.
+priv fn fix_paragraphs(mut d: Dom) {
+    let count = d.nodes.len()
+    let i = count
+    while i > 1 {
+        i -= 1
+        let n = d.nodes[i].clone()
+        let up = n.bits & (N_TEXT | N_BREAKER)
+        if n.kind == K_TAG {
+            if (TAG_FLAGS[n.tag.to_u64()] & F_BREAKER) != 0 { up = up | N_BREAKER }
+        } else if n.kind == K_TEXT || n.kind == K_CDATA {
+            if !docling.text.is_blank(text_of(d, i.to_u32())) { up = up | N_TEXT }
+        }
+        if n.parent != NONE { d.nodes[n.parent.to_u64()].bits = d.nodes[n.parent.to_u64()].bits | up }
+    }
+    let s = Splitter { memo_of: Vec.filled<u32>(count, NONE), memos: [], out: [] }
+    for k in 1..count {
+        let n = d.nodes[k].clone()
+        if n.kind == K_TAG && n.tag == T_P && (n.bits & N_BREAKER) != 0 && n.parent != NONE {
+            split_paragraph(mut d, mut s, k.to_u32())
+        }
+    }
+}
+
+priv fn split_paragraph(mut d: Dom, mut s: Splitter, p: u32) {
+    s.out.clear()
+    let para = NONE
+    let has_text = false
+    let c = d.nodes[p.to_u64()].first
+    while c != NONE {
+        let next = d.nodes[c.to_u64()].next
+        let n = d.nodes[c.to_u64()].clone()
+        detach(mut d, c)
+        let block = n.kind == K_TAG && (TAG_FLAGS[n.tag.to_u64()] & F_BREAKER) != 0
+        if n.kind != K_TAG {
+            if docling.text.is_blank(text_of(d, c)) { c = next; continue }
+            // Upstream copies the string into a plain text node, even if it was a comment.
+            d.nodes[c.to_u64()].kind = K_TEXT
+        }
+        if block {
+            if para != NONE && !has_text { let _ = s.out.pop() ?? NONE }
+            para = NONE
+            s.out.push(c)
+        } else {
+            if para == NONE {
+                para = new_paragraph(mut d, p)
+                has_text = false
+                s.out.push(para)
+            }
+            if n.kind != K_TAG || (n.bits & N_TEXT) != 0 { has_text = true }
+            link_last(mut d, c, para)
+        }
+        c = next
+    }
+    if para != NONE && !has_text { let _ = s.out.pop() ?? NONE }
+    place(mut d, mut s, p)
+}
+
+/// A `<p>` like `p`, without its attributes other than `data-docling-id`.
+priv fn new_paragraph(mut d: Dom, p: u32) -> u32 {
+    let off = d.attrs.len().to_u32()
+    let n = Node { tag: T_P, off }
+    if attr(d, p, A_DATA_DOCLING_ID) is .Some(v) {
+        if v.len > 0 {
+            d.attrs.push(Attr { name_off: 0, name_len: 0, off: v.off, len: v.len, id: A_DATA_DOCLING_ID, aux: v.aux })
+            n.len = 1
+            n.seen = 1u32 << A_DATA_DOCLING_ID.to_u32()
+        }
+    }
+    let id = d.nodes.len().to_u32()
+    d.nodes.push(n)
+    id
+}
+
+/// Replace `p`, which is empty now, with `s.out`.
+priv fn place(mut d: Dom, mut s: Splitter, p: u32) {
+    let parent = d.nodes[p.to_u64()].parent
+    let slot: u64 = parent.to_u64()
+    let known = if slot < s.memo_of.len() { s.memo_of[slot] } else { NONE }
+    if known == NONE {
+        known = s.memos.len().to_u32()
+        s.memos.push(Empties {})
+        if slot < s.memo_of.len() { s.memo_of[slot] = known }
+    }
+    let m = s.memos[known.to_u64()].clone()
+    let c = if m.last == NONE { d.nodes[parent.to_u64()].first } else { d.nodes[m.last.to_u64()].next }
+    while c != p && c != NONE && s.budget > 0 {
+        s.budget -= 1
+        remember(d, mut m, c, m.count)
+        c = d.nodes[c.to_u64()].next
+    }
+    let twin: u64 = 0
+    while twin < m.count && !same_attrs(d, m.ids[twin], p) { twin += 1 }
+    let own_place = twin == m.count
+    let at = if own_place { d.nodes[p.to_u64()].next } else { m.ids[twin] }
+    m.last = d.nodes[p.to_u64()].prev
+    detach(mut d, p)
+    let open = false
+    for id in s.out {
+        link_before(mut d, id, at, parent)
+        let n = d.nodes[id.to_u64()]
+        // A paragraph that is still to be split must look only at what is before it.
+        if n.kind == K_TAG && n.tag == T_P && (n.bits & N_BREAKER) != 0 { open = true }
+        if open { continue }
+        let before = m.count
+        remember(d, mut m, id, twin)
+        if m.count > before || own_place { twin += m.count - before }
+        if own_place { m.last = id }
+    }
+    if open && !own_place { m = Empties {} }
+    s.memos[known.to_u64()] = m
+}
+
+/// Note `id` at position `at` if it is an empty `<p>` unlike the ones before it.
+priv fn remember(d: Dom, mut m: Empties, id: u32, at: u64) {
+    let n = d.nodes[id.to_u64()]
+    if n.kind != K_TAG || n.tag != T_P || n.first != NONE { return }
+    let i: u64 = 0
+    while i < m.count && !same_attrs(d, m.ids[i], id) { i += 1 }
+    if i < at { return }
+    let last = if i < m.count { i } else if m.count < 4 { m.count } else { return }
+    if i == m.count { m.count += 1 }
+    let k = last
+    while k > at {
+        m.ids[k] = m.ids[k - 1]
+        k -= 1
+    }
+    m.ids[at] = id
+}
+
+/// Whether two tags have equal attributes. Long lists count as different.
+priv fn same_attrs(d: Dom, a: u32, b: u32) -> bool {
+    let x = d.nodes[a.to_u64()].clone()
+    let y = d.nodes[b.to_u64()].clone()
+    if x.len == 0 && y.len == 0 { return true }
+    if x.seen != y.seen || x.len > 16 || y.len > 16 { return false }
+    covers(d, x, y) && covers(d, y, x)
+}
+
+/// Whether every attribute of `x` is in `y` with the same value.
+priv fn covers(d: Dom, x: Node, y: Node) -> bool {
+    for i in x.off.to_u64()..x.off.to_u64() + x.len.to_u64() {
+        let a = effective(d, x, d.attrs[i].clone())
+        let b = effective(d, y, d.attrs[i].clone())
+        match (a, b) {
+            (.Some(u), .Some(v)) => { if !str_of(d, u).eq(str_of(d, v)) { return false } },
+            _ => return false,
+        }
+    }
+    true
+}
+
+/// The value that counts for the attribute of `n` with the name of `like`.
+priv fn effective(d: Dom, n: Node, like: Attr) -> Option<Str> {
+    let i = n.off.to_u64() + n.len.to_u64()
+    let name = slice(d, like.name_off, like.name_len, false)
+    while i > n.off.to_u64() {
+        i -= 1
+        let a = d.attrs[i]
+        if a.id != like.id { continue }
+        if a.id == A_OTHER {
+            if a.name_len != like.name_len { continue }
+            let from = a.name_off.to_u64()
+            let same = true
+            for k in 0..name.len() { if lower(d.src[from + k]) != lower(name[k]) { same = false } }
+            if !same { continue }
+        }
+        return .Some(Str { off: a.off, len: a.len, aux: a.aux })
+    }
+    .None
+}
+
+/// Take U+E000 out of a text node, because it stands for `<br>` from here on.
+priv fn drop_marks(mut d: Dom, id: u32) {
+    let clean = std.bytes.Bytes.new()
+    let t = text_of(d, id)
+    let i = t.find(0, t.len(), BR_MARK)
+    if i == t.len() { return }
+    let from: u64 = 0
+    while i < t.len() {
+        clean.push_bytes(t[from..i])
+        from = i + 3
+        i = t.find(from, t.len(), BR_MARK)
+    }
+    clean.push_bytes(t[from..])
+    let off = d.aux.len()
+    d.aux.push_bytes(clean)
+    let k = id.to_u64()
+    d.nodes[k].off = off.to_u32()
+    d.nodes[k].len = clean.len().to_u32()
+    d.nodes[k].aux = true
+    // The replacement is a plain string, whatever the node was.
+    d.nodes[k].kind = K_TEXT
+}
+
+/// The outer and the inner quotation marks of `<q>` in a language: open, close, open, close.
+priv fn quote_marks(lang: [u8]) -> [view str; 4] {
+    if lang.len() != 2 { return ["“", "”", "‘", "’"] }
+    match (lower(lang[0]), lower(lang[1])) {
+        ('c', 's') | ('d', 'e') => ["„", "“", "‚", "‘"],
+        ('e', 'l') | ('e', 's') | ('i', 't') => ["«", "»", "“", "”"],
+        ('f', 'r') => ["«", "»", "«", "»"],
+        ('j', 'a') => ["「", "」", "『", "』"],
+        ('n', 'l') => ["‘", "’", "“", "”"],
+        ('p', 'l') => ["„", "”", "«", "»"],
+        ('r', 'u') | ('u', 'k') => ["«", "»", "„", "“"],
+        ('s', 'v') => ["”", "”", "’", "’"],
+        _ => ["“", "”", "‘", "’"],
+    }
+}
+
+/// Add the quotation marks that a browser shows around a `<q>`.
+priv fn add_quotes(mut d: Dom, q: u32) {
+    let at = q
+    while at != NONE && !has_attr(d, at, A_LANG) && !has_attr(d, at, A_XML_LANG) { at = d.nodes[at.to_u64()].parent }
+    let lang = ""
+    if at != NONE {
+        let v = docling.text.strip(attr_text(d, at, if has_attr(d, at, A_LANG) { A_LANG } else { A_XML_LANG }))
+        let v2 = v[0..v.find_byte(0, v.len(), '-')]
+        if v2.len() == 2 && v2.is_ascii() { lang = v2.to_str() ?? "" }
+    }
+    let marks = quote_marks(lang)
+    let k: u64 = if find_parent(d, q, T_Q) != NONE { 2 } else { 0 }
+    let open = new_text(mut d, marks[k])
+    let first = d.nodes[q.to_u64()].first
+    link_before(mut d, open, first, q)
+    let close = new_text(mut d, marks[k + 1])
+    link_last(mut d, close, q)
+}
+
+priv fn new_text(mut d: Dom, s: [u8]) -> u32 {
+    let off = d.aux.len().to_u32()
+    d.aux.push_bytes(s)
+    let id = d.nodes.len().to_u32()
+    d.nodes.push(Node { kind: K_TEXT, off, len: s.len().to_u32(), aux: true })
+    id
+}
+
+/// Move the `<tfoot>` of a table behind the other rows, where browsers show it.
+priv fn move_footer(mut d: Dom, id: u32) {
+    let parent = d.nodes[id.to_u64()].parent
+    if parent == NONE || !is_tag(d, parent, T_TABLE) { return }
+    detach(mut d, id)
+    link_last(mut d, id, parent)
+}
+
+/// Turn an `<inline-formula>` of a table cell into its text, if that is `...$$formula$$...`.
+priv fn flatten_formula(mut d: Dom, id: u32) {
+    let up = d.nodes[id.to_u64()].parent
+    while up != NONE && !is_tag(d, up, T_TD) && !is_tag(d, up, T_TH) { up = d.nodes[up.to_u64()].parent }
+    if up == NONE { return }
+    let text = std.bytes.Bytes.new()
+    let c = following(d, id, id)
+    while c != NONE {
+        let kind = d.nodes[c.to_u64()].kind
+        if kind == K_TEXT || kind == K_CDATA { text.push_bytes(text_of(d, c)) }
+        c = following(d, c, id)
+    }
+    let n = text.len()
+    let a = text.view_of().find(0, n, "$$")
+    if a == n { return }
+    let b = text.view_of().find(a + 2, n, "$$")
+    if b == n || text.view_of().find(b + 2, n, "$$") < n { return }
+    let off = d.aux.len()
+    d.aux.push_bytes(text.view_range(a, b + 2))
+    let k = id.to_u64()
+    d.nodes[k] = Node { kind: K_TEXT, off: off.to_u32(), len: (b + 2 - a).to_u32(), aux: true, ..d.nodes[k].clone() }
+    d.nodes[k].first = NONE
+    d.nodes[k].last = NONE
+    d.nodes[k].seen = 0
+}

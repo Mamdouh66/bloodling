@@ -1,0 +1,121 @@
+/// Character references, decoded the way Python's `html.unescape` and BeautifulSoup do.
+namespace docling.html
+
+/// Names that also count without a semicolon, sorted, each padded to seven bytes.
+priv const LEGACY: str = "AElig  AMP    Aacute Acirc  Agrave Aring  Atilde Auml   COPY   Ccedil ETH    Eacute Ecirc  Egrave Euml   GT     Iacute Icirc  Igrave Iuml   LT     Ntilde Oacute Ocirc  Ograve Oslash Otilde Ouml   QUOT   REG    THORN  Uacute Ucirc  Ugrave Uuml   Yacute aacute acirc  acute  aelig  agrave amp    aring  atilde auml   brvbar ccedil cedil  cent   copy   curren deg    divide eacute ecirc  egrave eth    euml   frac12 frac14 frac34 gt     iacute icirc  iexcl  igrave iquest iuml   laquo  lt     macr   micro  middot nbsp   not    ntilde oacute ocirc  ograve ordf   ordm   oslash otilde ouml   para   plusmn pound  quot   raquo  reg    sect   shy    sup1   sup2   sup3   szlig  thorn  times  uacute ucirc  ugrave uml    uuml   yacute yen    yuml   "
+
+priv fn is_legacy(name: [u8]) -> bool {
+    if name.len() < 2 || name.len() > 6 { return false }
+    let table: [u8] = LEGACY
+    let lo: u64 = 0
+    let hi = table.len() / 7
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let row = table[mid * 7..mid * 7 + 7]
+        match row[0..row.find_byte(0, 7, ' ')].cmp(name) {
+            .Less => { lo = mid + 1 },
+            .Greater => { hi = mid },
+            .Equal => return true,
+        }
+    }
+    false
+}
+
+/// Append the character of a named reference (without `&` and `;`). Return false for an unknown name.
+priv fn push_named(mut out: std.bytes.Bytes, name: [u8]) -> bool {
+    let tmp: [u8; 6] = [0; 6]
+    let n = html.named_entity_into(name, mut tmp)
+    if n == 0 { return false }
+    out.push_bytes(tmp[0..n])
+    true
+}
+
+/// Characters Windows-1252 has at 0x80..0x9F. The five holes stay control characters.
+priv const CP1252: [u16; 32] = [
+    0x20AC, 0x81, 0x201A, 0x192, 0x201E, 0x2026, 0x2020, 0x2021, 0x2C6, 0x2030, 0x160, 0x2039, 0x152, 0x8D, 0x17D, 0x8F,
+    0x90, 0x2018, 0x2019, 0x201C, 0x201D, 0x2022, 0x2013, 0x2014, 0x2DC, 0x2122, 0x161, 0x203A, 0x153, 0x9D, 0x17E, 0x178,
+]
+
+/// Append the character of a numeric reference.
+priv fn push_numeric(mut out: std.bytes.Bytes, code: u32) {
+    let c = if code == 0 || code > 0x10FFFF || (code >= 0xD800 && code <= 0xDFFF) {
+        0xFFFD
+    } else if code >= 0x80 && code <= 0x9F {
+        CP1252[(code - 0x80).to_u64()].to_u32()
+    } else {
+        code
+    }
+    let _ = out.push_scalar(c)
+}
+
+/// Read digits from `at`. Return the value, capped above the largest code point, and the end.
+priv fn read_number(s: [u8], at: u64, hex: bool) -> (u32, u64) {
+    let v: u32 = 0
+    let i = at
+    while i < s.len() {
+        let d = std.enc.HEX_VALUES[s[i].to_u64()].to_u32()
+        if d > 15 || (!hex && d > 9) { break }
+        if v <= 0x10FFFF { v = v * (if hex { 16 } else { 10 }) + d }
+        i += 1
+    }
+    (v, i)
+}
+
+/// `html.unescape` drops these instead of decoding them.
+priv fn is_dropped(c: u32) -> bool {
+    (c >= 1 && c <= 8) || c == 0xB || (c >= 0xE && c <= 0x1F) || c == 0x7F
+        || (c >= 0xFDD0 && c <= 0xFDEF) || (c <= 0x10FFFF && (c & 0xFFFE) == 0xFFFE)
+}
+
+/// Append `s` with its references decoded, as `html.unescape` does. Used for attribute values.
+priv fn unescape(mut out: std.bytes.Bytes, s: [u8]) {
+    let n = s.len()
+    let i: u64 = 0
+    while i < n {
+        let amp = s.find_byte(i, n, '&')
+        out.push_bytes(s[i..amp])
+        if amp == n { return }
+        i = amp + 1
+        if i < n && s[i] == '#' {
+            let hex = i + 1 < n && (s[i + 1] == 'x' || s[i + 1] == 'X')
+            let from = if hex { i + 2 } else { i + 1 }
+            let (code, end) = read_number(s, from, hex)
+            if end == from {
+                out.push_byte('&')
+                continue
+            }
+            if !is_dropped(code) { push_numeric(mut out, code) }
+            i = if end < n && s[end] == ';' { end + 1 } else { end }
+            continue
+        }
+        // A name: up to 32 characters, none of them a blank, `<`, `&`, `#` or `;`.
+        let end = i
+        let chars: u64 = 0
+        while end < n {
+            let c = s[end]
+            if c == '\t' || c == '\n' || c == '\x0c' || c == ' ' || c == '<' || c == '&' || c == '#' || c == ';' { break }
+            if (c & 0xC0) != 0x80 {
+                if chars == 32 { break }
+                chars += 1
+            }
+            end += 1
+        }
+        let name = s[i..end]
+        if name.len() > 0 && end < n && s[end] == ';' && push_named(mut out, name) {
+            i = end + 1
+            continue
+        }
+        // The longest known name that starts the text, such as `&notit;`.
+        let k = std.num.min(name.len(), 6)
+        while k >= 2 && !is_legacy(name[0..k]) { k -= 1 }
+        if k >= 2 {
+            let _ = push_named(mut out, name[0..k])
+            i += k
+        } else {
+            out.push_byte('&')
+        }
+    }
+}
+
+/// Append the character of a named reference (without `&` and `;`). Return false for an unknown name.
+pub fn push_reference(mut out: std.bytes.Bytes, name: [u8]) -> bool { push_named(mut out, name) }

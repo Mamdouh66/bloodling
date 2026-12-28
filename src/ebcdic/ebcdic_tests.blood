@@ -1,0 +1,82 @@
+/// Unit tests and deterministic hostile/mutation fuzz tests for `docling.ebcdic`.
+namespace docling.ebcdic
+
+priv fn info_ebc(name: str) -> docling.Info { docling.Info { filename: name.clone(), dir: "" } }
+
+test "ebcdic: requires layout" {
+    assert((try convert([0u8; 8], info_ebc("a.ebc"))) is .Err(docling.Error.Unsupported { .. }))
+}
+
+test "ebcdic: cobol field types and high-precision scaling" {
+    let layout = "{\"description\":\"emp\",\"records\":[{\"name\":\"employee\",\"fields\":[{\"name\":\"name\",\"size\":4},{\"name\":\"skip\",\"size\":2,\"type\":\"skip\"},{\"name\":\"wages\",\"size\":4,\"type\":\"packed_decimal\",\"scale\":2},{\"name\":\"bal\",\"size\":4,\"type\":\"zoned_decimal\",\"scale\":2},{\"name\":\"id\",\"size\":4,\"type\":\"integer\"}]}]}"
+    // CP037 "Ada " = 0xC1, 0x84, 0x81, 0x40; skip = 0x00, 0x00; packed +12345 = 0x00, 0x12, 0x34, 0x5C;
+    // zoned -0987 = 0xF0, 0xF9, 0xF8, 0xD7; int -2 = 0xFF, 0xFF, 0xFF, 0xFE
+    let data: [u8; 18] = [
+        0xC1, 0x84, 0x81, 0x40,
+        0x00, 0x00,
+        0x00, 0x12, 0x34, 0x5C,
+        0xF0, 0xF9, 0xF8, 0xD7,
+        0xFF, 0xFF, 0xFF, 0xFE,
+    ]
+    let doc = convert_with_layout(data, layout, info_ebc("emp.ebc"), Options {})?
+    let md = docling.markdown.write(doc, docling.markdown.Options { compact_tables: true, escape_html: false })?
+    assert(docling.text.find(md.view_of(), 0, "Ada") < md.len())
+    assert(docling.text.find(md.view_of(), 0, "123.45") < md.len())
+    assert(docling.text.find(md.view_of(), 0, "-9.87") < md.len())
+    assert(docling.text.find(md.view_of(), 0, "-2") < md.len())
+}
+
+test "ebcdic: scaled small values keep fixed point" {
+    let layout = "{\"records\":[{\"fields\":[{\"name\":\"r\",\"size\":4,\"type\":\"integer\",\"scale\":7}]}]}"
+    let data: [u8; 12] = [
+        0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x01,
+        0xFF, 0xFF, 0xFF, 0xFD,
+    ]
+    let doc = convert_with_layout(data, layout, info_ebc("scale.ebc"), Options {})?
+    let md = docling.markdown.write(doc, docling.markdown.Options { compact_tables: true })?
+    assert(docling.text.find(md.view_of(), 0, "0.0000000") < md.len())
+    assert(docling.text.find(md.view_of(), 0, "0.0000001") < md.len())
+    assert(docling.text.find(md.view_of(), 0, "-0.0000003") < md.len())
+}
+
+test "ebcdic: layout validation rejects duplicates and truncated data" {
+    let dup_names = "{\"record_type_field\":{\"name\":\"k\",\"size\":1},\"records\":[{\"selector\":\"A\",\"fields\":[{\"name\":\"v\",\"size\":2}]},{\"selector\":\"B\",\"fields\":[{\"name\":\"v\",\"size\":2}]}]}"
+    assert((try convert_with_layout([0xC1, 0x40, 0x40], dup_names, info_ebc("x.ebc"), Options {})) is .Err(docling.Error.Malformed { .. }))
+
+    let trunc_layout = "{\"records\":[{\"fields\":[{\"name\":\"v\",\"size\":4}]}]}"
+    assert((try convert_with_layout([0x40, 0x40, 0x40], trunc_layout, info_ebc("x.ebc"), Options {})) is .Err(docling.Error.Malformed { .. }))
+}
+
+priv fn ebc_rng(mut s: u64) -> u64 {
+    s = s ^ (s << 13)
+    s = s ^ (s >> 7)
+    s = s ^ (s << 17)
+    s
+}
+
+test "ebcdic: mutation and hostile fuzz" {
+    let layout: [u8] = "{\"header_size\":2,\"footer_size\":1,\"record_length_field\":{\"name\":\"len\",\"size\":2,\"type\":\"unsigned_integer\"},\"record_type_field\":{\"name\":\"t\",\"size\":1},\"records\":[{\"name\":\"a\",\"selector\":\"A\",\"fields\":[{\"name\":\"s\",\"size\":4},{\"name\":\"p\",\"size\":3,\"type\":\"packed_decimal\",\"scale\":2}]}]}"
+    let seed: [u8; 13] = [0x00, 0x00, 0x00, 0x0A, 0xC1, 0xC1, 0xC2, 0x40, 0x40, 0x00, 0x12, 0x3C, 0xFF]
+    let rng: u64 = 0xEBC0_D1C5_CAFE_5678
+    for _ in 0..80 {
+        let buf = seed.to_vec()
+        let ops = (ebc_rng(mut rng) % 5) + 1
+        for _ in 0..ops {
+            let kind = ebc_rng(mut rng) % 4
+            if kind == 0 && buf.len() > 0 {
+                let pos = ebc_rng(mut rng) % buf.len()
+                buf[pos] = (ebc_rng(mut rng) & 0xFF).to_u8()
+            } else if kind == 1 && buf.len() > 2 {
+                let pos = ebc_rng(mut rng) % buf.len()
+                let _ = try buf.remove(pos)
+            } else if kind == 2 && buf.len() < 1024 {
+                let pos = ebc_rng(mut rng) % (buf.len() + 1)
+                let _ = try buf.insert(pos, (ebc_rng(mut rng) & 0xFF).to_u8())
+            } else if buf.len() > 1 {
+                buf.truncate(ebc_rng(mut rng) % buf.len())
+            }
+        }
+        let _ = try convert_with_layout(buf, layout, info_ebc("fuzz.ebc"), Options {})
+    }
+}

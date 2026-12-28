@@ -1,0 +1,384 @@
+/// Text items: escaping, emphasis, links, headings, list items, code and formulas.
+namespace docling.markdown
+
+/// What a newline in the text becomes.
+@derive(Copy, Eq)
+enum Newline {
+    Keep
+    /// Two spaces and a newline (a hard line break), except where a blank line separates paragraphs.
+    Break
+    Space
+}
+
+/// The next byte at or after `from` that Markdown text may have to change.
+priv fn next_special(s: [u8], from: u64) -> u64 {
+    let i = from
+    while i + 16 <= s.len() {
+        let v = std.simd.u8x16.load(s, i)
+        let hit = (v == std.simd.u8x16.splat(0x0A)) | (v == std.simd.u8x16.splat(0x26))
+            | (v == std.simd.u8x16.splat(0x3C)) | (v == std.simd.u8x16.splat(0x3E))
+            | (v == std.simd.u8x16.splat(0x5F)) | (v == std.simd.u8x16.splat(0x21))
+        let mask = hit.bitmask()
+        if mask != 0 { return i + mask.trailing_zeros().to_u64() }
+        i += 16
+    }
+    while i < s.len() {
+        let c = s[i]
+        if c == '\n' || c == '&' || c == '<' || c == '>' || c == '_' || c == '!' { return i }
+        i += 1
+    }
+    s.len()
+}
+
+/// The end of an image link `![alt](url)` that starts at `at`, or `at` if there is none. Upstream
+/// leaves underscores alone inside these: `!\[.*?\]\((.*?)\)`, where a dot stops at a newline.
+priv fn image_link_end(s: [u8], at: u64) -> u64 {
+    let line = std.bytes.find_byte(s, at, s.len(), '\n')
+    let open = std.bytes.find(s, at + 2, line, "](")
+    if open >= line { return at }
+    let close = std.bytes.find_byte(s, open + 2, line, ')')
+    if close >= line { return at }
+    close + 1
+}
+
+/// Write text with `&`, `<`, `>` as entities and underscores escaped, unless this is plain text.
+fn Md.escaped(mut m: Md, s: [u8], newline: Newline) {
+    if m.opts.plain {
+        m.out.push_bytes(s)
+        return
+    }
+    if m.opts.chunk {
+        m.breaks(s, newline)
+        return
+    }
+    let i: u64 = 0
+    // Before this offset, underscores belong to an image link.
+    let raw_until: u64 = 0
+    // Up to this offset, no image link starts.
+    let no_link_until: u64 = 0
+    while true {
+        let e = next_special(s, i)
+        m.out.push_bytes(s[i..e])
+        if e == s.len() { return }
+        let c = s[e]
+        i = e + 1
+        if c == '_' {
+            if !m.opts.escape_underscores {
+                m.out.push_byte('_')
+            } else {
+                // A backslash only counts if it is outside a preceding image link.
+                let guarded = e > raw_until && s[e - 1] == '\\'
+                if e < raw_until || guarded { m.out.push_byte('_') } else { m.out.push_str("\\_") }
+            }
+        } else if c == '&' {
+            if m.opts.escape_html { m.out.push_str("&amp;") } else { m.out.push_byte('&') }
+        } else if c == '<' {
+            if m.opts.escape_html { m.out.push_str("&lt;") } else { m.out.push_byte('<') }
+        } else if c == '>' {
+            if m.opts.escape_html { m.out.push_str("&gt;") } else { m.out.push_byte('>') }
+        } else if c == '!' {
+            m.out.push_byte('!')
+            if m.opts.escape_underscores && e >= raw_until && e >= no_link_until && e + 1 < s.len() && s[e + 1] == '[' {
+                let end = image_link_end(s, e)
+                if end > e { raw_until = end } else { no_link_until = std.bytes.find_byte(s, e, s.len(), '\n') }
+            }
+        } else if newline is .Keep {
+            m.out.push_byte('\n')
+        } else if newline is .Space {
+            m.out.push_byte(' ')
+        } else if i < s.len() && s[i] == '\n' {
+            m.out.push_str("\n\n")
+            i += 1
+        } else {
+            m.out.push_str("  \n")
+        }
+    }
+}
+
+/// Write text without escapes. Only the line breaks change.
+priv fn Md.breaks(mut m: Md, s: [u8], newline: Newline) {
+    let i: u64 = 0
+    while true {
+        let e = if newline is .Keep { s.len() } else { std.bytes.find_byte(s, i, s.len(), '\n') }
+        m.out.push_bytes(s[i..e])
+        if e == s.len() { return }
+        i = e + 1
+        if newline is .Space {
+            m.out.push_byte(' ')
+        } else if i < s.len() && s[i] == '\n' {
+            m.out.push_str("\n\n")
+            i += 1
+        } else {
+            m.out.push_str("  \n")
+        }
+    }
+}
+
+const SAFE_SCHEMES: [str; 8] = ["http", "https", "ftp", "ftps", "sftp", "mailto", "tel", "file"]
+
+/// Whether a link target may be written as a live link: no scheme, a drive letter, or a known scheme.
+/// The scheme is read as browsers do, without control characters.
+pub fn is_safe_link(s: [u8]) -> bool {
+    let scheme = [0u8; 8]
+    let n: u64 = 0
+    let started = false
+    for c in s {
+        if !started && c <= 0x20 { continue }
+        if c == '\t' || c == '\r' || c == '\n' { continue }
+        started = true
+        if c == ':' {
+            if n == 0 { return true }
+            if n == 1 { return true }
+            if n > 8 { return false }
+            for known in SAFE_SCHEMES {
+                if std.bytes.eq(known, scheme[0..n]) { return true }
+            }
+            return false
+        }
+        let alpha = std.text.is_ascii_alpha(c)
+        if !alpha && (n == 0 || !(std.text.is_ascii_digit(c) || c == '+' || c == '.' || c == '-')) { return true }
+        if n < 8 { scheme[n] = std.text.ascii_lower(c) }
+        n += 1
+    }
+    true
+}
+
+/// Append a link target so that nothing in it can end the link early.
+pub fn push_destination(mut out: std.bytes.Bytes, s: [u8]) {
+    for i in 0..s.len() {
+        let c = s[i]
+        if c <= 0x20 || c == 0x7F || c == '(' || c == ')' || c == '<' || c == '>' || c == '"' || c == '\\' {
+            out.push_byte('%')
+            out.push_hex(c.to_u64(), 2, .Upper)
+        } else if c == '&' && starts_entity(s, i) {
+            out.push_str("&amp;")
+        } else {
+            out.push_byte(c)
+        }
+    }
+}
+
+/// Matches `&(?=#?\w+;)`.
+priv fn starts_entity(s: [u8], at: u64) -> bool {
+    let i = at + 1
+    if i < s.len() && s[i] == '#' { i += 1 }
+    let from = i
+    while i < s.len() && docling.unicode.is_word(docling.text.char_at(s, i)) { i += docling.text.char_len(s, i) }
+    i > from && i < s.len() && s[i] == ';'
+}
+
+/// Put emphasis markers and the link around the text written since `start`, inside its edge
+/// whitespace.
+fn Md.decorate(mut m: Md, d: docling.doc.Doc, start: u64, n: docling.doc.Node) {
+    if m.opts.plain { return }
+    let marks = n.fmt & (docling.doc.BOLD | docling.doc.ITALIC | docling.doc.STRIKE)
+    let href = d.get(n.href)
+    let link = href.len() > 0 && is_safe_link(href)
+    if marks == 0 && !link { return }
+    let all = m.out.view_range(start, m.out.len())
+    let from = docling.text.strip_start(all)
+    if from == all.len() { return }
+    let to = docling.text.strip_end(all)
+    m.scratch.clear()
+    m.scratch.push_bytes(all[from..])
+    let core = to - from
+    m.out.truncate(start + from)
+    if link { m.out.push_byte('[') }
+    if marks & docling.doc.STRIKE != 0 { m.out.push_str("~~") }
+    if marks & docling.doc.ITALIC != 0 { m.out.push_byte('*') }
+    if marks & docling.doc.BOLD != 0 { m.out.push_str("**") }
+    m.out.push_bytes(m.scratch.view_range(0, core))
+    if marks & docling.doc.BOLD != 0 { m.out.push_str("**") }
+    if marks & docling.doc.ITALIC != 0 { m.out.push_byte('*') }
+    if marks & docling.doc.STRIKE != 0 { m.out.push_str("~~") }
+    if link {
+        m.out.push_str("](")
+        push_destination(mut m.out, href)
+        m.out.push_byte(')')
+    }
+    m.out.push_bytes(m.scratch.view_range(core, m.scratch.len()))
+}
+
+/// The inline group that holds the text of an item whose own text is empty, or `NONE`.
+priv fn content_group(d: docling.doc.Doc, n: docling.doc.Node) -> u32 {
+    if n.text.len > 0 || n.first == NONE { return NONE }
+    let c = d.nodes[n.first.to_u64()]
+    if !(c.kind is .Group) || !(c.label is .Inline) { return NONE }
+    let several = c.next != NONE
+    if several && !(n.label is .ListItem | .Title | .SectionHeader) { return NONE }
+    n.first
+}
+
+/// The node that holds the content of a heading without text of its own.
+fn heading_content(d: docling.doc.Doc, n: docling.doc.Node) -> u32 {
+    let g = content_group(d, n)
+    if g != NONE || n.first == NONE { return g }
+    let c = d.nodes[n.first.to_u64()]
+    if c.next == NONE && c.kind is .Text && (c.label is .Formula || c.label is .Code) { n.first } else { NONE }
+}
+
+/// The longest run of backticks.
+priv fn backticks(s: [u8]) -> u64 {
+    let best: u64 = 0
+    let run: u64 = 0
+    for c in s {
+        if c == '`' { run += 1 } else { run = 0 }
+        if run > best { best = run }
+    }
+    best
+}
+
+fn Md.code_span(mut m: Md, s: [u8]) {
+    let ticks = backticks(s) + 1
+    for _ in 0..ticks { m.out.push_byte('`') }
+    let pad = false
+    if s.len() > 0 {
+        let a = s[0]
+        let b = s[s.len() - 1]
+        let edge = (a == ' ' || a == '\n' || a == '\r') && (b == ' ' || b == '\n' || b == '\r')
+        let blank = true
+        for c in s { if c != ' ' && c != '\n' && c != '\r' { blank = false } }
+        pad = a == '`' || b == '`' || (edge && !blank)
+    }
+    if pad { m.out.push_byte(' ') }
+    m.out.push_bytes(s)
+    if pad { m.out.push_byte(' ') }
+    for _ in 0..ticks { m.out.push_byte('`') }
+}
+
+fn Md.code_block(mut m: Md, s: [u8], lang: [u8]) {
+    let fence = std.num.max(3, backticks(s) + 1)
+    for _ in 0..fence { m.out.push_byte('`') }
+    if !std.bytes.eq(lang, "unknown") {
+        for c in lang { m.out.push_byte(std.text.ascii_lower(c)) }
+    }
+    m.out.push_byte('\n')
+    m.out.push_bytes(s)
+    m.out.push_byte('\n')
+    for _ in 0..fence { m.out.push_byte('`') }
+}
+
+/// Turn the newlines written since `start` into spaces, dropping the two spaces of a hard break.
+fn Md.one_line(mut m: Md, start: u64) {
+    if m.opts.plain { return }
+    m.scratch.clear()
+    m.scratch.push_bytes(m.out.view_range(start, m.out.len()))
+    m.out.truncate(start)
+    let i: u64 = 0
+    while i < m.scratch.len() {
+        let c = m.scratch.byte(i)
+        if c == ' ' && i + 2 < m.scratch.len() && m.scratch.byte(i + 1) == ' ' && m.scratch.byte(i + 2) == '\n' {
+            m.out.push_byte(' ')
+            i += 3
+            continue
+        }
+        m.out.push_byte(if c == '\n' { ' ' } else { c })
+        i += 1
+    }
+}
+
+fn Md.text(mut m: Md, d: docling.doc.Doc, id: u32, ctx: Ctx) -> u32 {
+    let n = d.nodes[id.to_u64()]
+    let start = m.out.len()
+    let s = d.get(n.text)
+    let sep: view str = if ctx.inline { " " } else { "\n\n" }
+    match n.label {
+        .ListItem => return m.list_item(d, id, ctx),
+        .Title | .SectionHeader => {
+            if !ctx.cell && !m.opts.plain {
+                let level = if n.label is .Title { 1 } else { std.num.min(n.level + 1, 6) }
+                for _ in 0..level { m.out.push_byte('#') }
+                m.out.push_byte(' ')
+            }
+            let at = m.out.len()
+            let g = content_group(d, n)
+            if g != NONE {
+                let spans = m.spans.len()
+                let _ = m.node(d, g, Ctx { cell: ctx.cell, nested: ctx.nested })
+                m.spans.truncate(spans)
+                m.one_line(at)
+            } else {
+                m.escaped(s, if m.opts.plain { .Keep } else { .Space })
+                m.decorate(d, at, n)
+            }
+            m.span(id)
+            return id
+        },
+        .Code => {
+            if m.opts.plain {
+                m.out.push_bytes(s)
+            } else if ctx.inline || n.href.len > 0 {
+                m.code_span(s)
+            } else {
+                m.code_block(s, if n.lang.is_some() { d.get(n.lang) } else { "unknown" })
+            }
+            if m.out.len() > start { m.span(id) }
+            m.footnotes_raw(d, id, start, sep)
+            if n.captions != NONE {
+                let before = m.sep(start, sep)
+                let at = m.out.len()
+                let _ = m.captions(d, id, ctx)
+                if m.out.len() == at { m.out.truncate(before) }
+            }
+            m.decorate(d, start, n)
+            return id
+        },
+        .Formula => {
+            if s.len() > 0 {
+                let mark: view str = if ctx.inline { "$" } else { "$$$$" }
+                m.out.push_str(mark)
+                m.out.push_bytes(s)
+                m.out.push_str(mark)
+            } else if n.orig.len > 0 {
+                m.out.push_str("<!-- formula-not-decoded -->")
+            }
+            m.decorate(d, start, n)
+            if m.out.len() > start { m.span(id) }
+            return id
+        },
+        _ => {},
+    }
+    let checkbox = n.label is .CheckboxSelected | .CheckboxUnselected
+    if checkbox { m.out.push_str(if n.label is .CheckboxSelected { "- [x]" } else { "- [ ]" }) }
+    let g = content_group(d, n)
+    if g != NONE {
+        let at = m.out.len()
+        let spans = m.spans.len()
+        let _ = m.node(d, g, Ctx { cell: ctx.cell, nested: ctx.nested })
+        m.spans.truncate(spans)
+        if checkbox { m.box_space(at) }
+        if m.out.len() > start { m.span(id) }
+        return id
+    }
+    let at = m.out.len()
+    m.escaped(s, .Break)
+    if checkbox { m.box_space(at) }
+    m.decorate(d, start, n)
+    if m.out.len() > start { m.span(id) }
+    id
+}
+
+/// Code items write their footnotes before their captions, and don't escape them.
+fn Md.footnotes_raw(mut m: Md, d: docling.doc.Doc, id: u32, start: u64, sep: [u8]) {
+    let i = d.nodes[id.to_u64()].footnotes
+    while i != NONE {
+        let l = d.links[i.to_u64()]
+        i = l.next
+        let c = d.nodes[l.node.to_u64()]
+        if !(c.kind is .Text) || c.text.len == 0 { continue }
+        let _ = m.sep(start, sep)
+        m.span(l.node)
+        m.escaped(d.get(c.text), .Keep)
+    }
+}
+
+/// Put a space between a checkbox and its text, unless the text starts with whitespace.
+fn Md.box_space(mut m: Md, at: u64) {
+    let rest = m.out.view_range(at, m.out.len())
+    if rest.len() > 0 && docling.text.is_space(docling.text.char_at(rest, 0)) { return }
+    m.scratch.clear()
+    m.scratch.push_bytes(rest)
+    m.out.truncate(at)
+    m.out.push_byte(' ')
+    m.out.push_bytes(m.scratch)
+}

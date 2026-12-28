@@ -1,0 +1,168 @@
+/// Converts one file and writes its outputs.
+namespace docling.cli
+
+/// The largest input file, 2 GiB. Positions inside a document are 32 bits.
+priv const MAX_INPUT: u64 = 2_147_483_647
+
+fn message(e: docling.Error) -> str {
+    match e {
+        .Malformed { what } => "this file is damaged: $what",
+        .Unsupported { what } => "not supported: $what",
+        .TooLarge { what } => "too large: $what",
+    }
+}
+
+priv const NO_STDOUT: str = "cannot write to standard output"
+
+/// Convert a file. With `print_now` each output for standard output is printed when it is ready, which only works for
+/// one file at a time. The result has an error text instead of outputs if something went wrong.
+fn one(a: Args, formats: [Wanted], job: Job, to_stdout: bool, print_now: bool, renderer: str, tokenizer: Option<docling.chunk.Tokenizer>) -> Outcome needs { std.sys.Fs, std.sys.Stdio, std.os.Libc, std.sys.Process } {
+    let o = Outcome { error: "", printed: [] }
+    let input = std.bytes.Bytes.new()
+    o.error = read_input(job, mut input) catch { std.sys.IoError { .. } => "cannot read this file" }
+    if !o.error.is_empty() { return o }
+    let data = input.view_of()
+    let format = docling.detect(job.path, data)
+    if format is .Unknown {
+        o.error = UNKNOWN_ERROR
+        return o
+    }
+    if !accepts(formats, format, job.path, data) {
+        o.error = "skipped: --from does not include this format"
+        return o
+    }
+    let base = output_base(a.output, job.name)
+    let targets = targets_of(a)
+    // One output alone is printed as it is. Several need at least a line end between them.
+    let several = !print_now || targets.len() > 1
+    let doc = match try docling.convert_path(data, job.path, format, renderer) {
+        .Ok(d) => d,
+        .Err(e) => {
+            o.error = message(e)
+            return o
+        },
+    }
+    if a.images is .Referenced && !to_stdout {
+        match try save_images(mut doc, base, job.name) {
+            .Ok(_) => {},
+            .Err(_) => {
+                o.error = "cannot write images to ${base}_artifacts"
+                return o
+            },
+        }
+    }
+    for t in targets {
+        let path = "$base.${extension(t)}"
+        if t is .Json && print_now {
+            // Without a copy of the whole text in memory.
+            let sent = try docling.json.stream(doc, docling.json.Options { ascii: true, max_bytes: limit(a) }, |piece| {
+                (try std.sys.Stdio.write_out(piece)).is_ok()
+            })
+            match sent {
+                .Ok(true) => {
+                    if !several || (try std.sys.Stdio.write_out("\n")).is_ok() { continue }
+                    o.error = NO_STDOUT
+                },
+                .Ok(false) => { o.error = NO_STDOUT },
+                .Err(e) => { o.error = message(e) },
+            }
+            return o
+        }
+        if t is .Json && !to_stdout {
+            o.error = stream_json(doc, path, limit(a))
+            if o.error.len() > 0 { return o }
+            continue
+        }
+        let out = match try export(doc, t, !(a.images is .Placeholder), job.path, limit(a), tokenizer) {
+            .Ok(x) => x,
+            .Err(e) => {
+                o.error = message(e)
+                return o
+            },
+        }
+        if to_stdout {
+            if several && !out.view_of().ends_with(b"\n") { out.push_byte('\n') }
+            if !print_now {
+                o.printed.push(move out)
+                continue
+            }
+            if (try std.sys.Stdio.write_out(out.view_of())) is .Err(_) {
+                o.error = NO_STDOUT
+                return o
+            }
+            continue
+        }
+        // Without a flush to the disk, which takes ten times as long as the conversion.
+        match try std.sys.Fs.write_atomic(path, out) {
+            .Ok(_) => {},
+            .Err(_) => {
+                o.error = "cannot write $path"
+                return o
+            },
+        }
+    }
+    o
+}
+
+priv fn extension(t: Target) -> str {
+    match t { .Markdown => "md", .Json => "json", .Html => "html", .Text => "txt", .Chunks => "chunks.jsonl" }
+}
+
+/// The largest output file in bytes.
+priv fn limit(a: Args) -> u64 { std.num.min(a.max_output, 1_000_000) * 1_048_576 }
+
+fn export(d: docling.doc.Doc, t: Target, images: bool, source: str, max_bytes: u64, tokenizer: Option<docling.chunk.Tokenizer>) -> std.bytes.Bytes fails { docling.Error } {
+    match t {
+        .Markdown => docling.markdown.write(d, docling.markdown.Options { images: if images { .Embedded } else { .Placeholder }, max_bytes })?,
+        .Json => docling.json.write(d, docling.json.Options { ascii: true, max_bytes })?,
+        .Html => docling.webpage.write(d, docling.webpage.Options { embed_images: images, max_bytes })?,
+        .Text => docling.markdown.write(d, docling.markdown.Options { plain: true, max_bytes })?,
+        .Chunks => match tokenizer {
+            .Some(model) => docling.chunk.hybrid_within(d, model, max_bytes)?.to_records(d, stem(source))?,
+            .None => docling.chunk.split_within(d, max_bytes)?.to_records(d, stem(source))?,
+        },
+    }
+}
+
+/// Write JSON to a file piece by piece. Returns an error text, or nothing if it worked. An error leaves no file.
+priv fn stream_json(d: docling.doc.Doc, path: str, max_bytes: u64) -> str needs { std.sys.Fs } {
+    let failed = "cannot write $path"
+    let file = match try std.sys.AtomicFile.create(path, 0o644) { .Ok(f) => f, .Err(_) => return failed }
+    let result = try docling.json.stream(d, docling.json.Options { ascii: true, max_bytes }, |piece| {
+        match try file.write_all(piece) { .Ok(_) => true, .Err(_) => false }
+    })
+    match result {
+        .Ok(true) => match try (move file).commit_with(.None) { .Ok(_) => "", .Err(_) => failed },
+        .Ok(false) => {
+            (move file).abort()
+            failed
+        },
+        .Err(e) => {
+            (move file).abort()
+            message(e)
+        },
+    }
+}
+
+/// Write the pictures to `<base>_artifacts/` and make the document point to the files.
+priv fn save_images(mut d: docling.doc.Doc, base: str, name: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if d.images.len() == 0 { return }
+    std.sys.Fs.make_dir_all("${base}_artifacts")?
+    for i in 0..d.images.len() {
+        let blob = d.images[i].blob
+        if blob == docling.doc.NONE { continue }
+        let png = docling.image.to_png(d.blobs[blob.to_u64()])
+        let file = std.bytes.Bytes.new()
+        file.push_str("image_")
+        let digits = "$i"
+        for _ in digits.len()..6 { file.push_byte('0') }
+        file.push_str(digits)
+        file.push_byte('_')
+        for b in std.crypto.sha256(png) { file.push_hex(b.to_u64(), 2, .Lower) }
+        file.push_str(".png")
+        let leaf = file.into_str() ?? "image_$digits.png"
+        std.sys.Fs.write_atomic("${base}_artifacts/$leaf", png)?
+        d.images[i].blob = docling.doc.NONE
+        d.images[i].uri = d.put("${name}_artifacts/$leaf")
+    }
+}

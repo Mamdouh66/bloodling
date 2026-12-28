@@ -1,0 +1,104 @@
+// SPDX-FileCopyrightText: The Docling Contributors
+// SPDX-FileCopyrightText: 2015-2019 Philippe Faist (pylatexenc)
+// SPDX-License-Identifier: MIT
+namespace docling.latex
+
+priv fn field_index(field: str) -> u64 {
+    match field {
+        "name" => 0, "text" => 1, "plural" => 2, "first" => 3, "firstplural" => 4,
+        "description" => 5, "descriptionplural" => 6, "symbol" => 7, "short" => 8,
+        "shortplural" => 9, "long" => 10, "longplural" => 11, "full" => 12, "fullplural" => 13,
+        _ => 14,
+    }
+}
+
+priv fn lookup_glossary(c: Conv, key: str, id: str, field: str) -> str {
+    let i = c.glossary.len()
+    while i > 0 {
+        i -= 1
+        if c.glossary[i].key != id { continue }
+        let s = c.glossary[i].fields[field_index(field)]
+        if key.starts_with("GLS") || key.starts_with("ACR") { return s.upper() }
+        if !s.is_empty() && (key.starts_with("Gls") || key.starts_with("Acr")) {
+            let n = docling.text.char_len(s,0)
+            let out = s[..n].upper()
+            out.push(s[n..])
+            return out
+        }
+        return s.clone()
+    }
+    id.clone()
+}
+
+priv fn separator(s: [u8], start: u64) -> u64 {
+    let i = start
+    while i < s.len() {
+        if s[i] == ',' { break }
+        if s[i] == '{' { i = balanced(s,i,'{','}') }
+        else if s[i] == '[' { i = balanced(s,i,'[',']') }
+        else if s[i] == 92 { i = token_end(s,i) }
+        else { i += 1 }
+    }
+    i
+}
+
+priv fn fill(mut f: Vec<str>, i: u64, value: str) {
+    if f[i].is_empty() { f[i] = value.clone() }
+}
+
+priv fn copy_field(mut f: Vec<str>, i: u64, j: u64) {
+    if f[i].is_empty() { f[i] = f[j].clone() }
+}
+
+priv fn register_glossary(mut c: Conv, t: Walker, i: u64) fails { docling.Error } {
+    let acronym = name(t,i) == "newacronym"
+    let pos: u64 = if acronym { 2 } else { 1 }
+    let id = argument(mut c,t,arg(t,i,pos))?
+    if id.is_empty() { return }
+    let options = inner(t,arg(t,i,if acronym { 1 } else { 2 }))
+    let f: Vec<str> = Vec.filled(14,"")
+    let start: u64 = 0
+    while start < options.len() {
+        let end = separator(options,start)
+        let opt = options[start..end]
+        if (try opt.find("=")) is .Ok(eq) {
+            let k = field_index(opt[..eq].trim_view())
+            if k < f.len() {
+                let value = opt[eq+1..].trim_view()
+                if value.starts_with("{") && value.ends_with("}") && balanced(value,0,'{','}') == value.len() {
+                    value = value[1..value.len()-1]
+                }
+                let parsed = parse(value.to_owned(),[])?
+                f[k] = plain(mut c,parsed,1,parsed.nodes.len(),false)?
+            }
+        }
+        start = end+1
+    }
+    if acronym {
+        let short = argument(mut c,t,arg(t,i,3))?
+        let long = argument(mut c,t,arg(t,i,4))?
+        f[8] = short.clone()
+        f[10] = long.clone()
+        fill(mut f,9,"${short}s")
+        fill(mut f,11,"${long}s")
+        fill(mut f,0,short)
+        fill(mut f,1,short)
+        copy_field(mut f,2,9)
+        fill(mut f,5,long)
+        fill(mut f,6,"${long}s")
+        f[12] = "$long ($short)"
+        f[13] = "${f[11]} (${f[9]})"
+        copy_field(mut f,3,12)
+        copy_field(mut f,4,13)
+    } else {
+        fill(mut f,0,id)
+        copy_field(mut f,1,0)
+        fill(mut f,2,"${f[0]}s")
+        for j in [3u64,8u64] { copy_field(mut f,j,1) }
+        for j in [4u64,9u64,11u64,13u64] { copy_field(mut f,j,2) }
+        for j in [10u64,12u64] { copy_field(mut f,j,0) }
+    }
+    if c.glossary.len() > 4096 { fail limit() }
+    for value in f { charge(mut c,value.len())? }
+    c.glossary.push(Gloss { key: id, fields: f })
+}

@@ -1,0 +1,429 @@
+/// Recursive MIME parser for `.eml` messages, matching `mailparser` + Docling's email body,
+/// flowed-text, calendar-part, and attachment extraction.
+namespace docling.email
+
+priv const MAX_MIME_DEPTH: u64 = 64
+priv const MAX_MIME_PARTS: u64 = 4096
+
+pub struct PlainPart {
+    pub text: std.bytes.Bytes
+    pub flowed: bool
+    pub delsp: bool
+}
+
+pub struct CalendarRaw {
+    pub data: std.bytes.Bytes
+    pub charset: std.bytes.Bytes
+}
+
+pub struct AttachmentMeta {
+    pub filename: std.bytes.Bytes
+    pub content_type: std.bytes.Bytes
+}
+
+pub struct ParsedEmail {
+    pub subject: std.bytes.Bytes
+    pub from: Vec<Address>
+    pub to: Vec<Address>
+    pub cc: Vec<Address>
+    pub date: Option<std.bytes.Bytes>
+    pub text_plain: Vec<PlainPart>
+    pub text_html: Vec<std.bytes.Bytes>
+    pub text_not_managed: Vec<std.bytes.Bytes>
+    pub calendar_raws: Vec<CalendarRaw>
+    pub attachments: Vec<AttachmentMeta>
+}
+
+priv struct WalkState {
+    pub parts_seen: u64 = 0
+    /// Whether a text comes from behind the end of the message.
+    pub recovered: bool = false
+    pub text_plain: Vec<PlainPart>
+    pub text_html: Vec<std.bytes.Bytes>
+    pub text_not_managed: Vec<std.bytes.Bytes>
+    pub calendar_raws: Vec<CalendarRaw>
+    pub attachments: Vec<AttachmentMeta>
+}
+
+/// Parse an RFC 5322 / MIME `.eml` byte stream.
+pub fn parse_eml(raw: [u8]) -> ParsedEmail fails { docling.Error } {
+    let (headers, body_off) = parse_headers(raw)
+    let subject = match get_first_header(headers, "subject") {
+        // With two subjects mail-parser gives a list, which upstream does not show.
+        .Some(v) => if count_headers(headers, "subject") == 1 { decode_header_text(v) } else { std.bytes.Bytes.new() },
+        .None => std.bytes.Bytes.new(),
+    }
+    let from = parse_addresses(get_first_header(headers, "from") ?? b"")
+    let to = parse_addresses(get_first_header(headers, "to") ?? b"")
+    let cc = parse_addresses(get_first_header(headers, "cc") ?? b"")
+    let date: Option<std.bytes.Bytes> = match get_first_header(headers, "date") {
+        .Some(v) => parse_mail_date(v),
+        .None => .None,
+    }
+
+    let st = WalkState {
+        text_plain: []
+        text_html: []
+        text_not_managed: []
+        calendar_raws: []
+        attachments: []
+    }
+    walk_entity(mut st, headers, raw[body_off..raw.len()], "text/plain", false, 0)?
+    // Upstream looks for the flow of a text by its position, and gives up if it does not find as many texts.
+    if st.recovered { for i in 0..st.text_plain.len() { st.text_plain[i].flowed = false } }
+
+    ParsedEmail {
+        subject,
+        from,
+        to,
+        cc,
+        date,
+        text_plain: st.text_plain,
+        text_html: st.text_html,
+        text_not_managed: st.text_not_managed,
+        calendar_raws: st.calendar_raws,
+        attachments: st.attachments,
+    }
+}
+
+priv fn walk_entity(
+    mut st: WalkState,
+    headers: [Header],
+    body: [u8],
+    default_ct: [u8],
+    inside_attachment: bool,
+    depth: u64,
+) -> () fails { docling.Error } {
+    if depth > MAX_MIME_DEPTH {
+        fail docling.Error.Malformed { what: "MIME nesting too deep" }
+    }
+    if st.parts_seen >= MAX_MIME_PARTS {
+        fail docling.Error.TooLarge { what: "too many MIME parts" }
+    }
+    st.parts_seen += 1
+
+    let ct = parse_content_type(get_first_header(headers, "content-type"), default_ct)
+    let cd = parse_content_disposition(get_first_header(headers, "content-disposition"))
+    let disp = cd.kind.view_of()
+    let filename = decode_header_text(get_filename(cd, ct).view_of())
+    let full_ct = join_ct(ct.maintype.view_of(), ct.subtype.view_of())
+    let child_inside = inside_attachment || (disp != b"inline" && (disp.len() > 0 || filename.len() > 0))
+
+    if ct.maintype.view_of() == b"message" {
+        if disp == b"attachment" {
+            st.attachments.push(AttachmentMeta { filename: make_bytes(filename.view_of()), content_type: make_bytes(full_ct.view_of()) })
+        }
+        if ct.subtype.view_of() == b"delivery-status" {
+            // Python makes a message of each block of lines. Most are only headers, but some mail servers write text.
+            let pos: u64 = 0
+            let start: u64 = 0
+            while start < body.len() {
+                let (eol, next) = if pos < body.len() { next_line_bounds(body, pos) } else { (pos, pos) }
+                if eol > pos {
+                    pos = next
+                    continue
+                }
+                let (sub_headers, off) = parse_headers(body[start..pos])
+                if start + off < pos { walk_entity(mut st, sub_headers, body[start + off..pos], "text/plain", child_inside, depth + 1)? }
+                pos = next
+                start = next
+            }
+            return ()
+        }
+        let (sub_headers, sub_body_off) = parse_headers(body)
+        walk_entity(mut st, sub_headers, body[sub_body_off..body.len()], "text/plain", child_inside, depth + 1)?
+        return ()
+    }
+    if ct.maintype.view_of() == b"multipart" && param_get(ct.params, "boundary") is .Some(declared) {
+        let bnd = trim_ascii_ws(declared)
+        let split = split_multipart(body, bnd)
+        if split.parts.len() > 0 {
+            if disp == b"attachment" {
+                st.attachments.push(AttachmentMeta { filename: make_bytes(filename.view_of()), content_type: make_bytes(full_ct.view_of()) })
+            }
+            let child_default: [u8] = if ct.subtype.view_of() == b"digest" { "message/rfc822" } else { "text/plain" }
+            for pi in 0..split.parts.len() {
+                let (a, b) = split.parts[pi]
+                let sub = body[a..b]
+                let (sub_headers, sub_body_off) = parse_headers(sub)
+                walk_entity(mut st, sub_headers, sub[sub_body_off..sub.len()], child_default, child_inside, depth + 1)?
+            }
+            if depth == 0 && split.closed && split.end < body.len() {
+                let rest = body[split.end..]
+                let more = parts_after_end(rest, bnd)
+                let before = st.text_plain.len()
+                let calendars = st.calendar_raws.len()
+                for mi in 0..more.len() {
+                    let (a, b) = more[mi]
+                    let sub = rest[a..b]
+                    let (sub_headers, sub_body_off) = parse_headers(sub)
+                    walk_entity(mut st, sub_headers, sub[sub_body_off..sub.len()], child_default, child_inside, depth + 1)?
+                }
+                if st.text_plain.len() > before { st.recovered = true }
+                // Upstream looks for calendars only in the parts before the end.
+                while st.calendar_raws.len() > calendars { let _ = try st.calendar_raws.pop() }
+            }
+            return ()
+        }
+        // Without a first delimiter the body is one text.
+    }
+
+    let cte = transfer_encoding(get_first_header(headers, "content-transfer-encoding") ?? b"")
+    let encoding = std.text.from_utf8_slice(cte.view_of()) ?? ""
+    let decoded_bytes = match encoding {
+        "base64" => decode_base64(body),
+        "quoted-printable" => decode_qp(body),
+        "x-uuencode" | "uuencode" | "uue" | "x-uue" => decode_uu(body),
+        _ => make_bytes(body),
+    }
+
+    // Calendar parts are collected from raw decoded bytes (inline or attached!)
+    let charset_param = param_get(ct.params, "charset") ?? b""
+    if is_calendar_part(full_ct.view_of(), filename.view_of()) {
+        st.calendar_raws.push(CalendarRaw {
+            data: make_bytes(decoded_bytes.view_of()),
+            charset: make_bytes(charset_param),
+        })
+    }
+
+    // Attachment vs body classification (matches mailparser._parse_part)
+    let cid = match get_first_header(headers, "content-id") {
+        .Some(v) => make_bytes(trim_ascii_ws(unfold_header(v).view_of())),
+        .None => std.bytes.Bytes.new(),
+    }
+    let subtype = ct.subtype.view_of()
+    let is_text_plain = ct.maintype.view_of() == b"text" && subtype == b"plain"
+    let is_text_html = ct.maintype.view_of() == b"text" && subtype == b"html"
+
+    let is_inline_body = !inside_attachment
+        && disp == b"inline"
+        && (is_text_plain || is_text_html)
+
+    let is_attachment = false
+    let att_filename = make_bytes(filename.view_of())
+    if att_filename.len() > 0 {
+        is_attachment = true
+    } else if cid.len() > 0 && subtype != b"html" && subtype != b"plain" {
+        is_attachment = true
+        att_filename = cid
+    } else if subtype == b"rtf" {
+        is_attachment = true
+    } else if disp == b"attachment" {
+        is_attachment = true
+    }
+
+    if is_attachment {
+        st.attachments.push(AttachmentMeta {
+            filename: att_filename,
+            content_type: make_bytes(full_ct.view_of()),
+        })
+    }
+
+    if !is_attachment || is_inline_body {
+        if decoded_bytes.len() > 0 {
+            // mail-parser does not look at the character set of a text that is ASCII on the wire.
+            let plain = (encoding == "" || encoding == "7bit" || encoding == "8bit") && std.bytes.is_ascii(body)
+            let text = if plain { make_bytes(body) } else { decode_body_bytes(decoded_bytes.view_of(), charset_param) }
+            if text.len() > 0 {
+                if subtype == b"html" {
+                    st.text_html.push(text)
+                } else if subtype == b"plain" {
+                    let is_flowed = is_text_plain
+                        && ascii_lower_eq(param_get(ct.params, "format") ?? b"", "flowed")
+                    let delsp = is_flowed
+                        && ascii_lower_eq(param_get(ct.params, "delsp") ?? b"", "yes")
+                    st.text_plain.push(PlainPart { text, flowed: is_flowed, delsp })
+                } else {
+                    st.text_not_managed.push(text)
+                }
+            }
+        }
+    }
+}
+
+priv fn ascii_lower_eq(s: [u8], target_lower: [u8]) -> bool {
+    if s.len() != target_lower.len() { return false }
+    for i in 0..s.len() {
+        if std.text.ascii_lower(s[i]) != target_lower[i] { return false }
+    }
+    true
+}
+
+priv fn get_filename(cd: ContentDisposition, ct: ContentType) -> std.bytes.Bytes {
+    if param_get(cd.params, "filename") is .Some(v) && v.len() > 0 {
+        return make_bytes(v)
+    }
+    if param_get(ct.params, "name") is .Some(v) && v.len() > 0 {
+        return make_bytes(v)
+    }
+    std.bytes.Bytes.new()
+}
+
+priv fn join_ct(main: [u8], sub: [u8]) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(main.len() + 1 + sub.len())
+    b.push_bytes(main)
+    b.push_byte('/')
+    b.push_bytes(sub)
+    b
+}
+
+priv fn is_calendar_part(full_ct: [u8], filename: [u8]) -> bool {
+    if full_ct == b"text/calendar" || full_ct == b"application/ics" {
+        return true
+    }
+    if filename.len() == 0 { return false }
+    // Check extension against FormatToExtensions[InputFormat.CALENDAR]: ics, ical, ifb, icalendar
+    let i = filename.len()
+    while i > 0 && filename[i - 1] != '.' && filename[i - 1] != '/' && filename[i - 1] != '\\' {
+        i -= 1
+    }
+    if i == 0 || filename[i - 1] != '.' { return false }
+    let ext = ascii_lower_bytes(filename[i..filename.len()])
+    match std.text.from_utf8_slice(ext.view_of()) ?? "" {
+        "ics" | "ical" | "ifb" | "icalendar" => true,
+        _ => false,
+    }
+}
+
+/// The first token of a Content-Transfer-Encoding header in lower case, without comments.
+priv fn transfer_encoding(raw: [u8]) -> std.bytes.Bytes {
+    let from = skip_ws_and_comments(raw, 0)
+    let to = from
+    while to < raw.len() && raw[to] > ' ' && raw[to] < 0x7F && !is_tspecial(raw[to]) { to += 1 }
+    if to < raw.len() && raw[to] >= 0x80 { return std.bytes.Bytes.new() }
+    ascii_lower_bytes(raw[from..to])
+}
+
+priv fn is_tspecial(b: u8) -> bool {
+    match b {
+        '(' | ')' | '<' | '>' | '@' | ',' | ';' | ':' | '\\' | '"' | '/' | '[' | ']' | '?' | '=' => true,
+        _ => false,
+    }
+}
+
+/// Decode the first uuencoded file of a body, or return the body if there is none that is complete.
+priv fn decode_uu(body: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    let inside = false
+    let pos: u64 = 0
+    while pos < body.len() {
+        let (eol, next) = next_line_bounds(body, pos)
+        let line = body[pos..eol]
+        pos = next
+        if !inside {
+            if line.starts_with("begin ") && line.len() > 6 && line[6] >= '0' && line[6] <= '7' { inside = true }
+            continue
+        }
+        if line.len() == 0 { return make_bytes(body) }
+        if trim_ascii_ws(line) == b"end" { return out }
+        let size = ((line[0] - std.num.min(line[0], 32)) & 63).to_u64()
+        let buf: u32 = 0
+        let i: u64 = 1
+        while size > 0 {
+            for k in 0..4 {
+                let b = if i + k < line.len() { line[i + k] } else { ' ' }
+                buf = (buf << 6) | ((b - std.num.min(b, 32)) & 63).to_u32()
+            }
+            i += 4
+            for k in 0..std.num.min(size, 3) { out.push_byte(((buf >> (16 - k * 8).to_u32()) & 0xFF).to_u8()) }
+            size -= std.num.min(size, 3)
+            buf = 0
+        }
+    }
+    make_bytes(body)
+}
+
+/// The parts of a multipart body.
+pub struct Split {
+    /// Where each part starts and ends.
+    pub parts: Vec<(u64, u64)>
+    /// Whether the last delimiter is there, and what follows it.
+    pub closed: bool = false
+    pub end: u64 = 0
+}
+
+/// Whether a line is `--<boundary>` (1) or `--<boundary>--` (2) with blanks after it. Any other line is 0.
+priv fn delimiter(line: [u8], boundary: [u8]) -> u64 {
+    if line.len() < 2 + boundary.len() || line[0] != '-' || line[1] != '-' || line[2..2 + boundary.len()] != boundary { return 0 }
+    let rest = line[2 + boundary.len()..]
+    let close = rest.starts_with("--")
+    if skip_blanks(rest, if close { 2 } else { 0 }) != rest.len() { return 0 }
+    if close { 2 } else { 1 }
+}
+
+/// Where a part ends whose text goes up to a delimiter at `end`: the line break before that is not a part of it.
+priv fn before_break(body: [u8], from: u64, end: u64) -> u64 {
+    if end >= from + 2 && body[end - 2] == '\r' && body[end - 1] == '\n' { return end - 2 }
+    if end > from && (body[end - 1] == '\n' || body[end - 1] == '\r') { return end - 1 }
+    end
+}
+
+/// Parts that a broken program wrote after the last delimiter. mail-parser reads the ones that have MIME headers.
+priv fn parts_after_end(text: [u8], boundary: [u8]) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    if boundary.len() == 0 { return out }
+    let start: Option<u64> = .None
+    let pos: u64 = 0
+    while pos < text.len() {
+        let (eol, next) = next_line_bounds(text, pos)
+        let kind = delimiter(text[pos..eol], boundary)
+        if kind > 0 {
+            if start is .Some(from) && mime_body_start(text[from..pos]) is .Some(at) {
+                out.push((from, std.num.max(from + at, before_break(text, from + at, pos))))
+            }
+            if kind == 2 && out.len() > 0 { break }
+            start = if kind == 2 { .None } else { .Some(next) }
+        }
+        pos = next
+    }
+    out
+}
+
+/// Where the body starts after a block of headers, if one of them describes a MIME part.
+priv fn mime_body_start(s: [u8]) -> Option<u64> {
+    let pos: u64 = 0
+    let mime = false
+    let field = false
+    while pos < s.len() {
+        let (eol, next) = next_line_bounds(s, pos)
+        if eol == pos { return if mime { .Some(next) } else { .None } }
+        if (s[pos] == ' ' || s[pos] == '\t') && field {
+            pos = next
+            continue
+        }
+        let colon = pos
+        while colon < eol && s[colon] > ' ' && s[colon] < 0x7F && s[colon] != ':' { colon += 1 }
+        if colon == pos || colon >= eol || s[colon] != ':' { return .None }
+        field = true
+        match std.text.from_utf8_slice(ascii_lower_bytes(s[pos..colon]).view_of()) ?? "" {
+            "content-type" | "content-disposition" | "content-transfer-encoding" | "content-id" | "content-description" => mime = true,
+            _ => {},
+        }
+        pos = next
+    }
+    .None
+}
+
+/// Split a multipart body on `--<boundary>` and `--<boundary>--`. Strips the single CRLF/LF/CR immediately preceding each
+/// boundary delimiter (RFC 2046 section 5.1.1).
+pub fn split_multipart(body: [u8], boundary: [u8]) -> Split {
+    let out = Split { parts: [] }
+    let pos: u64 = 0
+    let from: Option<u64> = .None
+    while pos < body.len() {
+        let (eol, next) = next_line_bounds(body, pos)
+        let kind = delimiter(body[pos..eol], boundary)
+        if kind > 0 {
+            if from is .Some(at) && at < pos { out.parts.push((at, before_break(body, at, pos))) }
+            if kind == 2 {
+                out.closed = true
+                out.end = next
+                return out
+            }
+            from = .Some(next)
+        }
+        pos = next
+    }
+    if from is .Some(at) { out.parts.push((at, body.len())) }
+    out
+}

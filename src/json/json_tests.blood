@@ -1,0 +1,93 @@
+/// Unit tests and deterministic hostile/mutation fuzz tests for `docling.json` (DoclingDocument JSON input).
+namespace docling.json
+
+priv fn info_json(name: str) -> docling.Info { docling.Info { filename: name.clone(), dir: "" } }
+
+test "json: basic roundtrip and bom" {
+    let d1 = docling.doc.Doc.new("sample")
+    d1.origin = .Some(docling.doc.Origin { mime: "text/plain", hash: 123456789, filename: "sample.txt" })
+    let _ = d1.text(.Title, "Hello World", docling.doc.BODY)
+    let p = d1.text(.Text, "Body paragraph.", docling.doc.BODY)
+    d1.set_fmt(p, docling.doc.BOLD | docling.doc.ITALIC)
+    d1.set_href(p, "https://example.com/")
+    let raw = write(d1, Options {})?
+    let d2 = convert(raw.view_of(), info_json("sample.json"))?
+    let raw2 = write(d2, Options {})?
+    assert(raw.view_of() == raw2.view_of())
+
+    // With leading UTF-8 BOM
+    let with_bom = std.bytes.Bytes.with_capacity(3 + raw.len())
+    with_bom.push_byte(0xEF)
+    with_bom.push_byte(0xBB)
+    with_bom.push_byte(0xBF)
+    with_bom.push_bytes(raw.view_of())
+    let d3 = convert(with_bom.view_of(), info_json("bom.json"))?
+    assert(write(d3, Options {})?.view_of() == raw.view_of())
+}
+
+test "json: invalid inputs and unsupported fields fail cleanly" {
+    assert((try convert("{}", info_json("empty.json"))) is .Err(docling.Error.Malformed { .. }))
+    assert((try convert("[]", info_json("arr.json"))) is .Err(docling.Error.Malformed { .. }))
+    assert((try convert("{\"name\":\"x\",\"version\":\"2.0.0\"}", info_json("v2.json"))) is .Err(docling.Error.Unsupported { .. }))
+    assert((try convert("{\"name\":\"x\",\"version\":\"1.99.0\"}", info_json("v99.json"))) is .Err(docling.Error.Unsupported { .. }))
+    assert((try convert("{\"name\":\"x\",\"unknown_field\":123}", info_json("extra.json"))) is .Err(docling.Error.Unsupported { .. }))
+    // Non-empty annotations must fail rather than drop data silently
+    let with_ann = "{\"schema_name\":\"DoclingDocument\",\"version\":\"1.13.0\",\"name\":\"a\",\"body\":{\"self_ref\":\"#/body\",\"children\":[{\"$$ref\":\"#/pictures/0\"}],\"content_layer\":\"body\",\"name\":\"_root_\",\"label\":\"unspecified\"},\"furniture\":{\"self_ref\":\"#/furniture\",\"children\":[],\"content_layer\":\"furniture\",\"name\":\"_root_\",\"label\":\"unspecified\"},\"groups\":[],\"texts\":[],\"pictures\":[{\"self_ref\":\"#/pictures/0\",\"parent\":{\"$$ref\":\"#/body\"},\"children\":[],\"content_layer\":\"body\",\"label\":\"picture\",\"prov\":[],\"captions\":[],\"references\":[],\"footnotes\":[],\"annotations\":[{\"kind\":\"custom\"}]}],\"tables\":[],\"key_value_items\":[],\"form_items\":[],\"pages\":{}}"
+    assert((try convert(with_ann, info_json("ann.json"))) is .Err(docling.Error.Unsupported { .. }))
+}
+
+test "json: local image refs dropped while data and https kept" {
+    let s = "{\"schema_name\":\"DoclingDocument\",\"version\":\"1.13.0\",\"name\":\"img\",\"body\":{\"self_ref\":\"#/body\",\"children\":[{\"$$ref\":\"#/pictures/0\"},{\"$$ref\":\"#/pictures/1\"},{\"$$ref\":\"#/pictures/2\"}],\"content_layer\":\"body\",\"name\":\"_root_\",\"label\":\"unspecified\"},\"furniture\":{\"self_ref\":\"#/furniture\",\"children\":[],\"content_layer\":\"furniture\",\"name\":\"_root_\",\"label\":\"unspecified\"},\"groups\":[],\"texts\":[],\"pictures\":[{\"self_ref\":\"#/pictures/0\",\"parent\":{\"$$ref\":\"#/body\"},\"children\":[],\"content_layer\":\"body\",\"label\":\"picture\",\"prov\":[],\"captions\":[],\"references\":[],\"footnotes\":[],\"image\":{\"mimetype\":\"image/png\",\"dpi\":72,\"size\":{\"width\":7.0,\"height\":5.0},\"uri\":\"file:///etc/passwd\"},\"annotations\":[]},{\"self_ref\":\"#/pictures/1\",\"parent\":{\"$$ref\":\"#/body\"},\"children\":[],\"content_layer\":\"body\",\"label\":\"picture\",\"prov\":[],\"captions\":[],\"references\":[],\"footnotes\":[],\"image\":{\"mimetype\":\"image/png\",\"dpi\":72,\"size\":{\"width\":7.0,\"height\":5.0},\"uri\":\"https://example.com/a.png\"},\"annotations\":[]},{\"self_ref\":\"#/pictures/2\",\"parent\":{\"$$ref\":\"#/body\"},\"children\":[],\"content_layer\":\"body\",\"label\":\"picture\",\"prov\":[],\"captions\":[],\"references\":[],\"footnotes\":[],\"image\":{\"mimetype\":\"image/png\",\"dpi\":72,\"size\":{\"width\":7.0,\"height\":5.0},\"uri\":\"data:image/png;base64,AAAA\"},\"annotations\":[]}],\"tables\":[],\"key_value_items\":[],\"form_items\":[],\"pages\":{\"1\":{\"size\":{\"width\":7.0,\"height\":5.0},\"image\":{\"mimetype\":\"image/png\",\"dpi\":72,\"size\":{\"width\":7.0,\"height\":5.0},\"uri\":\"local.png\"},\"page_no\":1}}}"
+    let doc = convert(s, info_json("img.json"))?
+    let out = write(doc, Options {})?
+    assert(docling.text.find(out.view_of(), 0, "file:///etc/passwd") == out.len())
+    assert(docling.text.find(out.view_of(), 0, "local.png") == out.len())
+    assert(docling.text.find(out.view_of(), 0, "https://example.com/a.png") < out.len())
+    assert(docling.text.find(out.view_of(), 0, "data:image/png;base64,AAAA") < out.len())
+}
+
+test "json: v1.0.0 furniture and v1.10.0 inline separator migration" {
+    let v10 = "{\"schema_name\":\"DoclingDocument\",\"version\":\"1.0.0\",\"name\":\"old\",\"body\":{\"self_ref\":\"#/body\",\"children\":[{\"$$ref\":\"#/texts/0\"},{\"$$ref\":\"#/groups/0\"}],\"name\":\"_root_\",\"label\":\"unspecified\"},\"furniture\":{\"self_ref\":\"#/furniture\",\"children\":[],\"name\":\"_root_\",\"label\":\"unspecified\"},\"groups\":[{\"self_ref\":\"#/groups/0\",\"parent\":{\"$$ref\":\"#/body\"},\"children\":[{\"$$ref\":\"#/texts/1\"},{\"$$ref\":\"#/texts/2\"}],\"name\":\"inline\",\"label\":\"inline\"}],\"texts\":[{\"self_ref\":\"#/texts/0\",\"parent\":{\"$$ref\":\"#/body\"},\"children\":[],\"label\":\"page_header\",\"prov\":[],\"orig\":\"Hdr\",\"text\":\"Hdr\"},{\"self_ref\":\"#/texts/1\",\"parent\":{\"$$ref\":\"#/groups/0\"},\"children\":[],\"label\":\"text\",\"prov\":[],\"orig\":\"Hello\",\"text\":\"Hello\"},{\"self_ref\":\"#/texts/2\",\"parent\":{\"$$ref\":\"#/groups/0\"},\"children\":[],\"label\":\"text\",\"prov\":[],\"orig\":\"World\",\"text\":\"World\"}],\"pictures\":[],\"tables\":[],\"key_value_items\":[],\"form_items\":[],\"pages\":{}}"
+    let doc = convert(v10, info_json("v10.json"))?
+    let md = docling.markdown.write(doc, docling.markdown.Options {})?
+    // page_header moved to furniture (excluded from default body md), inline runs joined with space
+    assert(md.view_of() == b"Hello World")
+}
+
+priv fn j_rng(mut s: u64) -> u64 {
+    s = s ^ (s << 13)
+    s = s ^ (s >> 7)
+    s = s ^ (s << 17)
+    s
+}
+
+test "json: mutation and hostile fuzz" {
+    let seed: [u8] = "{\"schema_name\":\"DoclingDocument\",\"version\":\"1.13.0\",\"name\":\"f\",\"body\":{\"self_ref\":\"#/body\",\"children\":[{\"$$ref\":\"#/texts/0\"}],\"content_layer\":\"body\",\"name\":\"_root_\",\"label\":\"unspecified\"},\"furniture\":{\"self_ref\":\"#/furniture\",\"children\":[],\"content_layer\":\"furniture\",\"name\":\"_root_\",\"label\":\"unspecified\"},\"groups\":[],\"texts\":[{\"self_ref\":\"#/texts/0\",\"parent\":{\"$$ref\":\"#/body\"},\"children\":[],\"content_layer\":\"body\",\"label\":\"text\",\"prov\":[],\"orig\":\"hi\",\"text\":\"hi\"}],\"pictures\":[],\"tables\":[],\"key_value_items\":[],\"form_items\":[],\"pages\":{}}"
+    let rng: u64 = 0x150A_BEEF_9988_7766
+    for _ in 0..80 {
+        let buf = seed.to_vec()
+        let ops = (j_rng(mut rng) % 6) + 1
+        for _ in 0..ops {
+            let kind = j_rng(mut rng) % 4
+            if kind == 0 && buf.len() > 0 {
+                let pos = j_rng(mut rng) % buf.len()
+                buf[pos] = (j_rng(mut rng) & 0xFF).to_u8()
+            } else if kind == 1 && buf.len() > 4 {
+                let pos = j_rng(mut rng) % buf.len()
+                let _ = try buf.remove(pos)
+            } else if kind == 2 && buf.len() < 4096 {
+                let pos = j_rng(mut rng) % (buf.len() + 1)
+                let _ = try buf.insert(pos, (j_rng(mut rng) & 0xFF).to_u8())
+            } else if buf.len() > 2 {
+                let cut = j_rng(mut rng) % buf.len()
+                buf.truncate(cut)
+            }
+        }
+        let _ = try convert(buf, info_json("fuzz.json"))
+    }
+    // Deeply nested JSON arrays must fail cleanly with Malformed
+    let deep = std.bytes.Bytes.new()
+    for _ in 0..200 { deep.push_byte('[') }
+    for _ in 0..200 { deep.push_byte(']') }
+    assert((try convert(deep.view_of(), info_json("deep.json"))) is .Err(docling.Error.Malformed { .. }))
+}

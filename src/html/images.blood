@@ -1,0 +1,106 @@
+/// The pictures of a web page. They are files of their own, so they are only read when a caller asks for
+/// them, and only from the folder of the page. Pictures on other computers are never loaded.
+namespace docling.html
+
+/// The largest picture inside a `data:` address.
+priv const MAX_DATA: u64 = 20 * 1024 * 1024
+/// The most bytes that the pictures of a page may have together.
+priv const MAX_IMAGES: u64 = 1024 * 1024 * 1024
+
+/// Convert an HTML file with its pictures, those beside it and those inside `data:` addresses. This is
+/// upstream with `fetch_images` and `enable_local_fetch`. A picture that cannot be read stays without
+/// an image.
+pub fn convert_with_images(data: [u8], info: docling.Info) -> docling.doc.Doc needs { std.sys.Fs } fails { docling.Error } {
+    let doc = read(data, info, Options { sources: true })?
+    let folder = std.sys.Fs.resolve(if info.dir == "" { "." } else { info.dir }) catch { std.sys.IoError { .. } => "" }
+    let known = std.SecureMap.with_key<str, u32>(map_key(data))
+    let loaded = Vec.filled<u32>(doc.images.len(), NONE)
+    let total: u64 = 0
+    for i in 0..doc.images.len() {
+        let src = doc.get(doc.images[i].uri).to_vec()
+        let path = ""
+        if folder != "" && !is_data(src) {
+            path = find_file(folder, src) ?? continue
+            if (try known.get(path)) is .Ok(at) {
+                loaded[i] = at
+                continue
+            }
+        }
+        let bytes = if path == "" { from_data(src) ?? continue } else { read_file(path, MAX_IMAGES - total) ?? continue }
+        total += bytes.len()
+        if total > MAX_IMAGES { break }
+        let (w, h) = docling.image.size(bytes) ?? continue
+        // The size alone does not tell whether the pixels can be read.
+        if !docling.image.readable(bytes) { continue }
+        let density = docling.image.density(bytes)
+        doc.images[i].dpi = if density >= 1.0 && density < 1e9 { density.to_u32() } else { docling.image.DPI }
+        doc.images[i].width = w.to_f64()
+        doc.images[i].height = h.to_f64()
+        doc.images[i].blob = doc.blobs.len().to_u32()
+        doc.images[i].uri = docling.doc.NO_SPAN
+        doc.blobs.push(move bytes)
+        loaded[i] = i.to_u32()
+        if path != "" { let _ = known.put(path, i.to_u32()) }
+    }
+    for k in 0..doc.nodes.len() {
+        let at = doc.nodes[k].image
+        if at != NONE { doc.nodes[k].image = loaded[at.to_u64()] }
+    }
+    doc.set_hash(docling.hash_of(data))
+    doc
+}
+
+/// Note the address of a picture, for `convert_with_images`.
+priv fn note_source(mut c: Conv, picture: u32, src: [u8]) {
+    if src.len() == 0 { return }
+    let (mime, uri) = (c.doc.put("image/png"), c.doc.put(docling.text.strip(src)))
+    c.doc.nodes[picture.to_u64()].image = c.doc.images.len().to_u32()
+    c.doc.images.push(docling.doc.Image { mime, dpi: 0, width: 0.0, height: 0.0, uri })
+}
+
+/// Whether an address starts with a word in small letters, in any case.
+priv fn starts(src: [u8], word: str) -> bool {
+    src.len() >= word.len() && std.bytes.eq_ignore_ascii_case(src, 0, word.len(), word)
+}
+
+priv fn is_data(src: [u8]) -> bool { starts(src, "data:") }
+
+/// The picture inside a `data:image/...;base64,` address.
+priv fn from_data(src: [u8]) -> Option<Vec<u8>> {
+    if !starts(src, "data:image/") { return .None }
+    let at = src.len()
+    while at >= 8 && !starts(src[at - 8..], ";base64,") { at -= 1 }
+    if at < 8 || src.len() - at > MAX_DATA / 3 * 4 { return .None }
+    // Python refuses text whose padding is missing.
+    let count: u64 = 0
+    for b in src[at..] { if !docling.text.is_space(b.to_u32()) { count += 1 } }
+    if count % 4 != 0 { return .None }
+    docling.odf.decode_base64(src[at..])
+}
+
+/// The real path of a picture in the folder of the page or below it. An address of another kind, an
+/// absolute path and a path or a link that leads out of the folder give `None`.
+priv fn find_file(folder: str, src: [u8]) -> Option<str> needs { std.sys.Fs } {
+    let s = src
+    if starts(s, "file://") { s = s[7..] }
+    if s.len() == 0 || s[0] == '/' || s[0] == '\\' || s[0] == '#' { return .None }
+    let end: u64 = 0
+    while end < s.len() && s[end] != '?' && s[end] != '#' {
+        if s[end] == ':' { return .None }
+        end += 1
+    }
+    let name = docling.epub.unquote(s[..end])
+    if name.len() == 0 || name[0] == '/' || name[0] == '\\' { return .None }
+    let text = str.from_utf8(name) ?? return .None
+    let path = std.sys.Fs.resolve("$folder/$text") catch { std.sys.IoError { .. } => return .None }
+    let inside = path.starts_with(folder) && (folder.ends_with("/") || (path.len() > folder.len() && path.byte(folder.len()) == '/'))
+    if inside { .Some(path) } else { .None }
+}
+
+/// A regular file of at most `max` bytes.
+priv fn read_file(path: str, max: u64) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    let about = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => return .None }
+    if about.kind != std.sys.FileKind.File || about.len > max { return .None }
+    let bytes = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => return .None }
+    .Some(bytes)
+}

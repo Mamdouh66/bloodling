@@ -1,0 +1,217 @@
+/// One pass over the repaired tree that notes what the converter asks about nodes again and again:
+/// their classes, whether they show, what is below them, and the link and formatting around them.
+namespace docling.html
+
+// About the element itself.
+priv const N_INVISIBLE: u32 = 0x8
+priv const N_CHECK_INPUT: u32 = 0x10
+priv const N_CUSTOM: u32 = 0x20
+/// A class of `_CHECKBOX_CONTAINER_CLASSES`.
+priv const N_CHECK_BOX: u32 = 0x40
+priv const N_CHECK_LABEL: u32 = 0x80
+priv const N_FORM: u32 = 0x100
+priv const N_INFO: u32 = 0x200
+priv const N_ROW_SECTION: u32 = 0x400
+/// The id is `keyN`, `keyN_marker` or `keyN_valueM`.
+priv const N_SEMANTIC: u32 = 0x800
+/// A child is a checkbox or radio button.
+priv const N_CHECK_CHILD: u32 = 0x1000
+// About the elements below it.
+priv const S_TAG: u32 = 0x1_0000
+priv const S_BLOCK: u32 = 0x2_0000
+priv const S_INPUT: u32 = 0x4_0000
+priv const S_IMG: u32 = 0x8_0000
+priv const S_CUSTOM: u32 = 0x10_0000
+priv const S_SEMANTIC: u32 = 0x20_0000
+priv const S_BELOW: u32 = 0x3F_0000
+/// What makes the walk go into an element instead of reading its text in one go.
+priv const S_ITEMS: u32 = 0x16_0000
+/// Both kinds of checkboxes.
+priv const N_CHECK_ANY: u32 = 0x30
+
+// Formatting around a node, with the values of `docling.doc` and one more bit.
+priv const FA_CODE: u8 = 0x40
+
+/// Deeper trees are refused. Upstream runs into Python's recursion limit long before.
+priv const MAX_TREE: u32 = 1000
+
+/// Fill in `Node.bits`, `link` and `above`. Fail if the tree is too deep to walk.
+priv fn annotate(mut d: Dom) fails { docling.Error } {
+    let scratch = std.bytes.Bytes.new()
+    let depth: u32 = 0
+    let id: u32 = 0
+    d.nodes[0].bits = 0
+    while true {
+        let first = d.nodes[id.to_u64()].first
+        if first != NONE {
+            depth += 1
+            if depth > MAX_TREE { fail docling.Error.TooLarge { what: "HTML elements nested too deep" } }
+            id = first
+        } else {
+            while true {
+                if id == 0 { return }
+                let n = d.nodes[id.to_u64()]
+                let next = n.next
+                let parent = n.parent
+                if n.kind == K_TAG {
+                    let up = to_parent(n.bits, n.tag)
+                    d.nodes[parent.to_u64()].bits = d.nodes[parent.to_u64()].bits | up
+                }
+                if next != NONE { id = next; break }
+                id = parent
+                depth -= 1
+            }
+        }
+        enter(mut d, id, mut scratch)
+    }
+}
+
+/// What an element with these bits means for its parent.
+@inline
+priv fn to_parent(bits: u32, tag: u8) -> u32 {
+    let up = (bits & S_BELOW) | S_TAG
+    if (TAG_FLAGS[tag.to_u64()] & F_BLOCK) != 0 { up = up | S_BLOCK }
+    if tag == T_INPUT { up = up | S_INPUT }
+    if tag == T_IMG { up = up | S_IMG }
+    if (bits & N_CUSTOM) != 0 { up = up | S_CUSTOM }
+    if (bits & N_SEMANTIC) != 0 { up = up | S_SEMANTIC }
+    if (bits & N_CHECK_ANY) != 0 { up = up | N_CHECK_CHILD }
+    up
+}
+
+priv fn enter(mut d: Dom, id: u32, mut scratch: std.bytes.Bytes) {
+    let i = id.to_u64()
+    let parent = d.nodes[i].parent
+    let p = d.nodes[parent.to_u64()]
+    let above = p.above
+    let link = p.link
+    if p.kind == K_TAG {
+        above = above | format_bit(p.tag)
+        if p.tag == T_A && attr_text(d, parent, A_HREF).len() > 0 { link = parent }
+    }
+    d.nodes[i].above = above
+    d.nodes[i].link = link
+    if d.nodes[i].kind != K_TAG { return }
+    let bits: u32 = 0
+    if d.nodes[i].seen != 0 {
+        bits = class_bits(attr_text(d, id, A_CLASS))
+        if has_attr(d, id, A_ARIA_HIDDEN) && attr_is_yes(d, id, A_ARIA_HIDDEN, false) { bits = bits | N_INVISIBLE }
+        if has_attr(d, id, A_STYLE) && hides(attr_text(d, id, A_STYLE), mut scratch) { bits = bits | N_INVISIBLE }
+        if has_attr(d, id, A_ID) && !(classify(attr_text(d, id, A_ID)).kind is .None) { bits = bits | N_SEMANTIC }
+        if d.nodes[i].tag == T_INPUT {
+            let t = docling.text.strip(attr_text(d, id, A_TYPE))
+            if t.eq_ignore_ascii_case(0, t.len(), "checkbox") || t.eq_ignore_ascii_case(0, t.len(), "radio") {
+                bits = bits | N_CHECK_INPUT
+            }
+        }
+    }
+    d.nodes[i].bits = bits
+}
+
+/// The bit of `Node.above` for a formatting tag.
+@inline
+priv fn format_bit(tag: u8) -> u8 {
+    if (TAG_FLAGS[tag.to_u64()] & F_FORMAT) == 0 { return 0 }
+    match tag {
+        T_B | T_STRONG => docling.doc.BOLD,
+        T_I | T_EM | T_VAR => docling.doc.ITALIC,
+        T_S | T_DEL => docling.doc.STRIKE,
+        T_U | T_INS => docling.doc.UNDERLINE,
+        T_SUB => docling.doc.SUB,
+        T_SUP => docling.doc.SUPER,
+        _ => FA_CODE,
+    }
+}
+
+/// `starts_with` that takes ASCII letters in either case.
+priv fn starts_with_any_case(s: [u8], start: str) -> bool {
+    s.len() >= start.len() && s.eq_ignore_ascii_case(0, start.len(), start)
+}
+
+/// Walk the words of a class attribute.
+priv fn next_word(s: [u8], mut at: u64) -> [u8] {
+    while at < s.len() && docling.text.space_len(s, at) > 0 { at += docling.text.space_len(s, at) }
+    let from = at
+    while at < s.len() && docling.text.space_len(s, at) == 0 { at += 1 }
+    s[from..at]
+}
+
+priv fn class_bits(classes: [u8]) -> u32 {
+    let bits: u32 = 0
+    let at: u64 = 0
+    while true {
+        let w = next_word(classes, mut at)
+        if w.len() == 0 { return bits }
+        bits = bits | match w.len() {
+            6 => if w.eq("option") { N_CHECK_BOX } else { 0 },
+            8 => if w.eq("checkbox") { N_CUSTOM } else { 0 },
+            9 => if w.eq("info-text") { N_INFO } else { 0 },
+            11 => if w.eq("form_region") { N_FORM } else if w.eq_ignore_ascii_case(0, 11, "row_section") { N_ROW_SECTION } else { 0 },
+            12 => if w.eq("checkbox-box") { N_CUSTOM } else { 0 },
+            13 => if w.eq("checkbox-item") { N_CHECK_BOX } else { 0 },
+            14 => if w.eq("checkbox-input") { N_CUSTOM } else if w.eq("checkbox-label") { N_CHECK_LABEL } else { 0 },
+            15 => if w.eq("checkbox-option") { N_CHECK_BOX } else { 0 },
+            18 => if w.eq("checkbox-container") { N_CHECK_BOX } else { 0 },
+            _ => 0,
+        }
+    }
+    bits
+}
+
+/// Whether an inline style hides the element (`_has_inline_hidden_style`).
+priv fn hides(style: [u8], mut scratch: std.bytes.Bytes) -> bool {
+    scratch.clear()
+    let i: u64 = 0
+    while i < style.len() {
+        let k = docling.text.space_len(style, i)
+        if k > 0 { i += k; continue }
+        scratch.push_byte(lower(style[i]))
+        i += 1
+    }
+    let s = scratch.view_of()
+    let n = s.len()
+    if s.find(0, n, "display:none") < n || s.find(0, n, "visibility:hidden") < n
+        || s.find(0, n, "visibility:collapse") < n
+    {
+        return true
+    }
+    let at = s.find(0, n, "opacity:0")
+    while at < n {
+        if at + 9 == n || s[at + 9] == ';' { return true }
+        at = s.find(at + 9, n, "opacity:0")
+    }
+    false
+}
+
+/// What an id says about a form.
+@derive(Copy, Eq)
+priv enum FormId {
+    None
+    Key
+    Marker
+    Value
+}
+
+/// The parts of a form id: `key` + key + `_marker`, or `key` + key + `_value` + value.
+@derive(Copy)
+priv struct FormName {
+    priv kind: FormId
+    /// Where the key ends; it starts at 3.
+    priv key_end: u64 = 0
+}
+
+priv fn classify(whole: [u8]) -> FormName {
+    let id = whole
+    // `$` in upstream's patterns matches before a last newline, too.
+    if id.len() > 0 && id[id.len() - 1] == '\n' { id = id[0..id.len() - 1] }
+    if !id.starts_with("key") { return FormName { kind: .None } }
+    let at: u64 = 3
+    while at < id.len() && std.text.is_ascii_alnum(id[at]) { at += 1 }
+    if at == 3 { return FormName { kind: .None } }
+    if at == id.len() { return FormName { kind: .Key, key_end: at } }
+    let rest = id[at..]
+    if rest.eq("_marker") { return FormName { kind: .Marker, key_end: at } }
+    if !rest.starts_with("_value") || rest.len() == 6 { return FormName { kind: .None } }
+    for c in rest[6..] { if !std.text.is_ascii_alnum(c) { return FormName { kind: .None } } }
+    FormName { kind: .Value, key_end: at }
+}

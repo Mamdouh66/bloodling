@@ -1,0 +1,198 @@
+/// Outlook messages. The file is made here by hand; the results are Docling's.
+namespace docling.email
+
+/// A file or a storage of a compound file. `parent` is an index into the list.
+priv struct Part {
+    name: str
+    parent: u32
+    kind: u8
+    data: std.bytes.Bytes
+}
+
+priv fn put16(mut b: std.bytes.Bytes, v: u32) {
+    b.push_byte((v & 0xFF).to_u8())
+    b.push_byte(((v >> 8) & 0xFF).to_u8())
+}
+
+priv fn put32(mut b: std.bytes.Bytes, v: u32) {
+    put16(mut b, v & 0xFFFF)
+    put16(mut b, v >> 16)
+}
+
+priv fn pad(mut b: std.bytes.Bytes, step: u64, with: u8) { while b.len() % step != 0 { b.push_byte(with) } }
+
+/// Latin-1 as UTF-16.
+priv fn wide(s: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    for b in s { put16(mut out, b.to_u32()) }
+    out
+}
+
+/// A property with a stream of its own.
+priv fn add_text(mut parts: Vec<Part>, mut props: std.bytes.Bytes, parent: u32, id: u32, s: [u8]) {
+    let name = std.bytes.Bytes.new()
+    name.push_str("__substg1.0_")
+    name.push_hex(id.to_u64(), 4, .Upper)
+    name.push_str("001F")
+    let data = wide(s)
+    add_number(mut props, id, 0x1F, data.len())
+    parts.push(Part { name: name.to_str() ?? "", parent, kind: 2, data })
+}
+
+priv fn add_number(mut props: std.bytes.Bytes, id: u32, kind: u32, value: u64) {
+    put16(mut props, kind)
+    put16(mut props, id)
+    put32(mut props, 6)
+    put32(mut props, (value & 0xFFFF_FFFF).to_u32())
+    put32(mut props, (value >> 32).to_u32())
+}
+
+priv fn zeros(n: u64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    for _ in 0..n { out.push_byte(0) }
+    out
+}
+
+/// Header, one sector for the FAT, then the directory, the small FAT and the small streams.
+priv fn compound(parts: [Part]) -> std.bytes.Bytes {
+    let small = std.bytes.Bytes.new()
+    let chains = std.bytes.Bytes.new()
+    let starts: Vec<u32> = []
+    for p in parts {
+        if p.data.len() == 0 {
+            starts.push(END)
+            continue
+        }
+        starts.push((small.len() / 64).to_u32())
+        small.push_bytes(p.data.view_of())
+        pad(mut small, 64, 0)
+        while chains.len() / 4 + 1 < small.len() / 64 { put32(mut chains, (chains.len() / 4 + 1).to_u32()) }
+        put32(mut chains, END)
+    }
+    let used = small.len()
+    pad(mut small, 512, 0)
+    pad(mut chains, 512, 0xFF)
+    let directory = std.bytes.Bytes.new()
+    let sizes: [u64; 3] = [(parts.len() * 128 + 511) / 512, chains.len() / 512, small.len() / 512]
+    let at: [u32; 3] = [1, 1 + sizes[0].to_u32(), 1 + (sizes[0] + sizes[1]).to_u32()]
+    for i in 0..parts.len() {
+        let name = wide(parts[i].name)
+        directory.push_bytes(name.view_of())
+        directory.push_bytes(zeros(64 - name.len()).view_of())
+        put16(mut directory, name.len().to_u32() + 2)
+        directory.push_byte(parts[i].kind)
+        directory.push_byte(1)
+        put32(mut directory, NO_ENTRY)
+        // The entries of a storage are a list: each has the next one to its right.
+        let right = NO_ENTRY
+        let child = NO_ENTRY
+        for k in 1..parts.len() {
+            if k > i && i > 0 && parts[k].parent == parts[i].parent && right == NO_ENTRY { right = k.to_u32() }
+            if parts[k].parent.to_u64() == i && child == NO_ENTRY { child = k.to_u32() }
+        }
+        put32(mut directory, right)
+        put32(mut directory, child)
+        directory.push_bytes(zeros(36).view_of())
+        put32(mut directory, if i == 0 { at[2] } else { starts[i] })
+        put32(mut directory, if i == 0 { used.to_u32() } else { parts[i].data.len().to_u32() })
+        put32(mut directory, 0)
+    }
+    pad(mut directory, 512, 0)
+
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(b"\xD0\xCF\x11\xE0\xA1\xB1\x1A\xE1")
+    out.push_bytes(zeros(16).view_of())
+    for v in [0x3Eu32, 3, 0xFFFE, 9, 6, 0, 0, 0] { put16(mut out, v) }
+    for v in [0u32, 1, at[0], 0, 4096, at[1], sizes[1].to_u32(), END, 0, 0] { put32(mut out, v) }
+    pad(mut out, 512, 0xFF)
+    let fat = std.bytes.Bytes.new()
+    put32(mut fat, 0xFFFF_FFFD)
+    for n in sizes {
+        for k in 0..n {
+            let next = (fat.len() / 4 + 1).to_u32()
+            put32(mut fat, if k + 1 == n { END } else { next })
+        }
+    }
+    pad(mut fat, 512, 0xFF)
+    out.push_bytes(fat.view_of())
+    out.push_bytes(directory.view_of())
+    out.push_bytes(chains.view_of())
+    out.push_bytes(small.view_of())
+    out
+}
+
+priv fn person(mut parts: Vec<Part>, name: str, address: str, kind: u64) {
+    let id = parts.len().to_u32()
+    parts.push(Part { name: "__recip_version1.0_#0000000$id", parent: 0, kind: 1, data: std.bytes.Bytes.new() })
+    let props = zeros(8)
+    add_text(mut parts, mut props, id, 0x3001, name)
+    add_text(mut parts, mut props, id, 0x39FE, address)
+    add_number(mut props, 0x0C15, 3, kind)
+    parts.push(Part { name: "__properties_version1.0", parent: id, kind: 2, data: props })
+}
+
+priv fn message() -> std.bytes.Bytes {
+    let parts: Vec<Part> = [Part { name: "Root Entry", parent: NO_ENTRY, kind: 5, data: std.bytes.Bytes.new() }]
+    let props = zeros(32)
+    add_text(mut parts, mut props, 0, 0x37, b"Plan f\xFCr M\xE4rz")
+    add_text(mut parts, mut props, 0, 0x1000, "Hello\r\nworld\r\n\r\nSecond")
+    add_text(mut parts, mut props, 0, 0x0C1A, "Ann, Example")
+    add_text(mut parts, mut props, 0, 0x5D01, "ann@example.org")
+    add_number(mut props, 0x39, 0x40, 133_444_736_000_000_000)
+    person(mut parts, "Bob", "bob@example.org", 1)
+    person(mut parts, "Cy (x)", "cy@example.org", 2)
+    parts.push(Part { name: "__properties_version1.0", parent: 0, kind: 2, data: props })
+    compound(parts)
+}
+
+test "an Outlook message" {
+    let out = shown(message().view_of())?
+    assert out.view_of() == b"title|Plan f\xC3\xBCr M\xC3\xA4rz\ntext|From: \"Ann, Example\" <ann@example.org>\ntext|To: Bob <bob@example.org>\ntext|Cc: \"Cy (x)\" <cy@example.org>\ntext|Date: 2023-11-14T22:13:20+00:00\ntext|Hello\nworld\ntext|Second"
+}
+
+test "damaged Outlook messages end with a document or an error" {
+    let good = message()
+    let n = good.len()
+    let cut: u64 = 0
+    while cut < n {
+        let _ = try shown(good.view_range(0, cut))
+        cut += 61
+    }
+    // Every number of the header, the FAT, the directory and the small FAT, with values that make loops or huge sizes.
+    let at: u64 = 24
+    while at + 4 <= n {
+        if at < 80 || at >= 512 {
+            for v in [0u32, 1, 2, 0x7FFF_FFFF, 0xFFFF_FFFE, 0xFFFF_FFFF] {
+                let bad = std.bytes.Bytes.new()
+                bad.push_bytes(good.view_range(0, at))
+                put32(mut bad, v)
+                bad.push_bytes(good.view_range(at + 4, n))
+                let _ = try shown(bad.view_of())
+            }
+        }
+        at += 4
+    }
+}
+
+test "a stream with a broken chain gives the text that can be read, as in Docling" {
+    let parts: Vec<Part> = [Part { name: "Root Entry", parent: NO_ENTRY, kind: 5, data: std.bytes.Bytes.new() }]
+    let props = zeros(32)
+    // Three small sectors: 32 characters each, the last one with 8.
+    add_text(mut parts, mut props, 0, 0x1000, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaabbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbcccccccc")
+    parts.push(Part { name: "__properties_version1.0", parent: 0, kind: 2, data: props })
+    let good = compound(parts)
+    let chains = 1024 + 512 * le32(good.view_of(), 60).to_u64() - 512
+    // The second sector is followed by: the end, a number outside the table, and the first sector.
+    let results: [(u32, [u8]); 3] = [
+        (END, b"text|aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaabbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"),
+        (0x7FFFFF, b"text|aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaabbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"),
+        (0, b"text|aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaabbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbaaaaaaaa"),
+    ]
+    for (next, wanted) in results {
+        let bad = std.bytes.Bytes.new()
+        bad.push_bytes(good.view_range(0, chains + 4))
+        put32(mut bad, next)
+        bad.push_bytes(good.view_range(chains + 8, good.len()))
+        assert shown(bad.view_of())?.view_of() == wanted
+    }
+}

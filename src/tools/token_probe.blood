@@ -1,0 +1,28 @@
+/// Print a token count per length-prefixed UTF-8 record. See tests/compat/tokenizer.py.
+namespace docling.tools.token_probe
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() != 2 { return 2 }
+        let model = std.sys.Fs.read(args[0]) catch { std.sys.IoError { .. } => { return 3 } }
+        let t = docling.chunk.tokenizer(model, args[0].ends_with(".txt"), "", "", 512) catch {
+            e => { std.sys.Stdio.eprintln(docling.cli.message(e)); return 4 }
+        }
+        let input = std.sys.Fs.read(args[1]) catch { std.sys.IoError { .. } => { return 5 } }
+        let out = std.bytes.Bytes.new()
+        let data = input.view_of()
+        let i: u64 = 0
+        while i+4 <= data.len() {
+            let n: u64 = 0
+            for j in 0..4 { n = n*256+data[i+j].to_u64() }
+            i += 4
+            if i+n > data.len() { return 6 }
+            out.push_u64(t.count_tokens(data[i..i+n]))
+            out.push_byte('\n')
+            i += n
+        }
+        std.sys.Stdio.write_out(out.into_str() ?? "") catch { std.sys.IoError { .. } => { return 7 } }
+        0
+    }
+}

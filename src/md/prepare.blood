@@ -1,0 +1,175 @@
+/// What happens to Markdown text before it is parsed: decoding, front matter, and a few repairs.
+namespace docling.md
+
+/// The longest run of underscores, and the most dashes in front of a line, that upstream leaves alone.
+priv const MAX_RUN: u64 = 10
+
+/// The text to parse: UTF-8 with `\n` line ends and no NUL.
+priv fn prepare(data: [u8]) -> std.bytes.Bytes fails { docling.Error } {
+    let text = decode(data)?
+    let raw = text.view_of()
+    let body = raw[front_matter(raw)..]
+    let out = std.bytes.Bytes.with_capacity(body.len() + 16)
+    let done: u64 = 0
+    let i: u64 = 0
+    while i < body.len() {
+        i = next_repair(body, i)
+        if i == body.len() { break }
+        if body[i] == 0 {
+            out.push_bytes(body[done..i])
+            out.push_str("\u{FFFD}")
+            i += 1
+            done = i
+        } else if body[i] == '_' {
+            let end = i
+            while end < body.len() && body[end] == '_' { end += 1 }
+            if end - i > MAX_RUN {
+                out.push_bytes(body[done..i + MAX_RUN])
+                done = end
+            }
+            i = end
+        } else {
+            // A dash. Only one that starts a line can start a run of dashes.
+            let from = i
+            while from > 0 && (body[from - 1] == ' ' || body[from - 1] == '\t') { from -= 1 }
+            let end = if from == 0 || body[from - 1] == '\n' { dashes_end(body, i) } else { 0 }
+            if end > 0 {
+                out.push_bytes(body[done..i])
+                out.push_str("- ")
+                done = end
+                i = end
+            } else {
+                i += 1
+            }
+        }
+    }
+    if done == 0 && out.len() == 0 && body.len() == raw.len() { return text }
+    out.push_bytes(body[done..])
+    out
+}
+
+/// The next NUL, underscore, or dash with whitespace after it.
+priv fn next_repair(s: [u8], from: u64) -> u64 {
+    let i = std.bytes.find_byte3(s, from, s.len(), 0, '_', '-')
+    while i < s.len() {
+        let c = s[i]
+        if c == 0 || (c == '_' && i + 1 < s.len() && s[i + 1] == '_') { return i }
+        if c == '-' && i + 1 < s.len() && s[i + 1] != '-' && docling.text.space_len(s, i + 1) > 0 { return i }
+        i = std.bytes.find_byte3(s, i + 1, s.len(), 0, '_', '-')
+    }
+    i
+}
+
+/// The end of a run of more than `MAX_RUN` dashes with whitespace between them, or 0. Upstream takes the
+/// run for a mistake and keeps one dash. The run can go on over several lines.
+priv fn dashes_end(s: [u8], at: u64) -> u64 {
+    let i = at
+    let count: u64 = 0
+    // The end of the last dash but one with the whitespace after it.
+    let before = at
+    while i < s.len() && s[i] == '-' {
+        let k = i + 1
+        while true {
+            let w = docling.text.space_len(s, k)
+            if w == 0 { break }
+            k += w
+        }
+        if k == i + 1 { break }
+        before = i
+        i = k
+        count += 1
+    }
+    if i == s.len() {
+        i = before
+        count -= 1
+    }
+    if count <= MAX_RUN { return 0 }
+    // A dash right before a word goes too.
+    if i + 1 < s.len() && s[i] == '-' && docling.text.space_len(s, i + 1) == 0 { i + 1 } else { i }
+}
+
+/// Decode a file: by its byte order mark, else as UTF-8, else as Windows-1252.
+priv fn decode(data: [u8]) -> std.bytes.Bytes fails { docling.Error } {
+    let plain = std.bytes.Bytes.new()
+    let marked = data.len() >= 2 && (data[0] == 0xEF || data[0] == 0xFF || data[0] == 0xFE || data[0] == 0)
+    let valid = !((try std.bytes.validate_utf8(data)) is .Err(_))
+    if valid && !(data.len() >= 3 && data[0] == 0xEF && data[1] == 0xBB && data[2] == 0xBF)
+        && !(data.len() >= 4 && data[0] == 0 && data[1] == 0 && data[2] == 0xFE) {
+        plain.push_bytes(data)
+    } else {
+        if !marked && is_damaged(data) {
+            fail docling.Error.Malformed { what: "the file is UTF-8 with damaged characters" }
+        }
+        if !docling.html.push_marked(mut plain, data) {
+            fail docling.Error.Malformed { what: "the encoding of the file can't be told" }
+        }
+    }
+    let s = plain.view_of()
+    let i = s.find_byte(0, s.len(), '\r')
+    if i == s.len() { return plain }
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let done: u64 = 0
+    while i < s.len() {
+        out.push_bytes(s[done..i])
+        out.push_byte('\n')
+        done = if i + 1 < s.len() && s[i + 1] == '\n' { i + 2 } else { i + 1 }
+        i = s.find_byte(done, s.len(), '\r')
+    }
+    out.push_bytes(s[done..])
+    out
+}
+
+/// Whether most of the bytes above ASCII still make UTF-8 characters.
+priv fn is_damaged(s: [u8]) -> bool {
+    let high: u64 = 0
+    let good: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        let c = s[i]
+        if c < 0x80 { i += 1; continue }
+        let n: u64 = if c >= 0xC2 && c <= 0xDF { 2 } else if c >= 0xE0 && c <= 0xEF { 3 } else if c >= 0xF0 && c <= 0xF4 { 4 } else { 0 }
+        if n > 0 && i + n <= s.len() && !((try std.bytes.validate_utf8(s[i..i + n])) is .Err(_)) {
+            good += n
+            high += n
+            i += n
+        } else {
+            high += 1
+            i += 1
+        }
+    }
+    high > 0 && good * 2 >= high
+}
+
+/// The length of the YAML front matter with its fences, or 0 if there is none.
+priv fn front_matter(s: [u8]) -> u64 {
+    if s.len() < 4 || s[0] != '-' || s[1] != '-' || s[2] != '-' { return 0 }
+    let from = fence_end(s, 3)
+    if from == 0 || from == s.len() { return 0 }
+    // With a blank line after it, `---` is a line across the page.
+    if fence_end(s, from) > 0 { return 0 }
+    let i = from
+    while i < s.len() {
+        let end = if i + 3 <= s.len() && ((s[i] == '-' && s[i + 1] == '-' && s[i + 2] == '-')
+            || (s[i] == '.' && s[i + 1] == '.' && s[i + 2] == '.')) { fence_end(s, i + 3) } else { 0 }
+        if end > 0 {
+            let options = yaml.Options { validate_aliases: true }
+            return match try yaml.parse_bytes_with(s[from..i], options) {
+                .Ok(d) => match d.root_id() {
+                    .Some(root) => if d.kind(root) is .Map { end } else { 0 },
+                    .None => 0,
+                },
+                .Err(_) => 0,
+            }
+        }
+        i = s.find_byte(i, s.len(), '\n') + 1
+    }
+    0
+}
+
+/// The start of the next line if only blanks are left on this one, or the length of the text, or 0.
+priv fn fence_end(s: [u8], from: u64) -> u64 {
+    let i = from
+    while i < s.len() && (s[i] == ' ' || s[i] == '\t') { i += 1 }
+    if i == s.len() { return i }
+    if s[i] == '\n' { i + 1 } else { 0 }
+}

@@ -1,0 +1,123 @@
+/// Link targets as upstream writes them: pydantic's `AnyUrl`, or `pathlib.Path` for the rest.
+namespace docling.url
+
+/// Append the normalized form of `url`: the WHATWG serialization if it is an absolute URL, else the
+/// path as `str(Path(url))` gives it. This is what a text item does with a plain string.
+pub fn normalize(mut out: std.bytes.Bytes, url: [u8]) {
+    if !push_url(mut out, url) { push_path(mut out, url) }
+}
+
+/// Append the target of a link as `parse_hyperlink` upstream does. Return false, with nothing
+/// appended, for an empty address and for one with a scheme that is not a valid URL.
+pub fn hyperlink(mut out: std.bytes.Bytes, address: [u8]) -> bool {
+    if address.len() == 0 { return false }
+    if has_scheme(address) { return push_url(mut out, address) }
+    push_path(mut out, address)
+    true
+}
+
+/// Append `url` as `AnyUrl` serializes it, or return false if it is not a valid absolute URL.
+pub fn push_url(mut out: std.bytes.Bytes, url: [u8]) -> bool {
+    let (from, to) = path_range(url)
+    if url.find_byte(from, to, '^') == to { return push_parsed(mut out, url) }
+    // The URL standard now encodes a `^` in a path. The library that upstream uses is older and keeps it.
+    // Parse with two ordinary path characters. Only positions that change were carets, even
+    // after dot segments disappear or when the address itself contains either character.
+    let hidden = url.to_vec()
+    for i in from..to { if url[i] == '^' { hidden[i] = '!' } }
+    let first = std.bytes.Bytes.new()
+    if !push_parsed(mut first, hidden) { return false }
+    for i in from..to { if url[i] == '^' { hidden[i] = '~' } }
+    let second = std.bytes.Bytes.new()
+    if !push_parsed(mut second, hidden) || first.len() != second.len() { return false }
+    for i in 0..first.len() {
+        out.push_byte(if first.byte(i) == second.byte(i) { first.byte(i) } else { '^' })
+    }
+    true
+}
+
+/// The part of an address between its host, if it has one, and its query.
+priv fn path_range(s: [u8]) -> (u64, u64) {
+    let from = s.find_byte(0, s.len(), ':')
+    if from == s.len() { return (0, 0) }
+    from += 1
+    let slashes: u64 = 0
+    while from < s.len() && slashes < 2 && (s[from] == '/' || s[from] == '\\') { from += 1; slashes += 1 }
+    let web = (s[0] | 32) == 'h' || (s[0] | 32) == 'w'
+    if slashes == 2 || web {
+        while from < s.len() && s[from] != '/' && s[from] != '\\' && s[from] != '?' && s[from] != '#' { from += 1 }
+    }
+    let to = from
+    while to < s.len() && s[to] != '?' && s[to] != '#' { to += 1 }
+    (from, to)
+}
+
+priv fn push_parsed(mut out: std.bytes.Bytes, url: [u8]) -> bool {
+    match try std.url.parse_bytes(url) {
+        .Ok(u) => {
+            if !has_valid_host(u.text) { return false }
+            out.push_str(u.text)
+            true
+        },
+        .Err(_) => false,
+    }
+}
+
+/// Append `str(Path(path))`: no empty or `.` parts, no slash at the end, and `.` if nothing is left.
+pub fn push_path(mut out: std.bytes.Bytes, path: [u8]) {
+    let n = path.len()
+    let lead: u64 = 0
+    while lead < n && path[lead] == '/' { lead += 1 }
+    // POSIX keeps exactly two leading slashes.
+    if lead == 2 { out.push_byte('/') }
+    if lead > 0 { out.push_byte('/') }
+    let at = lead
+    let any = false
+    while at < n {
+        let end = path.find_byte(at, n, '/')
+        let part = path[at..end]
+        at = end + 1
+        if part.len() == 0 || (part.len() == 1 && part[0] == '.') { continue }
+        if any { out.push_byte('/') }
+        out.push_bytes(part)
+        any = true
+    }
+    if !any && lead == 0 { out.push_byte('.') }
+}
+
+/// Whether `urlparse` finds a scheme of two or more letters. One letter is a Windows drive.
+priv fn has_scheme(s: [u8]) -> bool {
+    let i: u64 = 0
+    while i < s.len() && s[i] <= ' ' { i += 1 }
+    if i == s.len() { return false }
+    let len: u64 = 0
+    if std.text.is_ascii_alpha(s[i]) {
+        for j in i..s.len() {
+            let c = s[j]
+            if c == '\t' || c == '\n' || c == '\r' { continue }
+            if c == ':' { return len > 1 }
+            if !(std.text.is_ascii_alnum(c) || c == '+' || c == '-' || c == '.') { break }
+            len += 1
+        }
+    }
+    broken_host(s[i..])
+}
+
+/// `urlparse` refuses `//host` with an unpaired or bad `[`, and such an address counts as a URL.
+priv fn broken_host(s: [u8]) -> bool {
+    if s.len() < 2 || s[0] != '/' || s[1] != '/' { return false }
+    let open = false
+    let close = false
+    let end: u64 = 2
+    while end < s.len() && s[end] != '/' && s[end] != '?' && s[end] != '#' {
+        if s[end] == '[' { open = true }
+        if s[end] == ']' { close = true }
+        end += 1
+    }
+    if !open && !close { return false }
+    let probe = std.bytes.Bytes.new()
+    probe.push_str("http:")
+    probe.push_bytes(s[0..end])
+    let sink = std.bytes.Bytes.new()
+    open != close || !push_url(mut sink, probe)
+}

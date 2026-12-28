@@ -1,0 +1,39 @@
+/// Shared strings and image references take little space in a package, but
+/// serializers repeat them. Limit their expanded size before callers export.
+namespace docling.office
+
+pub fn check_content(d: docling.doc.Doc) fails { docling.Error } {
+    let remaining: u64 = 536870912
+    for cell in d.cells {
+        let expanded = cell.text.len.to_u64() * cell.row_span.to_u64() * cell.col_span.to_u64()
+        if expanded > remaining { fail .TooLarge { what: "Office table text" } }
+        remaining -= expanded
+    }
+    let pictures: u64 = 536870912
+    for node in d.nodes {
+        if node.image != NONE {
+            let im = d.images[node.image.to_u64()]
+            if im.blob != NONE {
+                let size = d.blobs[im.blob.to_u64()].len()
+                if size > pictures { fail .TooLarge { what: "Office image references" } }
+                pictures -= size
+            }
+        }
+        let text = node.href.len.to_u64() + node.text.len.to_u64()
+        if node.meta != NONE { text += d.metas[node.meta.to_u64()].description.len.to_u64() }
+        if text > remaining { fail .TooLarge { what: "Office text" } }
+        remaining -= text
+    }
+}
+
+/// Backend limits on top of the ZIP reader's hard bounds, before decompression.
+pub fn check_archive(zip: docling.zip.Zip, members: u64, file: u64, total: u64) fails { docling.Error } {
+    if zip.count() > members { fail .TooLarge { what: "Office archive member count" } }
+    let remaining = total
+    for i in 0..zip.count() {
+        let size = zip.entry(i).size
+        if size > file { fail .TooLarge { what: "Office archive member" } }
+        if size > remaining { fail .TooLarge { what: "Office archive" } }
+        remaining -= size
+    }
+}

@@ -1,0 +1,174 @@
+/// Text boxes and the text of shapes.
+namespace docling.docx
+
+/// Convert the text boxes in a block, if any are new.
+fn Conv.boxes(mut c: Conv, x: Part, node: u32, mut refs: Vec<u32>) fails { docling.Error } {
+    let d = x.dom
+    let found: Vec<u32> = []
+    for i in node + 1..d.end(node) {
+        let n = d.name(i)
+        if n == c.t.txbx_content || (n == c.t.p && below(d, i, node, c.t.textbox)) { found.push(i) }
+    }
+    if found.len() == 0 {
+        for i in node + 1..d.end(node) {
+            if d.name(i) == c.t.p && (below(d, i, node, c.t.wps_txbx) || below(d, i, node, c.t.wrap)) { found.push(i) }
+        }
+    }
+    if found.len() == 0 {
+        c.shape_text(x, node, mut refs)
+        return
+    }
+    found.retain({ i => !(i.to_u64() < c.done.len() && c.done[i.to_u64()]) })
+    if found.len() == 0 { return }
+    c.mark_done(node)
+    for f in found {
+        c.mark_done(f)
+        for i in f + 1..d.end(f) { if d.name(i) == c.t.p { c.mark_done(i) } }
+    }
+    let level = c.lists.level()
+    let group = c.add_group(.Section, "textbox", c.lists.parent(level - 1))
+    refs.push(group)
+    let before = c.lists.parent(level)
+    c.lists.set(level, group)
+    for p in c.box_paragraphs(d, found) {
+        c.paragraph(x, p, false, mut refs)
+        let mask = c.scan(d, p)
+        if mask & HAS_BLIP != 0 {
+            c.pictures(x, all_below(d, p, c.t.blip), c.t.embed, mut refs)?
+        } else if mask & HAS_IMAGEDATA != 0 {
+            c.pictures(x, all_below(d, p, c.t.imagedata), c.t.rid, mut refs)?
+        } else if mask & HAS_DRAWING != 0 {
+            // A drawing that cannot be rendered still leaves an empty picture here.
+            let _ = c.add_picture(c.lists.parent(c.lists.level() - 1), false)
+        }
+    }
+    c.lists.set(level, before)
+}
+
+/// Whether `i` has an ancestor with this name below `top`.
+priv fn below(d: docling.xml.Dom, i: u32, top: u32, name: u32) -> bool {
+    let p = d.parent(i)
+    while p != docling.xml.NONE && p != top {
+        if d.name(p) == name { return true }
+        p = d.parent(p)
+    }
+    false
+}
+
+fn all_below(d: docling.xml.Dom, node: u32, name: u32) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for i in node + 1..d.end(node) { if d.name(i) == name { out.push(i) } }
+    out
+}
+
+/// The paragraphs of the text boxes, grouped by box and in reading order. Word stores a box twice, as
+/// DrawingML and as VML for old readers; the VML copy is left out.
+priv fn Conv.box_paragraphs(c: Conv, d: docling.xml.Dom, found: [u32]) -> Vec<u32> {
+    let boxes: Vec<u32> = []
+    // Box, paragraph and the position among its sisters.
+    let list: Vec<(u32, u32, u32)> = []
+    let used: Vec<bool> = std.Vec.filled(d.len().to_u64(), false)
+    for f in found {
+        if used[f.to_u64()] { continue }
+        used[f.to_u64()] = true
+        if c.is_vml_copy(d, f) { continue }
+        if d.name(f) == c.t.p {
+            let holder = NONE
+            let a = d.parent(f)
+            while a != docling.xml.NONE {
+                if c.is_box_name(d.name(a)) { holder = a; break }
+                a = d.parent(a)
+            }
+            let at = box_index(mut boxes, holder)
+            list.push((at, f, position(d, c.t.p, f)))
+        } else {
+            let at = box_index(mut boxes, f)
+            for p in f + 1..d.end(f) {
+                if d.name(p) != c.t.p || used[p.to_u64()] { continue }
+                used[p.to_u64()] = true
+                list.push((at, p, position(d, c.t.p, p)))
+            }
+        }
+    }
+    list.sort_by({ (a: (u32, u32, u32), b: (u32, u32, u32)) -> std.Ordering =>
+        if a.0 != b.0 { a.0.cmp(b.0) } else { a.2.cmp(b.2) }
+    })
+    let out: Vec<u32> = []
+    for l in list { out.push(l.1) }
+    out
+}
+
+priv fn box_index(mut boxes: Vec<u32>, holder: u32) -> u32 {
+    for i in 0..boxes.len() { if boxes[i] == holder { return i.to_u32() } }
+    boxes.push(holder)
+    (boxes.len() - 1).to_u32()
+}
+
+/// How many paragraphs come before this one in its parent.
+priv fn position(d: docling.xml.Dom, name: u32, p: u32) -> u32 {
+    let n: u32 = 0
+    let parent = d.parent(p)
+    if parent == docling.xml.NONE { return 0 }
+    let k = d.child(parent, name)
+    while k != docling.xml.NONE && k != p {
+        n += 1
+        k = d.next_named(k, name)
+    }
+    n
+}
+
+/// Upstream looks for `textbox`, `shape` or `txbx` in the whole tag, namespace included.
+priv fn Conv.is_box_name(c: Conv, n: u32) -> bool {
+    if n == c.t.textbox || n == c.t.txbx_content || n == c.t.wps_txbx { return true }
+    let s = c.names.text(n)
+    for w in ["textbox", "shape", "txbx"] { if docling.text.find(s, 0, w) < s.len() { return true } }
+    // The namespaces of `wps:` and `wpg:` end in `wordprocessingShape` and `wordprocessingGroup`, with a
+    // capital letter, so they don't match.
+    false
+}
+
+/// Whether the node is in a fallback whose choice has a text box too.
+priv fn Conv.is_vml_copy(c: Conv, d: docling.xml.Dom, node: u32) -> bool {
+    let in_fallback = false
+    let a = d.parent(node)
+    while a != docling.xml.NONE {
+        if d.name(a) == c.t.fallback { in_fallback = true }
+        if d.name(a) == c.t.alternate {
+            if !in_fallback { return false }
+            let k = d.child(a, c.t.choice)
+            while k != docling.xml.NONE {
+                if d.find(k, c.t.txbx_content) != docling.xml.NONE { return true }
+                k = d.next_named(k, c.t.choice)
+            }
+            return false
+        }
+        a = d.parent(a)
+    }
+    false
+}
+
+/// Text of shapes that have no text box.
+priv fn Conv.shape_text(mut c: Conv, x: Part, node: u32, mut refs: Vec<u32>) {
+    let d = x.dom
+    // `.//a:bodyPr/ancestor::*//a:t` climbs up to the root, so one `a:bodyPr` finds the shape text of the
+    // whole part.
+    let whole = d.find(node, c.t.body_pr) != docling.xml.NONE
+    let out = std.bytes.Bytes.new()
+    let any = false
+    let from = if whole { docling.xml.ROOT } else { node }
+    for i in from + 1..d.end(from) {
+        if d.name(i) != c.t.at || c.is_done(i) { continue }
+        if !whole && !below(d, i, node, c.t.tx_body) { continue }
+        c.mark_done(i)
+        any = true
+        let text = d.head_text(i)
+        if text.len() == 0 { continue }
+        if out.len() > 0 { out.push_byte(' ') }
+        out.push_bytes(text)
+    }
+    if any { c.mark_done(node) }
+    if docling.text.strip_start(out) == out.len() { return }
+    let group = c.add_group(.Section, "shape-text", c.lists.parent(c.lists.level() - 1))
+    refs.push(group)
+    let _ = c.add_text(.Text, out, group)
+}

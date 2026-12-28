@@ -1,0 +1,117 @@
+namespace docling.image
+
+priv fn tag(mut b: std.bytes.Bytes, id: u16, kind: u16, count: u32, value: u32) {
+    b.push_u16_le(id)
+    b.push_u16_le(kind)
+    b.push_u32_le(count)
+    b.push_u32_le(value)
+}
+
+/// A TIFF file with one strip.
+priv fn tiff(w: u32, h: u32, bits: u32, packing: u32, color: u32, samples: u32, predictor: u32, data: [u8]) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_bytes(b"II\x2a\x00\x08\x00\x00\x00\x09\x00")
+    let after: u32 = 8 + 2 + 9 * 12 + 4
+    tag(mut b, 256, 3, 1, w)
+    tag(mut b, 257, 3, 1, h)
+    tag(mut b, 258, 3, 1, bits)
+    tag(mut b, 259, 3, 1, packing)
+    tag(mut b, 262, 3, 1, color)
+    tag(mut b, 273, 4, 1, after)
+    tag(mut b, 277, 3, 1, samples)
+    tag(mut b, 279, 4, 1, data.len().to_u32())
+    tag(mut b, 317, 3, 1, predictor)
+    b.push_u32_le(0)
+    b.push_bytes(data)
+    b.view_of().to_vec()
+}
+
+priv fn grays(bytes: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    if tiff_decode(bytes) is .Some(p) {
+        for i in 0..p.pixels.len() / 4 { out.push(p.pixels[i * 4]) }
+    }
+    out
+}
+
+test "TIFF: plain, PackBits and LZW gray pixels" {
+    let plain: Vec<u8> = [10, 20]
+    assert grays(tiff(2, 1, 8, 1, 1, 1, 1, plain)) == plain
+    let light: Vec<u8> = [245, 235]
+    assert grays(tiff(2, 1, 8, 1, 0, 1, 1, plain)) == light
+    // Two literal bytes, then three times 9.
+    let packed: Vec<u8> = [1, 10, 20, 254, 9]
+    let unpacked: Vec<u8> = [10, 20, 9, 9, 9]
+    assert grays(tiff(5, 1, 8, 32773, 1, 1, 1, packed)) == unpacked
+    assert grays(tiff(2, 1, 8, 5, 1, 1, 1, b"\x80\x02\x82\x90\x10")) == plain
+    // The second code stands for a text that ends in its own first byte.
+    let sevens: Vec<u8> = [7, 7, 7]
+    assert grays(tiff(3, 1, 8, 5, 1, 1, 1, b"\x80\x01\xe0\x50\x10")) == sevens
+}
+
+test "TIFF: one bit for each pixel, colors, alpha and differences between neighbors" {
+    let bits: Vec<u8> = [255, 0, 255]
+    assert grays(tiff(3, 1, 1, 1, 1, 1, 1, b"\xa0")) == bits
+    let sums: Vec<u8> = [1, 3, 6]
+    assert grays(tiff(3, 1, 8, 1, 1, 1, 2, b"\x01\x02\x03")) == sums
+    let p = tiff_decode(tiff(1, 1, 8, 1, 2, 3, 1, b"\x01\x02\x03")) ?? image.Image { w: 0, h: 0, pixels: [] }
+    let color: Vec<u8> = [1, 2, 3, 255]
+    assert p.pixels == color
+}
+
+/// One pixel with four samples. `kind` tells how the fourth one counts.
+priv fn tiff_alpha(kind: u32, pixel: [u8]) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_bytes(b"II\x2a\x00\x08\x00\x00\x00\x08\x00")
+    for (id, value) in [(256u16, 1u32), (257u16, 1u32), (258u16, 8u32), (262u16, 2u32), (273u16, 110u32), (277u16, 4u32), (279u16, 4u32), (338u16, kind)] {
+        tag(mut b, id, 3, 1, value)
+    }
+    b.push_u32_le(0)
+    b.push_bytes(pixel)
+    b.view_of().to_vec()
+}
+
+test "TIFF: alpha that was multiplied into the colors is divided out, as in Pillow" {
+    for (kind, pixel, r, g, b, a) in [
+        (1u32, b"\x40\x20\x10\x80", 127u8, 63u8, 31u8, 128u8), (1, b"\x40\x20\x10\x00", 0, 0, 0, 0), (1, b"\xff\x20\x10\x10", 255, 255, 255, 16),
+        (2, b"\x40\x20\x10\x80", 64, 32, 16, 128), (0, b"\x40\x20\x10\x80", 64, 32, 16, 255),
+    ] {
+        let p = tiff_decode(tiff_alpha(kind, pixel)) ?? image.Image { w: 0, h: 0, pixels: [] }
+        let expected: Vec<u8> = [r, g, b, a]
+        assert p.pixels == expected
+    }
+}
+
+test "TIFF: a directory that names the same million values again and again ends early" {
+    let b = std.bytes.Bytes.new()
+    b.push_bytes(b"II\x2a\x00\x08\x00\x00\x00\xff\xff")
+    for i in 0u32..65535u32 { tag(mut b, if i % 2 == 0 { 273 } else { 50000 }, 1, 1_000_000, 0) }
+    for _ in 0..300_000 { b.push_u32_le(0) }
+    assert tiff_decode(b) is .None
+}
+
+test "TIFF: cut, damaged and unknown files are not pictures" {
+    let good = tiff(2, 1, 8, 1, 1, 1, 1, b"\x01\x02")
+    assert size(good) == .Some((2, 1)) && readable(good)
+    for n in 0..good.len() { assert !readable(good.view_of()[..n]) }
+    for i in 0..good.len() {
+        for x in [1u8, 128u8, 255u8] {
+            let bad = good.clone()
+            bad[i] = bad[i] ^ x
+            let _ = to_png(bad)
+        }
+    }
+    assert size(tiff(2, 1, 8, 7, 1, 1, 1, b"\x01\x02")) == .None
+    assert size(tiff(65535, 65535, 8, 1, 1, 1, 1, b"\x01\x02")) == .None
+}
+
+test "PNG: bytes behind the picture are ignored, and a wrong checksum in front of the pixels is an error" {
+    let png = image.png_encode(image.Image { w: 1, h: 1, pixels: [1, 2, 3, 255] })?
+    let longer = png.clone()
+    for b in b"rest" { longer.push(b) }
+    assert readable(longer) && to_png(longer) == png
+    let text = png.view_of()[..33].to_vec()
+    for b in b"\x00\x00\x00\x01tEXtx\x00\x00\x00\x00" { text.push(b) }
+    for b in png.view_of()[33..] { text.push(b) }
+    assert size(png) == .Some((1, 1)) && size(text) == .None
+}

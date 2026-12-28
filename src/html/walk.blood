@@ -1,0 +1,244 @@
+/// The walk over the repaired tree: collect inline text until a block starts, then turn it into items.
+namespace docling.html
+
+/// No tag to skip.
+priv const NO_TAG: u8 = 254
+
+/// Handle the children of `element` from `first` up to `end`. The new items go to the end of
+/// `Conv.added`.
+priv fn walk(mut c: Conv, d: Dom, element: u32, first: u32, end: u32, skip: u8) {
+    let tag = d.nodes[element.to_u64()].tag
+    // A lone piece of code gets a group of its own, except where the parent is the paragraph.
+    let force = tag != T_P && tag != T_PRE
+    let id = first
+    while id != end && id != NONE {
+        if is_over(c) { break }
+        let n = d.nodes[id.to_u64()]
+        let next = n.next
+        if n.kind == K_TAG {
+            if n.tag == skip { flush(mut c, d, force) } else { visit(mut c, d, id, force) }
+        } else if n.kind == K_TEXT || n.kind == K_SPECIAL {
+            let newlines = count_newlines(text_of(d, id))
+            if newlines == 0 {
+                read_runs(mut c, d, id, Reading {})
+            } else if newlines == 2 && (tag == T_TD || tag == T_TH) {
+                flush(mut c, d, force)
+            }
+        }
+        id = next
+    }
+    flush(mut c, d, force)
+}
+
+/// 0 if the text has something else than line ends, 2 if it has a newline, else 1.
+priv fn count_newlines(s: [u8]) -> u32 {
+    let found: u32 = 1
+    for b in s {
+        if b == '\n' { found = 2 } else if b != '\r' { return 0 }
+    }
+    found
+}
+
+/// Handle one element of a walk.
+priv fn visit(mut c: Conv, d: Dom, id: u32, force: bool) {
+    if c.forms.level > 0 {
+        let field = take_field(mut c, d, id)
+        if field != NONE {
+            flush(mut c, d, force)
+            add_field(mut c, field)
+            return
+        }
+    }
+    if is_suppressed(c, d, id) { return }
+    let n = d.nodes[id.to_u64()]
+    let flags = TAG_FLAGS[n.tag.to_u64()]
+    if (n.bits & (N_FORM | N_INFO | N_CUSTOM)) != 0 {
+        if (n.bits & N_FORM) != 0 {
+            flush(mut c, d, force)
+            form(mut c, d, id)
+            return
+        }
+        if (n.bits & (N_INFO | N_SEMANTIC)) == N_INFO {
+            flush(mut c, d, force)
+            info_text(mut c, d, id)
+            return
+        }
+        if (n.bits & N_CUSTOM) != 0 {
+            flush(mut c, d, force)
+            let item = custom_checkbox(mut c, d, id)
+            if item != NONE { c.added.push(item) }
+            return
+        }
+    }
+    if n.tag == T_IMG {
+        flush(mut c, d, force)
+        let item = image(mut c, d, id)
+        c.added.push(item)
+        return
+    }
+    if n.tag == T_INPUT {
+        flush(mut c, d, force)
+        let item = input(mut c, d, id)
+        if item != NONE { c.added.push(item) }
+        return
+    }
+    let is_block = (flags & F_BLOCK) != 0
+    let has_items = (n.bits & S_ITEMS) != 0 || (c.forms.level > 0 && is_pending(c.forms, id))
+    if (flags & F_FORMAT) != 0 || n.tag == T_A {
+        if has_items { flush(mut c, d, force) }
+        let old = c.style
+        if n.tag == T_A { push_link(mut c, d, id) } else { push_format(mut c.style, n.tag) }
+        if has_items { walk(mut c, d, id, n.first, NONE, NO_TAG) } else { read_runs(mut c, d, id, Reading {}) }
+        c.style = old
+    } else if is_block {
+        flush(mut c, d, force)
+        if c.forms.level > 0 && n.tag != T_TABLE && is_pending(c.forms, id) { add_fields_inside(mut c, d, id) }
+        block(mut c, d, id)
+    } else if !has_items && ((flags & F_INLINE) != 0 || (n.tag == T_DIV && is_shown_inline(d, id))) {
+        read_runs(mut c, d, id, Reading {})
+    } else {
+        flush(mut c, d, force)
+        walk(mut c, d, id, n.first, NONE, NO_TAG)
+    }
+}
+
+/// Whether the style of a `<div>` makes it part of a line (`_has_inline_display_style`).
+priv fn is_shown_inline(d: Dom, id: u32) -> bool {
+    if !has_attr(d, id, A_STYLE) { return false }
+    let s = attr_text(d, id, A_STYLE)
+    let i: u64 = 0
+    while i + 8 < s.len() {
+        if !s.eq_ignore_ascii_case(i, i + 7, "display") { i += 1; continue }
+        i += 7
+        while i < s.len() && docling.text.space_len(s, i) > 0 { i += docling.text.space_len(s, i) }
+        if i >= s.len() || s[i] != ':' { continue }
+        let end = s.find_byte(i + 1, s.len(), ';')
+        if end == i + 1 { continue }
+        let value = docling.text.strip(s[i + 1..end])
+        return (value.len() >= 6 && value.eq_ignore_ascii_case(0, 6, "inline"))
+            || (value.len() == 8 && value.eq_ignore_ascii_case(0, 8, "contents"))
+    }
+    false
+}
+
+/// End the block that was being read: add its text, one paragraph for each part between double breaks.
+priv fn flush(mut c: Conv, d: Dom, force: bool) {
+    if c.runs.len() == 0 { return }
+    merge_runs(mut c, d)
+    c.kept.clear()
+    c.gap = false
+    for i in 0..c.runs.len() {
+        let r = c.runs[i].clone()
+        let from = r.off.to_u64()
+        let to = from + r.len.to_u64()
+        let text = c.text.view_range(from, to)
+        if text.find(0, text.len(), BR_MARK) == text.len() {
+            keep_run(mut c, r, from, to)
+        } else {
+            keep_broken(mut c, d, r, force)
+        }
+    }
+    end_paragraph(mut c, d, force)
+    clear_runs(mut c)
+}
+
+/// Add a run with line breaks in it. One break is a newline, two start a new paragraph.
+priv fn keep_broken(mut c: Conv, d: Dom, r: Run, force: bool) {
+    let i = r.off.to_u64()
+    let end = i + r.len.to_u64()
+    let from = c.text.len()
+    while i < end {
+        if end - i < 3 || !c.text.view_range(i, i + 3).eq(BR_MARK) {
+            let b = c.text.byte(i)
+            c.text.push_byte(b)
+            i += 1
+            continue
+        }
+        i += 3
+        if end - i >= 3 && c.text.view_range(i, i + 3).eq(BR_MARK) {
+            i += 3
+            let to = c.text.len()
+            keep_run(mut c, r, from, to)
+            end_paragraph(mut c, d, force)
+            from = to
+            continue
+        }
+        while c.text.len() > from && c.text.byte(c.text.len() - 1) == ' ' { c.text.truncate(c.text.len() - 1) }
+        c.text.push_byte('\n')
+        while i < end && c.text.byte(i) == ' ' { i += 1 }
+    }
+    let to = c.text.len()
+    keep_run(mut c, r, from, to)
+}
+
+/// Add the kept runs as items, in an inline group if there are several.
+priv fn end_paragraph(mut c: Conv, d: Dom, force: bool) {
+    let n = c.kept.len()
+    c.gap = false
+    if n == 0 { return }
+    let group = open_inline(mut c, d, force && n == 1 && c.kept[0].code)
+    for i in 0..n {
+        let r = c.kept[i].clone()
+        let id = add_run(mut c, r)
+        if group == NONE { c.added.push(id) }
+    }
+    if group != NONE {
+        drop_level(mut c)
+        c.added.push(group)
+    }
+    c.kept.clear()
+}
+
+priv fn add_run(mut c: Conv, r: Run) -> u32 {
+    let label: docling.doc.Label = if r.code { .Code } else if r.formula { .Formula } else { .Text }
+    let under = parent(c)
+    add_item(mut c, label, r, under)
+}
+
+/// Open an inline group for the kept runs if they need one, or return `NONE`.
+priv fn open_inline(mut c: Conv, d: Dom, force: bool) -> u32 {
+    if !force && !needs_group(c, d) { return NONE }
+    let g = add_group(mut c, .Inline, "group")
+    open_level(mut c, g)
+    g
+}
+
+/// `_should_create_inline_group`
+priv fn needs_group(c: Conv, d: Dom) -> bool {
+    if c.kept.len() < 2 { return false }
+    if !d.has_ids { return true }
+    let known: u64 = 0
+    let inline = true
+    for r in c.kept {
+        if r.src == NONE { continue }
+        known += 1
+        let tag = d.nodes[r.src.to_u64()].tag
+        if (TAG_FLAGS[tag.to_u64()] & F_INLINE) == 0
+            && !(tag == T_P || tag == T_ADDRESS || tag == T_SUMMARY || tag == T_TD || tag == T_TH)
+        {
+            inline = false
+        }
+    }
+    known == 0 || (known == c.kept.len() && inline)
+}
+
+/// Add text that goes in as it is, without a group (`_emit_flattened_text_tag`).
+priv fn info_text(mut c: Conv, d: Dom, id: u32) {
+    clear_runs(mut c)
+    push_text(mut c.text, d, id)
+    let from = c.doc.pool.len()
+    docling.text.push_collapsed(mut c.doc.pool, c.text)
+    let all = since(c, from)
+    let line = trim_span(c, all)
+    let text = clean_span(mut c, line)
+    if text.len > 0 {
+        let at = c.doc.pool.len()
+        c.doc.pool.push_bytes(c.text)
+        let orig = since(c, at)
+        let under = parent(c)
+        let layer = c.layer
+        let item = c.doc.add(docling.doc.Node { kind: .Text, label: .Text, layer, text, orig }, under)
+        c.added.push(item)
+    }
+    clear_runs(mut c)
+}

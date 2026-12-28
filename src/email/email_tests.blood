@@ -1,0 +1,130 @@
+/// Unit tests and deterministic hostile/mutation fuzz tests for `docling.email`.
+namespace docling.email
+
+priv fn info_eml(name: str) -> docling.Info { docling.Info { filename: name.clone(), dir: "" } }
+
+test "email: simple eml" {
+    let raw = "From: Alice Example <alice@example.com>\r\nTo: Bob Example <bob@example.com>\r\nSubject: Simple Email\r\nDate: Tue, 20 May 2026 10:30:00 +0000\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=\"utf-8\"\r\n\r\nHello Bob,\r\n\r\nThis is a simple email body."
+    let doc = convert(raw, info_eml("simple.eml"))?
+    let md = docling.markdown.write(doc, docling.markdown.Options {})?
+    assert(md.view_of() == b"# Simple Email\n\nFrom: Alice Example &lt;alice@example.com&gt;\n\nTo: Bob Example &lt;bob@example.com&gt;\n\nDate: 2026-05-20T10:30:00+00:00\n\nHello Bob,\n\nThis is a simple email body.")
+}
+
+test "email: a msg that is only a signature" {
+    let magic: [u8; 10] = [0xD0, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1, 0x00, 0x00]
+    let r1 = try convert(magic, info_eml("a.eml"))
+    assert(r1 is .Err(docling.Error.Malformed { .. }))
+    // Upstream goes by the content.
+    let _ = convert("Subject: Hi\r\n\r\nBody", info_eml("outlook.msg"))?
+}
+
+test "email: rfc2047 and display name quoting" {
+    let raw = "From: =?utf-8?q?M=C3=BCller=2C_Anna?= <anna@example.com>\r\nTo: \"John \\\"JD\\\" Doe\" <jd@example.com>, O'Brien <obrien@example.com>\r\nSubject: =?utf-8?b?5byg5LiJ?= report\r\n\r\nBody."
+    let doc = convert(raw, info_eml("names.eml"))?
+    let md = docling.markdown.write(doc, docling.markdown.Options { plain: true })?
+    assert(docling.text.find(md.view_of(), 0, "From: \"Müller, Anna\" <anna@example.com>") < md.len())
+    assert(docling.text.find(md.view_of(), 0, "To: \"John \\\"JD\\\" Doe\" <jd@example.com>, O'Brien <obrien@example.com>") < md.len())
+    assert(docling.text.find(md.view_of(), 0, "张三 report") < md.len())
+}
+
+test "email: header injection collapsed" {
+    let raw = "From: =?utf-8?q?Attacker=0D=0ADate=3A_1999-01-01?= <evil@example.com>\r\nSubject: =?utf-8?q?Hi=0D=0AFrom=3A_boss=40corp?=\r\n\r\nBody."
+    let doc = convert(raw, info_eml("inject.eml"))?
+    let txt = docling.markdown.write(doc, docling.markdown.Options { plain: true })?
+    assert(docling.text.find(txt.view_of(), 0, "Hi From: boss@corp") < txt.len())
+    assert(docling.text.find(txt.view_of(), 0, "From: \"Attacker Date: 1999-01-01\" <evil@example.com>") < txt.len())
+}
+
+test "email: format flowed and delsp" {
+    let raw_no = "Subject: Flowed\r\nContent-Type: text/plain; charset=utf-8; format=flowed\r\n\r\nHello \r\nworld.\r\n\r\n> Quote \r\n> continued.\r\n-- \r\nSig\r\n"
+    let doc_no = convert(raw_no, info_eml("flowed.eml"))?
+    let txt_no = docling.markdown.write(doc_no, docling.markdown.Options { plain: true })?
+    assert(docling.text.find(txt_no.view_of(), 0, "Hello world.") < txt_no.len())
+    assert(docling.text.find(txt_no.view_of(), 0, "> Quote continued.") < txt_no.len())
+
+    let raw_yes = "Subject: DelSp\r\nContent-Type: text/plain; charset=utf-8; format=flowed; delsp=yes\r\n\r\nfoo \r\nbar\r\n"
+    let doc_yes = convert(raw_yes, info_eml("delsp.eml"))?
+    let txt_yes = docling.markdown.write(doc_yes, docling.markdown.Options { plain: true })?
+    assert(docling.text.find(txt_yes.view_of(), 0, "foobar") < txt_yes.len())
+}
+
+test "email: html body escaping and furniture" {
+    let raw = std.bytes.Bytes.new()
+    raw.push_str("Subject: HTML\r\nContent-Type: text/html; charset=\"iso-8859-1\"\r\n\r\n<html><head><meta charset=\"utf-8\"></head><body><p>Caf")
+    raw.push_byte(0xE9)
+    raw.push_str(" &amp; a&lt;b, my_file.txt</p><footer>Footer: c_d.</footer></body></html>")
+    let doc = convert(raw.view_of(), info_eml("html.eml"))?
+    let md_body = docling.markdown.write(doc, docling.markdown.Options {})?
+    assert(docling.text.find(md_body.view_of(), 0, "Café &amp; a&lt;b, my\\_file.txt") < md_body.len())
+    assert(docling.text.find(md_body.view_of(), 0, "Footer:") == md_body.len())
+    let md_all = docling.markdown.write(doc, docling.markdown.Options { layers: docling.doc.ALL_LAYERS })?
+    assert(docling.text.find(md_all.view_of(), 0, "Footer: c\\_d.") < md_all.len())
+}
+
+test "email: inline and attached calendar dedup" {
+    let ics = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nMETHOD:REQUEST\r\nBEGIN:VEVENT\r\nUID:u1@example.com\r\nSEQUENCE:0\r\nDTSTART:20261120T100000Z\r\nSUMMARY:Planning\r\nDESCRIPTION:See you there.\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+    let raw = "Subject: Invite\r\nContent-Type: multipart/mixed; boundary=\"B\"\r\n\r\n--B\r\nContent-Type: text/plain\r\n\r\nSee you there.\r\n--B\r\nContent-Type: text/calendar; method=REQUEST\r\n\r\n${ics}--B\r\nContent-Type: application/ics\r\nContent-Disposition: attachment; filename=\"invite.ics\"\r\n\r\n${ics}--B--\r\n"
+    let doc = convert_with(raw, info_eml("invite.eml"), Options { list_attachments: true, parse_calendar_invitations: true })?
+    let md = docling.markdown.write(doc, docling.markdown.Options {})?
+    assert(docling.text.find(md.view_of(), 0, "### Calendar\n\nMessage type: Invitation\n\n#### Planning\n\nStart: 2026-11-20 10:00 UTC") < md.len())
+    assert(docling.text.find(md.view_of(), 0, "### Attachments\n\n- invite.ics (application/ics)") < md.len())
+    let first = docling.text.find(md.view_of(), 0, "See you there.")
+    assert(first < md.len())
+    assert(docling.text.find(md.view_of(), first + 1, "See you there.") == md.len())
+}
+
+test "email: deep multipart nesting fails cleanly" {
+    let b = std.bytes.Bytes.new()
+    for i in 0u64..80u64 {
+        b.push_str("Content-Type: multipart/mixed; boundary=\"B$i\"\r\n\r\n--B$i\r\n")
+    }
+    b.push_str("Content-Type: text/plain\r\n\r\nDeep")
+    let res = try convert(b.view_of(), info_eml("deep.eml"))
+    assert(res is .Err(docling.Error.Malformed { .. }))
+}
+
+priv fn next_rng(mut s: u64) -> u64 {
+    s = s ^ (s << 13)
+    s = s ^ (s >> 7)
+    s = s ^ (s << 17)
+    s
+}
+
+test "email: mutation and hostile fuzz" {
+    let seeds: [view str; 4] = [
+        "From: \"Doe, John\" <john@example.com>\r\nTo: =?utf-8?q?M=C3=BCller?= <m@x.io>\r\nDate: Tue, 20 May 2026 10:30:00 +0200\r\nSubject: =?iso-8859-1?q?Caf=E9?=\r\nContent-Type: multipart/alternative; boundary=\"BND\"\r\n\r\n--BND\r\nContent-Type: text/plain; format=flowed; delsp=yes\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\nHello=20\r\nworld=\r\n!\r\n--BND\r\nContent-Type: text/html; charset=utf-8\r\nContent-Transfer-Encoding: base64\r\n\r\nPHA+SGVsbG88L3A+\r\n--BND--\r\n",
+        "Subject: Cal\r\nContent-Type: text/calendar\r\n\r\nBEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:1\r\nDTSTART:20260101T090000Z\r\nSUMMARY:X\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n",
+        "Content-Type: message/rfc822\r\n\r\nFrom: a@b\r\nSubject: Nested\r\n\r\nInner body",
+        "From: (comment) a@b, group: c@d, \"e\" <f@g>;\r\nContent-Disposition: attachment; filename*0*=utf-8''a%20; filename*1=b.txt\r\n\r\nraw",
+    ]
+    let rng: u64 = 0xE1A1_1F02_CAFE_BABE
+    for si in 0..seeds.len() {
+        let base: [u8] = seeds[si]
+        for iter in 0..40 {
+            let buf = base.to_vec()
+            let ops = (next_rng(mut rng) % 6) + 1
+            for _ in 0..ops {
+                let kind = next_rng(mut rng) % 4
+                if kind == 0 && buf.len() > 0 {
+                    let pos = next_rng(mut rng) % buf.len()
+                    buf[pos] = (next_rng(mut rng) & 0xFF).to_u8()
+                } else if kind == 1 && buf.len() > 4 {
+                    let pos = next_rng(mut rng) % buf.len()
+                    let _ = try buf.remove(pos)
+                } else if kind == 2 && buf.len() < 4096 {
+                    let pos = next_rng(mut rng) % (buf.len() + 1)
+                    let _ = try buf.insert(pos, (next_rng(mut rng) & 0xFF).to_u8())
+                } else if buf.len() > 2 {
+                    let cut = next_rng(mut rng) % buf.len()
+                    buf.truncate(cut)
+                }
+            }
+            let _ = try convert(buf, info_eml("fuzz.eml"))
+        }
+    }
+    let _ = try convert(b"", info_eml("empty.eml"))
+    let nuls = Vec.filled<u8>(512, 0)
+    let _ = try convert(nuls, info_eml("nuls.eml"))
+    let colons = Vec.filled<u8>(512, ':')
+    let _ = try convert(colons, info_eml("colons.eml"))
+}

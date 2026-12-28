@@ -1,0 +1,41 @@
+/// Types shared by every converter.
+namespace docling
+
+/// Why a conversion stopped.
+@derive(Eq, Show)
+pub enum Error {
+    /// The input is not a readable document of its format.
+    Malformed { what: str }
+    /// The input needs something this program does not do.
+    Unsupported { what: str }
+    /// The input goes over a safety limit.
+    TooLarge { what: str }
+}
+
+/// What a converter knows about its input besides the bytes.
+pub struct Info {
+    /// File name with its extension, without folders.
+    pub filename: str
+    /// Folder of the input, for files it refers to; empty if unknown.
+    pub dir: str
+}
+
+/// File name without the last extension.
+pub fn Info.stem(i: Info) -> str {
+    let s = i.filename
+    let at = s.len()
+    while at > 1 {
+        at -= 1
+        if s.byte(at) == '.' { return s[0..at].clone() }
+    }
+    s.clone()
+}
+
+/// The deepest nesting any parser or walker follows. Deeper input is an error or is flattened.
+pub const MAX_DEPTH: u32 = 200
+
+/// The largest output the exporters write unless their options say otherwise, 1 GiB. A few kilobytes can ask for
+/// much more: a table can repeat a long text in a million cells.
+pub const MAX_OUTPUT: u64 = 1_073_741_824
+
+fn too_long() -> Error { .TooLarge { what: "the output is over the size limit" } }

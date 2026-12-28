@@ -1,0 +1,76 @@
+/// Unit tests and deterministic hostile/mutation fuzz tests for `docling.boxnote`.
+namespace docling.boxnote
+
+priv fn info_bn(name: str) -> docling.Info { docling.Info { filename: name.clone(), dir: "" } }
+
+test "boxnote: legacy atext rejected as unsupported" {
+    let legacy = "{\"atext\":{\"text\":\"Hello\\n\"},\"pool\":{\"numToAttrib\":{},\"nextNum\":0}}"
+    assert((try convert(legacy, info_bn("legacy.boxnote"))) is .Err(docling.Error.Unsupported { .. }))
+    assert((try convert("", info_bn("empty.boxnote"))) is .Err(docling.Error.Malformed { .. }))
+    assert((try convert("[1,2,3]", info_bn("arr.boxnote"))) is .Err(docling.Error.Malformed { .. }))
+}
+
+test "boxnote: hyperlinks safe vs unsafe" {
+    let good = "{\"doc\":{\"type\":\"doc\",\"content\":[{\"type\":\"paragraph\",\"content\":[{\"type\":\"text\",\"marks\":[{\"type\":\"link\",\"attrs\":{\"href\":\"https://x.com\"}}],\"text\":\"click\"}]}]}}"
+    let doc = convert(good, info_bn("link.boxnote"))?
+    let j = docling.json.write(doc, docling.json.Options {})?
+    assert(docling.text.find(j.view_of(), 0, "\"hyperlink\": \"https://x.com/\"") < j.len())
+
+    let bad = "{\"doc\":{\"type\":\"doc\",\"content\":[{\"type\":\"paragraph\",\"content\":[{\"type\":\"text\",\"marks\":[{\"type\":\"link\",\"attrs\":{\"href\":\"javascript:alert(1)\"}}],\"text\":\"click\"}]}]}}"
+    let doc2 = convert(bad, info_bn("bad.boxnote"))?
+    let j2 = docling.json.write(doc2, docling.json.Options {})?
+    assert(docling.text.find(j2.view_of(), 0, "\"hyperlink\"") == j2.len())
+}
+
+test "boxnote: oversized table spans clamped" {
+    let raw = "{\"doc\":{\"type\":\"doc\",\"content\":[{\"type\":\"table\",\"content\":[{\"type\":\"table_row\",\"content\":[{\"type\":\"table_cell\",\"attrs\":{\"rowspan\":100000000,\"colspan\":1},\"content\":[{\"type\":\"paragraph\",\"content\":[{\"type\":\"text\",\"text\":\"A\"}]}]},{\"type\":\"table_cell\",\"attrs\":{\"rowspan\":1,\"colspan\":3000000},\"content\":[{\"type\":\"paragraph\",\"content\":[{\"type\":\"text\",\"text\":\"B\"}]}]}]},{\"type\":\"table_row\",\"content\":[{\"type\":\"table_cell\",\"attrs\":{\"rowspan\":1,\"colspan\":1},\"content\":[{\"type\":\"paragraph\",\"content\":[{\"type\":\"text\",\"text\":\"C\"}]}]}]}]}]}}"
+    let doc = convert(raw, info_bn("spans.boxnote"))?
+    assert(doc.count(.Table) == 1)
+    let t = doc.tables[doc.tables.len() - 1]
+    assert(t.rows == 2 && t.cols == 2)
+}
+
+test "boxnote: bom and image caption parented to picture" {
+    let body = "{\"doc\":{\"type\":\"doc\",\"content\":[{\"type\":\"bullet_list\",\"content\":[{\"type\":\"list_item\",\"content\":[{\"type\":\"paragraph\",\"content\":[{\"type\":\"text\",\"text\":\"Item\"}]},{\"type\":\"image\",\"attrs\":{\"alt\":\"Chart\"}}]}]}]}}"
+    let with_bom = std.bytes.Bytes.with_capacity(3 + body.len())
+    with_bom.push_byte(0xEF)
+    with_bom.push_byte(0xBB)
+    with_bom.push_byte(0xBF)
+    with_bom.push_str(body)
+    let doc = convert(with_bom.view_of(), info_bn("bom.boxnote"))?
+    let md = docling.markdown.write(doc, docling.markdown.Options {})?
+    assert(docling.text.find(md.view_of(), 0, "Chart") < md.len())
+}
+
+priv fn bn_rng(mut s: u64) -> u64 {
+    s = s ^ (s << 13)
+    s = s ^ (s >> 7)
+    s = s ^ (s << 17)
+    s
+}
+
+test "boxnote: mutation and hostile fuzz" {
+    let seed: [u8] = "{\"doc\":{\"type\":\"doc\",\"content\":[{\"type\":\"heading\",\"attrs\":{\"level\":1},\"content\":[{\"type\":\"text\",\"text\":\"T\"}]},{\"type\":\"ordered_list\",\"content\":[{\"type\":\"list_item\",\"content\":[{\"type\":\"paragraph\",\"content\":[{\"type\":\"text\",\"marks\":[{\"type\":\"strong\"}],\"text\":\"One\"}]}]}]},{\"type\":\"check_list\",\"content\":[{\"type\":\"check_list_item\",\"attrs\":{\"checked\":true},\"content\":[{\"type\":\"paragraph\",\"content\":[{\"type\":\"text\",\"text\":\"Done\"}]}]}]},{\"type\":\"code_block\",\"content\":[{\"type\":\"text\",\"text\":\"x=1\"}]}]}}"
+    let rng: u64 = 0xB07A_07E5_1122_3344
+    for _ in 0..80 {
+        let buf = seed.to_vec()
+        let ops = (bn_rng(mut rng) % 6) + 1
+        for _ in 0..ops {
+            let kind = bn_rng(mut rng) % 4
+            if kind == 0 && buf.len() > 0 {
+                let pos = bn_rng(mut rng) % buf.len()
+                buf[pos] = (bn_rng(mut rng) & 0xFF).to_u8()
+            } else if kind == 1 && buf.len() > 4 {
+                let pos = bn_rng(mut rng) % buf.len()
+                let _ = try buf.remove(pos)
+            } else if kind == 2 && buf.len() < 4096 {
+                let pos = bn_rng(mut rng) % (buf.len() + 1)
+                let _ = try buf.insert(pos, (bn_rng(mut rng) & 0xFF).to_u8())
+            } else if buf.len() > 2 {
+                let cut = bn_rng(mut rng) % buf.len()
+                buf.truncate(cut)
+            }
+        }
+        let _ = try convert(buf, info_bn("fuzz.boxnote"))
+    }
+}

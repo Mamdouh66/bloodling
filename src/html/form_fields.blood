@@ -1,0 +1,618 @@
+/// Finding the fields of a form (`_extract_form_region`).
+namespace docling.html
+
+/// An element whose id names it as a key, a marker or a value.
+@derive(Copy)
+priv struct Named {
+    priv tag: u32
+    priv order: u32
+    priv kind: FormId
+}
+
+/// A value of a key, with the number in its id, or the largest number if the id has none.
+@derive(Copy)
+priv struct Value {
+    priv index: u64
+    priv order: u32
+    priv tag: u32
+}
+
+/// The elements for one key: a range of the sorted `Named`s.
+@derive(Copy)
+priv struct KeyGroup {
+    priv from: u64
+    priv to: u64
+    priv order: u32
+}
+
+/// The key in an id such as `keyN_marker`.
+priv fn key_of(d: Dom, id: u32) -> [u8] {
+    let s = attr_text(d, id, A_ID)
+    s[3..classify(s).key_end]
+}
+
+priv fn value_index(d: Dom, id: u32) -> u64 {
+    let s = docling.text.strip(attr_text(d, id, A_ID))
+    let n: u64 = 0
+    for b in s[classify(s).key_end + 6..] {
+        if !std.text.is_ascii_digit(b) { return 0xFFFF_FFFF_FFFF_FFFF }
+        if n < 0xFFFF_FFFF_FFFF_FFF { n = n * 10 + (b - '0').to_u64() }
+    }
+    n
+}
+
+/// Add the fields of the form `tag` to `Forms.fields`, and the numbers of the ids that they use to
+/// `used`.
+priv fn find_fields(mut c: Conv, d: Dom, form: u32, mut used: Vec<u32>) {
+    let tags: Vec<u32> = []
+    let named: Vec<Named> = []
+    let k = following(d, form, form)
+    while k != NONE {
+        let n = d.nodes[k.to_u64()]
+        if n.kind == K_TAG && (n.bits & N_INVISIBLE) == 0 {
+            tags.push(k)
+            let order = tags.len().to_u32()
+            c.forms.order[k.to_u64()] = order
+            if (n.bits & N_SEMANTIC) != 0 { named.push(Named { tag: k, order, kind: classify(attr_text(d, k, A_ID)).kind }) }
+        }
+        // A form in this one has its own fields.
+        k = if (n.bits & N_FORM) != 0 { following_outside(d, k, form) } else { following(d, k, form) }
+    }
+    named.sort_by(|a, b| match key_of(d, a.tag).cmp(key_of(d, b.tag)) {
+        .Equal => a.order.cmp(b.order),
+        o => o,
+    })
+    let groups: Vec<KeyGroup> = []
+    let i: u64 = 0
+    while i < named.len() {
+        let from = i
+        i += 1
+        while i < named.len() && key_of(d, named[i].tag).eq(key_of(d, named[from].tag)) { i += 1 }
+        groups.push(KeyGroup { from, to: i, order: named[from].order })
+    }
+    groups.sort_by(|a, b| a.order.cmp(b.order))
+    c.forms.stamp += 1
+    let this_form = c.forms.stamp
+    for g in groups {
+        if is_over(c) { return }
+        find_field(mut c, d, named[g.from..g.to], this_form, mut used)
+    }
+    find_loose_inputs(mut c, d, tags, mut used)
+}
+
+/// `_is_value_in_key_scope`
+priv fn in_scope(d: Dom, key: u32, id: u32) -> bool {
+    is_inside(d, id, key) || d.nodes[key.to_u64()].parent == d.nodes[id.to_u64()].parent
+}
+
+priv fn depth_of(d: Dom, id: u32) -> u32 {
+    let n: u32 = 0
+    let k = d.nodes[id.to_u64()].parent
+    while k != NONE { n += 1; k = d.nodes[k.to_u64()].parent }
+    n
+}
+
+/// How many steps up and down the tree lie between two elements.
+priv fn distance(d: Dom, a: u32, b: u32) -> u32 {
+    let x = a
+    let y = b
+    let dx = depth_of(d, a)
+    let dy = depth_of(d, b)
+    let steps: u32 = 0
+    while x != y {
+        if dx >= dy { x = d.nodes[x.to_u64()].parent; dx -= 1 } else { y = d.nodes[y.to_u64()].parent; dy -= 1 }
+        steps += 1
+    }
+    steps
+}
+
+priv fn cell_of(d: Dom, id: u32) -> u32 {
+    let k = d.nodes[id.to_u64()].parent
+    while k != NONE && !is_cell(d, k) { k = d.nodes[k.to_u64()].parent }
+    k
+}
+
+/// Whether tables come between a key and a value (`_should_ignore_table_kv_link`).
+priv fn is_apart(d: Dom, key: u32, id: u32) -> bool {
+    let table = find_parent(d, key, T_TABLE)
+    if table != find_parent(d, id, T_TABLE) { return true }
+    if table == NONE { return false }
+    let a = cell_of(d, key)
+    let b = cell_of(d, id)
+    if a == NONE || b == NONE { return true }
+    if a == b { return false }
+    let row = find_parent(d, a, T_TR)
+    if row != NONE && row == find_parent(d, b, T_TR) { return false }
+    distance(d, a, b) > 4
+}
+
+/// The values of a key: the best element for each number (`_select_form_value_entries`).
+priv fn pick_values(d: Dom, key: u32, anchor: u32, mut values: Vec<Value>) {
+    values.sort_by(|a, b| match a.index.cmp(b.index) {
+        .Equal => a.order.cmp(b.order),
+        o => o,
+    })
+    let w: u64 = 0
+    let i: u64 = 0
+    while i < values.len() {
+        let best = values[i]
+        let index = best.index
+        i += 1
+        if index != 0xFFFF_FFFF_FFFF_FFFF && i < values.len() && values[i].index == index {
+            let rank = rank_of(d, key, anchor, best.tag)
+            while i < values.len() && values[i].index == index {
+                let r = rank_of(d, key, anchor, values[i].tag)
+                if r < rank { best = values[i]; rank = r }
+                i += 1
+            }
+        }
+        values[w] = best
+        w += 1
+    }
+    values.truncate(w)
+}
+
+/// How far an element is from its key, with the smallest best: first its scope, then the steps, then
+/// whether it is an input.
+priv fn rank_of(d: Dom, key: u32, anchor: u32, id: u32) -> u64 {
+    let far: u64 = if key != NONE && !in_scope(d, key, id) { 1 } else { 0 }
+    let steps: u64 = if anchor == NONE { 0 } else { distance(d, anchor, id).to_u64() }
+    let other: u64 = if has(d, id, F_FORM_CONTROL) || (d.nodes[id.to_u64()].bits & N_CHECK_ANY) != 0 { 0 } else { 1 }
+    (far << 40) | (steps << 1) | other
+}
+
+/// The text in `Conv.text` on one line: as it is, and cleaned (`_normalize_form_text`).
+priv fn form_words(mut c: Conv) -> (docling.doc.Span, docling.doc.Span) {
+    c.left -= c.text.len().to_i64()
+    let from = c.doc.pool.len()
+    docling.text.push_collapsed(mut c.doc.pool, c.text)
+    clear_runs(mut c)
+    let all = since(c, from)
+    let orig = trim_span(c, all)
+    (orig, clean_span(mut c, orig))
+}
+
+/// Make the field of one key out of the elements that name it.
+priv fn find_field(mut c: Conv, d: Dom, named: [Named], this_form: u32, mut used: Vec<u32>) {
+    let key = NONE
+    let key_order = named[0].order
+    let markers: Vec<Named> = []
+    let values: Vec<Value> = []
+    for n in named {
+        match n.kind {
+            .Key => if key == NONE { key = n.tag; key_order = n.order },
+            .Marker => markers.push(n),
+            .Value => values.push(Value { index: value_index(d, n.tag), order: n.order, tag: n.tag }),
+            .None => {},
+        }
+    }
+    let mark = Named { tag: NONE, order: 0, kind: .None }
+    if markers.len() > 0 {
+        mark = markers[0]
+        if key != NONE {
+            for m in markers { if in_scope(d, key, m.tag) { mark = m; break } }
+        }
+    }
+    if key != NONE { values.retain(|v| !is_apart(d, key, v.tag)) }
+    pick_values(d, key, if key != NONE { key } else { mark.tag }, mut values)
+    if key != NONE && (d.nodes[key.to_u64()].bits & N_CHECK_ANY) != 0 && !values.any(|v| v.tag == key) {
+        values.push(Value { index: 0, order: key_order, tag: key })
+        values.sort_by(|a, b| match a.index.cmp(b.index) {
+            .Equal => a.order.cmp(b.order),
+            o => o,
+        })
+    }
+    c.forms.stamp += 1
+    let field = Field { key, key_order, marker: Part { tag: NONE, order: mark.order, orig: docling.doc.EMPTY, text: docling.doc.EMPTY, label: .Marker } }
+    if mark.tag != NONE {
+        clear_runs(mut c)
+        push_text(mut c.text, d, mark.tag)
+        let (orig, text) = form_words(mut c)
+        if text.len > 0 {
+            field.marker.tag = mark.tag
+            field.marker.orig = orig
+            field.marker.text = text
+        }
+        use_id(c, mut used, mark.tag)
+    }
+    if key != NONE {
+        let (orig, text) = key_words(mut c, d, key, values, field.marker.tag)
+        if !(values.len() > 8 && text.len > 120 && docling.text.count_chars(c.doc.get(text)) > 120) {
+            field.key_orig = orig
+            field.key_text = text
+        }
+    }
+    if field.marker.tag == NONE && field.key_text.len == 0 && values.len() == 0 { return }
+    let from = c.forms.parts.len()
+    let labels = c.forms.labels.len()
+    field.values = from.to_u32()
+    for i in 0..values.len() {
+        let v = values[i]
+        let part = read_value(mut c, d, v)
+        c.forms.parts.push(part)
+        use_id(c, mut used, v.tag)
+    }
+    merge_values(mut c, d, from)
+    field.texts = c.forms.parts.len().to_u32()
+    // Note what belongs to the field, and look around it for loose texts.
+    let stamp = c.forms.stamp
+    for i in labels..c.forms.labels.len() { c.forms.notes[c.forms.labels[i].to_u64()].label = stamp }
+    for v in values { note_part(mut c.forms, d, v.tag) }
+    if key != NONE { note_part(mut c.forms, d, key) }
+    if field.marker.tag != NONE { note_part(mut c.forms, d, field.marker.tag) }
+    if key != NONE { find_texts(mut c, d, key, this_form) }
+    if field.marker.tag != NONE { find_texts(mut c, d, field.marker.tag, this_form) }
+    for i in from..field.texts.to_u64() {
+        let t = c.forms.parts[i].tag
+        find_texts(mut c, d, t, this_form)
+    }
+    field.end = c.forms.parts.len().to_u32()
+    c.forms.fields.push(field)
+    if key != NONE { use_id(c, mut used, key) }
+}
+
+priv fn use_id(c: Conv, mut used: Vec<u32>, tag: u32) {
+    let num = c.forms.num[tag.to_u64()]
+    if num != NONE { used.push(num) }
+}
+
+/// The text of a key, without its marker and values.
+priv fn key_words(mut c: Conv, d: Dom, key: u32, values: [Value], marker: u32) -> (docling.doc.Span, docling.doc.Span) {
+    clear_runs(mut c)
+    if has(d, key, F_FORM_CONTROL) {
+        push_control(mut c, d, key)
+        return form_words(mut c)
+    }
+    let inside: u32 = 0
+    if (d.nodes[key.to_u64()].bits & S_SEMANTIC) != 0 {
+        let k = following(d, key, key)
+        while k != NONE && inside < 4 {
+            if d.nodes[k.to_u64()].kind == K_TAG && (d.nodes[k.to_u64()].bits & N_SEMANTIC) != 0
+                && (classify(attr_text(d, k, A_ID)).kind is .Value)
+            {
+                inside += 1
+            }
+            k = following(d, k, key)
+        }
+    }
+    if inside > 3 {
+        let k = d.nodes[key.to_u64()].first
+        while k != NONE {
+            if d.nodes[k.to_u64()].kind != K_TAG { c.text.push_bytes(text_of(d, k)) }
+            k = d.nodes[k.to_u64()].next
+        }
+        return form_words(mut c)
+    }
+    for v in values { want(mut c.forms, v.tag, true) }
+    if marker != NONE { want(mut c.forms, marker, true) }
+    push_key_text(mut c, d, key)
+    for v in values { want(mut c.forms, v.tag, false) }
+    if marker != NONE { want(mut c.forms, marker, false) }
+    form_words(mut c)
+}
+
+priv fn want(mut f: Forms, tag: u32, yes: bool) {
+    let num = f.num[tag.to_u64()]
+    if num != NONE { f.wanted[num.to_u64()] = yes }
+}
+
+/// `_extract_text_excluding_ids`, which leaves the marks of line breaks in.
+priv fn push_key_text(mut c: Conv, d: Dom, id: u32) {
+    let n = d.nodes[id.to_u64()]
+    if n.kind != K_TAG { c.text.push_bytes(text_of(d, id)); return }
+    let num = c.forms.num[id.to_u64()]
+    if num != NONE && c.forms.wanted[num.to_u64()] { return }
+    let k = n.first
+    while k != NONE {
+        push_key_text(mut c, d, k)
+        k = d.nodes[k.to_u64()].next
+    }
+    if n.tag == T_P || n.tag == T_LI { c.text.push_byte(' ') }
+}
+
+priv fn read_value(mut c: Conv, d: Dom, v: Value) -> Part {
+    let fillable = is_fillable(d, v.tag)
+    if (d.nodes[v.tag.to_u64()].bits & N_CHECK_ANY) != 0 {
+        let label = check_label(mut c, d, v.tag)
+        let text = check_text(mut c, d, v.tag, true)
+        return Part { tag: v.tag, order: v.order, orig: text, text, label, fillable }
+    }
+    clear_runs(mut c)
+    push_value(mut c, d, v.tag)
+    let (orig, text) = form_words(mut c)
+    Part { tag: v.tag, order: v.order, orig, text, label: .FieldValue, fillable }
+}
+
+/// Whether a value is there to be filled in (`_infer_form_value_kind`).
+priv fn is_fillable(d: Dom, id: u32) -> bool {
+    let bits = d.nodes[id.to_u64()].bits
+    if (bits & (N_CHECK_ANY | S_INPUT | S_CUSTOM)) != 0 || has(d, id, F_FORM_CONTROL) { return true }
+    let classes = attr_text(d, id, A_CLASS)
+    let at: u64 = 0
+    while true {
+        let w = next_word(classes, mut at)
+        if w.len() == 0 { break }
+        if w.eq("input") || w.eq("input-box") || w.eq("input-field") || w.eq("input_field") || w.eq("text-box")
+            || w.eq("textbox") || w.eq("form-control") || w.ends_with("-input") || w.ends_with("_input")
+            || w.ends_with("-input-box")
+        {
+            return true
+        }
+    }
+    has_control(d, id)
+}
+
+/// Whether an `<input>`, `<select>` or `<textarea>` is inside.
+priv fn has_control(d: Dom, id: u32) -> bool {
+    let bits = d.nodes[id.to_u64()].bits
+    if (bits & S_INPUT) != 0 { return true }
+    if (bits & S_TAG) == 0 { return false }
+    let k = following(d, id, id)
+    while k != NONE {
+        if has(d, k, F_FORM_CONTROL) { return true }
+        k = following(d, k, id)
+    }
+    false
+}
+
+/// Append the text of a value to `Conv.text` (`_extract_form_value_text`).
+priv fn push_value(mut c: Conv, d: Dom, id: u32) {
+    if has(d, id, F_FORM_CONTROL) { push_control(mut c, d, id); return }
+    if !has_control(d, id) { push_text(mut c.text, d, id); return }
+    push_mixed(mut c, d, id)
+}
+
+priv fn push_mixed(mut c: Conv, d: Dom, id: u32) {
+    let n = d.nodes[id.to_u64()]
+    if n.kind != K_TAG { c.text.push_bytes(text_of(d, id)); return }
+    if (n.bits & N_INVISIBLE) != 0 { return }
+    if has(d, id, F_FORM_CONTROL) {
+        push_control(mut c, d, id)
+        c.text.push_byte(' ')
+        return
+    }
+    let k = n.first
+    while k != NONE {
+        push_mixed(mut c, d, k)
+        k = d.nodes[k.to_u64()].next
+    }
+    match n.tag {
+        T_P | T_LI | T_DIV | T_LABEL | T_SPAN | T_TD | T_TH | T_TR => c.text.push_byte(' '),
+        _ => {},
+    }
+}
+
+/// Append what an `<input>`, `<select>` or `<textarea>` shows (`_extract_input_like_text`).
+priv fn push_control(mut c: Conv, d: Dom, id: u32) {
+    let tag = d.nodes[id.to_u64()].tag
+    if tag == T_INPUT {
+        for name in [A_VALUE, A_PLACEHOLDER, A_NAME] {
+            let s = docling.text.strip(attr_text(d, id, name))
+            if s.len() > 0 { c.text.push_bytes(s); return }
+        }
+        return
+    }
+    if tag == T_TEXTAREA { push_stripped(mut c.text, d, id); return }
+    let chosen = NONE
+    let k = following(d, id, id)
+    while k != NONE {
+        if is_tag(d, k, T_OPTION) {
+            if has_attr(d, k, A_SELECTED) { chosen = k; break }
+            if chosen == NONE { chosen = k }
+        }
+        k = following(d, k, id)
+    }
+    if chosen != NONE {
+        if push_stripped(mut c.text, d, chosen) { return }
+        let s = docling.text.strip(attr_text(d, chosen, A_VALUE))
+        if s.len() > 0 { c.text.push_bytes(s); return }
+    }
+    c.text.push_bytes(docling.text.strip(attr_text(d, id, A_VALUE)))
+}
+
+/// Append `get_text(..).strip()`. Return whether there is any.
+priv fn push_stripped(mut out: std.bytes.Bytes, d: Dom, id: u32) -> bool {
+    let t = std.bytes.Bytes.new()
+    push_text(mut t, d, id)
+    let s = docling.text.strip(t)
+    out.push_bytes(s)
+    s.len() > 0
+}
+
+/// Join neighbors with one character each, such as the boxes of a date
+/// (`_merge_adjacent_form_values`).
+priv fn merge_values(mut c: Conv, d: Dom, from: u64) {
+    let n = c.forms.parts.len()
+    if n < from + 2 { return }
+    let w = from
+    let is_run = is_one_char(c, c.forms.parts[from].text)
+    for i in from + 1..n {
+        let v = c.forms.parts[i]
+        let u = c.forms.parts[w]
+        let one = is_one_char(c, v.text)
+        if is_run && one && (u.label is .FieldValue) && (v.label is .FieldValue) && u.fillable == v.fillable
+            && d.nodes[u.tag.to_u64()].parent == d.nodes[v.tag.to_u64()].parent
+        {
+            let text = join(mut c, u.text, v.text)
+            let orig = join(mut c, u.orig, v.orig)
+            c.forms.parts[w].text = text
+            c.forms.parts[w].orig = orig
+            if v.order < u.order { c.forms.parts[w].order = v.order }
+        } else {
+            w += 1
+            c.forms.parts[w] = v
+            is_run = one
+        }
+    }
+    c.forms.parts.truncate(w + 1)
+}
+
+priv fn is_one_char(c: Conv, s: docling.doc.Span) -> bool {
+    s.len > 0 && s.len < 5 && docling.text.count_chars(c.doc.get(s)) == 1
+}
+
+priv fn join(mut c: Conv, a: docling.doc.Span, b: docling.doc.Span) -> docling.doc.Span {
+    let both = c.doc.get(a).to_vec()
+    both.push_bytes(c.doc.get(b))
+    c.doc.put(both)
+}
+
+/// Note that an element is a part of the field, in it and in everything around it.
+priv fn note_part(mut f: Forms, d: Dom, tag: u32) {
+    let stamp = f.stamp
+    f.notes[tag.to_u64()].part = stamp
+    let child = tag
+    while true {
+        let up = d.nodes[child.to_u64()].parent
+        if up == NONE { return }
+        let n = f.notes[up.to_u64()]
+        let known = n.holds == stamp
+        if !known || f.pos[child.to_u64()] < f.pos[n.low.to_u64()] { f.notes[up.to_u64()].low = child }
+        if !known || f.pos[child.to_u64()] > f.pos[n.high.to_u64()] { f.notes[up.to_u64()].high = child }
+        f.notes[up.to_u64()].holds = stamp
+        child = up
+    }
+}
+
+/// Look for texts next to a part of the field, in the elements around it, and add them to the field.
+priv fn find_texts(mut c: Conv, d: Dom, tag: u32, this_form: u32) {
+    let up = d.nodes[tag.to_u64()].parent
+    for _ in 0..3 {
+        if up == NONE { return }
+        if c.forms.notes[up.to_u64()].scanned != c.forms.stamp {
+            c.forms.notes[up.to_u64()].scanned = c.forms.stamp
+            scan_children(mut c, d, up, this_form)
+        }
+        let n = d.nodes[up.to_u64()]
+        if (n.bits & N_FORM) != 0 || n.tag == T_TABLE || n.tag == T_TR || has(d, up, F_SECTION_ROWS) { return }
+        up = n.parent
+    }
+}
+
+/// Look at the children from one before the first that has a part of the field to one after the last.
+priv fn scan_children(mut c: Conv, d: Dom, up: u32, this_form: u32) {
+    let note = c.forms.notes[up.to_u64()]
+    if note.holds != c.forms.stamp { return }
+    let k = d.nodes[note.low.to_u64()].prev
+    while k != NONE && d.nodes[k.to_u64()].kind != K_TAG { k = d.nodes[k.to_u64()].prev }
+    if k == NONE { k = note.low }
+    let past = false
+    while k != NONE && !is_over(c) {
+        c.left -= 1
+        if d.nodes[k.to_u64()].kind == K_TAG {
+            loose_text(mut c, d, k, this_form)
+            if past { return }
+        }
+        if k == note.high { past = true }
+        k = d.nodes[k.to_u64()].next
+    }
+}
+
+/// Add an element to the texts of the field if it is one.
+priv fn loose_text(mut c: Conv, d: Dom, id: u32, this_form: u32) {
+    let note = c.forms.notes[id.to_u64()]
+    let stamp = c.forms.stamp
+    let bits = d.nodes[id.to_u64()].bits
+    if note.part == stamp || note.holds == stamp || note.label == stamp || note.assigned == this_form
+        || (bits & (N_INVISIBLE | N_SEMANTIC)) != 0
+    {
+        return
+    }
+    if !is_loose_text(mut c, d, id) { return }
+    clear_runs(mut c)
+    push_text_without(mut c, d, id, NONE, true)
+    let label: docling.doc.Label = .Text
+    let orig = docling.doc.EMPTY
+    let text = docling.doc.EMPTY
+    if (bits & N_CUSTOM) != 0 {
+        text = check_words(mut c)
+        orig = text
+        label = check_label(mut c, d, id)
+    } else {
+        let (o, t) = form_words(mut c)
+        orig = o
+        text = t
+        if t.len == 0 { return }
+    }
+    let order = c.forms.order[id.to_u64()]
+    if order == 0 { return }
+    c.forms.parts.push(Part { tag: id, order, orig, text, label })
+    c.forms.notes[id.to_u64()].assigned = this_form
+}
+
+/// `_is_simple_extra_text_candidate`
+priv fn is_loose_text(mut c: Conv, d: Dom, id: u32) -> bool {
+    let classes = attr_text(d, id, A_CLASS)
+    let at: u64 = 0
+    while true {
+        let w = next_word(classes, mut at)
+        if w.len() == 0 { break }
+        if w.eq("title") || w.ends_with("-header") || w.ends_with("_header") || w.ends_with("-title") || w.ends_with("_title") {
+            return false
+        }
+    }
+    if has(d, id, F_HEADING) { return false }
+    let bits = d.nodes[id.to_u64()].bits
+    if (bits & N_CHECK_ANY) != 0 { return true }
+    if (bits & S_SEMANTIC) != 0 { return false }
+    let children: u32 = 0
+    let own_text = false
+    let k = d.nodes[id.to_u64()].first
+    while k != NONE {
+        if d.nodes[k.to_u64()].kind == K_TAG { children += 1 } else if !docling.text.is_blank(text_of(d, k)) { own_text = true }
+        k = d.nodes[k.to_u64()].next
+    }
+    if children > 3 && !own_text { return false }
+    clear_runs(mut c)
+    push_text_without(mut c, d, id, NONE, false)
+    let (_, text) = form_words(mut c)
+    text.len > 0 && !(children > 1 && text.len > 140 && docling.text.count_chars(c.doc.get(text)) > 140)
+}
+
+/// Make fields without a key out of the text inputs that have no id. Inputs next to each other share
+/// one.
+priv fn find_loose_inputs(mut c: Conv, d: Dom, tags: [u32], mut used: Vec<u32>) {
+    let from = c.forms.parts.len()
+    let near = NONE
+    let last: u32 = 0
+    for i in 0..tags.len() {
+        let id = tags[i]
+        if !is_tag(d, id, T_INPUT) || c.forms.num[id.to_u64()] != NONE || !is_text_input(attr_text(d, id, A_TYPE)) { continue }
+        let order = i.to_u32() + 1
+        let up = d.nodes[id.to_u64()].parent
+        if c.forms.parts.len() > from && (up != near || order - last > 3) {
+            end_loose(mut c, d, from)
+            from = c.forms.parts.len()
+        }
+        if c.forms.parts.len() == from { near = up }
+        last = order
+        clear_runs(mut c)
+        push_control(mut c, d, id)
+        let (orig, text) = form_words(mut c)
+        c.forms.parts.push(Part { tag: id, order, orig, text, label: .FieldValue, fillable: true })
+        // Upstream gives such an input an id of its own.
+        new_num(mut c.forms)
+        c.forms.num[id.to_u64()] = c.forms.heads.len().to_u32() - 1
+        use_id(c, mut used, id)
+    }
+    if c.forms.parts.len() > from { end_loose(mut c, d, from) }
+}
+
+priv fn end_loose(mut c: Conv, d: Dom, from: u64) {
+    merge_values(mut c, d, from)
+    let end = c.forms.parts.len().to_u32()
+    let none = Part { tag: NONE, order: 0, orig: docling.doc.EMPTY, text: docling.doc.EMPTY, label: .Marker }
+    c.forms.fields.push(Field { key_order: c.forms.parts[from].order, marker: none, values: from.to_u32(), texts: end, end })
+}
+
+/// `_is_generic_text_input_candidate`, for a type.
+priv fn is_text_input(kind: [u8]) -> bool {
+    let t = docling.text.strip(kind)
+    for other in [
+        "hidden", "checkbox", "radio", "submit", "button", "reset", "file", "image", "color", "range", "date",
+        "datetime-local", "month", "time", "week",
+    ] {
+        if t.len() == other.len() && t.eq_ignore_ascii_case(0, t.len(), other) { return false }
+    }
+    true
+}

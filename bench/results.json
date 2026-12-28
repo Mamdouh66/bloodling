@@ -1,0 +1,669 @@
+{
+  "project": "bloodling",
+  "upstream": {
+    "name": "Docling",
+    "version": "2.159.2",
+    "runtime": "Python 3.12.13"
+  },
+  "machine": "Apple M4 Pro, 14 cores, 48 GB, macOS",
+  "blood": "0.0.25",
+  "commit": "0fa0d67",
+  "date": "2026-12-28",
+  "metrics": [
+    {
+      "id": "batch",
+      "label": "Mixed documents, all cores",
+      "unit": "files/s",
+      "before": 210.7513,
+      "after": 24622.8216,
+      "higher_is_better": true,
+      "headline": true,
+      "runs": 5,
+      "before_spread": [
+        187.8745,
+        212.423
+      ],
+      "after_spread": [
+        24008.9569,
+        24772.2828
+      ],
+      "how": "151 test files of 13 formats to Markdown in warm processes: 14 threads here, a pool of 14 processes for Docling; reading the files is included."
+    },
+    {
+      "id": "format_docx",
+      "label": "DOCX, one core",
+      "unit": "files/s",
+      "before": 92.235,
+      "after": 3387.103,
+      "higher_is_better": true,
+      "headline": false,
+      "runs": 5,
+      "before_spread": [
+        91.9015,
+        92.713
+      ],
+      "after_spread": [
+        3377.1949,
+        3409.6358
+      ],
+      "how": "38 of upstream's test files, 4.92 MB together, to Markdown, over and over in one warm process with one thread."
+    },
+    {
+      "id": "format_pptx",
+      "label": "PPTX, one core",
+      "unit": "files/s",
+      "before": 133.3487,
+      "after": 6260.3962,
+      "higher_is_better": true,
+      "headline": false,
+      "runs": 5,
+      "before_spread": [
+        123.1774,
+        139.8478
+      ],
+      "after_spread": [
+        6045.0007,
+        6771.02
+      ],
+      "how": "9 of upstream's test files, 0.39 MB together, to Markdown, over and over in one warm process with one thread."
+    },
+    {
+      "id": "format_xlsx",
+      "label": "XLSX, one core",
+      "unit": "files/s",
+      "before": 159.9961,
+      "after": 6405.1339,
+      "higher_is_better": true,
+      "headline": false,
+      "runs": 5,
+      "before_spread": [
+        143.1395,
+        161.6817
+      ],
+      "after_spread": [
+        6147.553,
+        6441.9604
+      ],
+      "how": "14 of upstream's test files, 0.90 MB together, to Markdown, over and over in one warm process with one thread."
+    },
+    {
+      "id": "format_html",
+      "label": "HTML, one core",
+      "unit": "files/s",
+      "before": 126.1585,
+      "after": 22903.1176,
+      "higher_is_better": true,
+      "headline": false,
+      "runs": 5,
+      "before_spread": [
+        124.7906,
+        142.2139
+      ],
+      "after_spread": [
+        22519.091,
+        23264.8072
+      ],
+      "how": "33 of upstream's test files, 0.29 MB together, to Markdown, over and over in one warm process with one thread."
+    },
+    {
+      "id": "format_md",
+      "label": "Markdown, one core",
+      "unit": "files/s",
+      "before": 261.6126,
+      "after": 48551.5656,
+      "higher_is_better": true,
+      "headline": false,
+      "runs": 5,
+      "before_spread": [
+        238.6252,
+        264.5637
+      ],
+      "after_spread": [
+        48292.3343,
+        48721.8114
+      ],
+      "how": "11 of upstream's test files, 0.01 MB together, to Markdown, over and over in one warm process with one thread."
+    },
+    {
+      "id": "format_csv",
+      "label": "CSV, one core",
+      "unit": "files/s",
+      "before": 1600.7844,
+      "after": 84269.2348,
+      "higher_is_better": true,
+      "headline": false,
+      "runs": 5,
+      "before_spread": [
+        1591.5925,
+        1604.509
+      ],
+      "after_spread": [
+        83935.8616,
+        84672.7594
+      ],
+      "how": "9 of upstream's test files, 0.00 MB together, to Markdown, over and over in one warm process with one thread."
+    },
+    {
+      "id": "format_asciidoc",
+      "label": "AsciiDoc, one core",
+      "unit": "files/s",
+      "before": 544.3284,
+      "after": 54721.0903,
+      "higher_is_better": true,
+      "headline": false,
+      "runs": 5,
+      "before_spread": [
+        543.5595,
+        546.8736
+      ],
+      "after_spread": [
+        54119.9469,
+        54949.0266
+      ],
+      "how": "5 of upstream's test files, 0.00 MB together, to Markdown, over and over in one warm process with one thread."
+    },
+    {
+      "id": "format_webvtt",
+      "label": "WebVTT, one core",
+      "unit": "files/s",
+      "before": 697.6003,
+      "after": 83288.546,
+      "higher_is_better": true,
+      "headline": false,
+      "runs": 5,
+      "before_spread": [
+        630.3398,
+        699.2487
+      ],
+      "after_spread": [
+        83012.6427,
+        83839.4046
+      ],
+      "how": "4 of upstream's test files, 0.00 MB together, to Markdown, over and over in one warm process with one thread."
+    },
+    {
+      "id": "format_epub",
+      "label": "EPUB, one core",
+      "unit": "files/s",
+      "before": 24.7766,
+      "after": 2868.549,
+      "higher_is_better": true,
+      "headline": false,
+      "runs": 5,
+      "before_spread": [
+        22.8299,
+        25.1763
+      ],
+      "after_spread": [
+        2849.8208,
+        2893.214
+      ],
+      "how": "1 of upstream's test files, 0.40 MB together, to Markdown, over and over in one warm process with one thread."
+    },
+    {
+      "id": "format_jats",
+      "label": "JATS, one core",
+      "unit": "files/s",
+      "before": 26.221,
+      "after": 2597.2649,
+      "higher_is_better": true,
+      "headline": false,
+      "runs": 5,
+      "before_spread": [
+        25.7687,
+        28.912
+      ],
+      "after_spread": [
+        2508.7833,
+        2616.2962
+      ],
+      "how": "7 of upstream's test files, 0.94 MB together, to Markdown, over and over in one warm process with one thread."
+    },
+    {
+      "id": "format_uspto",
+      "label": "USPTO patents, one core",
+      "unit": "files/s",
+      "before": 8.2303,
+      "after": 905.8764,
+      "higher_is_better": true,
+      "headline": false,
+      "runs": 5,
+      "before_spread": [
+        7.8751,
+        8.4058
+      ],
+      "after_spread": [
+        904.2595,
+        910.7602
+      ],
+      "how": "9 of upstream's test files, 1.76 MB together, to Markdown, over and over in one warm process with one thread."
+    },
+    {
+      "id": "format_odf",
+      "label": "OpenDocument, one core",
+      "unit": "files/s",
+      "before": 8.3647,
+      "after": 1855.4497,
+      "higher_is_better": true,
+      "headline": false,
+      "runs": 5,
+      "before_spread": [
+        8.3127,
+        8.3933
+      ],
+      "after_spread": [
+        1830.0801,
+        1886.4578
+      ],
+      "how": "6 of upstream's test files, 4.99 MB together, to Markdown, over and over in one warm process with one thread."
+    },
+    {
+      "id": "format_latex",
+      "label": "LaTeX, one core",
+      "unit": "files/s",
+      "before": 2.0935,
+      "after": 303.2474,
+      "higher_is_better": true,
+      "headline": false,
+      "runs": 5,
+      "before_spread": [
+        2.0888,
+        2.1133
+      ],
+      "after_spread": [
+        299.5464,
+        303.7491
+      ],
+      "how": "5 of upstream's test files, 0.69 MB together, to Markdown, over and over in one warm process with one thread."
+    },
+    {
+      "id": "large_long_docx",
+      "label": "Large DOCX file, one core",
+      "unit": "ms",
+      "before": 8197.4125,
+      "after": 20.9956,
+      "higher_is_better": false,
+      "headline": true,
+      "runs": 5,
+      "before_spread": [
+        7763.5844,
+        8834.7846
+      ],
+      "after_spread": [
+        20.8467,
+        21.2171
+      ],
+      "how": "long.docx from bench/generate.py, 1.3 MB, to Markdown in one warm process with one thread."
+    },
+    {
+      "id": "large_long_pptx",
+      "label": "Large PPTX file, one core",
+      "unit": "ms",
+      "before": 1709.7041,
+      "after": 6.4232,
+      "higher_is_better": false,
+      "headline": false,
+      "runs": 5,
+      "before_spread": [
+        1676.298,
+        1750.3606
+      ],
+      "after_spread": [
+        6.3826,
+        6.7559
+      ],
+      "how": "long.pptx from bench/generate.py, 0.6 MB, to Markdown in one warm process with one thread."
+    },
+    {
+      "id": "large_big_xlsx",
+      "label": "Large XLSX file, one core",
+      "unit": "ms",
+      "before": 8174.7161,
+      "after": 88.2442,
+      "higher_is_better": false,
+      "headline": false,
+      "runs": 5,
+      "before_spread": [
+        7923.6293,
+        8454.5944
+      ],
+      "after_spread": [
+        87.7479,
+        89.001
+      ],
+      "how": "big.xlsx from bench/generate.py, 3.4 MB, to Markdown in one warm process with one thread."
+    },
+    {
+      "id": "large_large_html",
+      "label": "Large HTML file, one core",
+      "unit": "ms",
+      "before": 8990.8984,
+      "after": 36.3692,
+      "higher_is_better": false,
+      "headline": false,
+      "runs": 5,
+      "before_spread": [
+        8912.371,
+        9681.1246
+      ],
+      "after_spread": [
+        36.3343,
+        36.5662
+      ],
+      "how": "large.html from bench/generate.py, 7.9 MB, to Markdown in one warm process with one thread."
+    },
+    {
+      "id": "large_long_md",
+      "label": "Large Markdown file, one core",
+      "unit": "ms",
+      "before": 8753.2383,
+      "after": 22.8951,
+      "higher_is_better": false,
+      "headline": false,
+      "runs": 5,
+      "before_spread": [
+        8517.3055,
+        9281.554
+      ],
+      "after_spread": [
+        22.6355,
+        23.0765
+      ],
+      "how": "long.md from bench/generate.py, 5.4 MB, to Markdown in one warm process with one thread."
+    },
+    {
+      "id": "large_big_csv",
+      "label": "Large CSV file, one core",
+      "unit": "ms",
+      "before": 5476.3277,
+      "after": 82.275,
+      "higher_is_better": false,
+      "headline": false,
+      "runs": 5,
+      "before_spread": [
+        5205.0132,
+        5884.6214
+      ],
+      "after_spread": [
+        82.1639,
+        84.2758
+      ],
+      "how": "big.csv from bench/generate.py, 5.4 MB, to Markdown in one warm process with one thread."
+    },
+    {
+      "id": "folder_rate",
+      "label": "10,000 real files, all cores",
+      "unit": "files/s",
+      "before": 94.6926,
+      "after": 7441.2019,
+      "higher_is_better": true,
+      "headline": false,
+      "runs": 5,
+      "before_spread": [
+        85.2644,
+        114.7259
+      ],
+      "after_spread": [
+        6988.1112,
+        7600.287
+      ],
+      "how": "One command over a folder of 10,000 files, 355 MB, to Markdown files with embedded pictures, from start to exit, on all 14 cores. The files are real documents from the test data of Apache POI, Tika, LibreOffice and others (tests/compat/real). Both sides convert the same 9,831 and refuse the rest, which are damaged or encrypted. For Docling this is a pool of processes, because its own command converts one file after the other."
+    },
+    {
+      "id": "folder_wall",
+      "label": "10,000 real files, wall time",
+      "unit": "s",
+      "before": 105.6049,
+      "after": 1.3439,
+      "higher_is_better": false,
+      "headline": false,
+      "runs": 5,
+      "before_spread": [
+        87.1643,
+        117.2823
+      ],
+      "after_spread": [
+        1.3157,
+        1.431
+      ],
+      "how": "One command over a folder of 10,000 files, 355 MB, to Markdown files with embedded pictures, from start to exit, on all 14 cores. The files are real documents from the test data of Apache POI, Tika, LibreOffice and others (tests/compat/real). Both sides convert the same 9,831 and refuse the rest, which are damaged or encrypted. For Docling this is a pool of processes, because its own command converts one file after the other."
+    },
+    {
+      "id": "folder_cpu",
+      "label": "Processor time for 1,000 real files",
+      "unit": "s",
+      "before": 48.1964,
+      "after": 1.1031,
+      "higher_is_better": false,
+      "headline": false,
+      "runs": 5,
+      "before_spread": [
+        40.9522,
+        48.6708
+      ],
+      "after_spread": [
+        1.0767,
+        1.1181
+      ],
+      "how": "One command over a folder of 10,000 files, 355 MB, to Markdown files with embedded pictures, from start to exit, on all 14 cores. The files are real documents from the test data of Apache POI, Tika, LibreOffice and others (tests/compat/real). Both sides convert the same 9,831 and refuse the rest, which are damaged or encrypted. For Docling this is a pool of processes, because its own command converts one file after the other."
+    },
+    {
+      "id": "folder_memory",
+      "label": "10,000 real files, peak memory of all processes",
+      "unit": "MB",
+      "before": 5425.1505,
+      "after": 867.731,
+      "higher_is_better": false,
+      "headline": false,
+      "runs": 5,
+      "before_spread": [
+        5278.8411,
+        5805.8984
+      ],
+      "after_spread": [
+        841.4674,
+        883.3941
+      ],
+      "how": "One command over a folder of 10,000 files, 355 MB, to Markdown files with embedded pictures, from start to exit, on all 14 cores. The files are real documents from the test data of Apache POI, Tika, LibreOffice and others (tests/compat/real). Both sides convert the same 9,831 and refuse the rest, which are damaged or encrypted. For Docling this is a pool of processes, because its own command converts one file after the other."
+    },
+    {
+      "id": "cold",
+      "label": "Cold start, one small DOCX",
+      "unit": "ms",
+      "before": 1101.1056,
+      "after": 2.8951,
+      "higher_is_better": false,
+      "headline": false,
+      "runs": 10,
+      "before_spread": [
+        1050.601,
+        1213.5386
+      ],
+      "after_spread": [
+        2.607,
+        3.4405
+      ],
+      "how": "A new process that converts docx_list_resumed_numbering.docx (37 kB) to a Markdown file. For Docling this is a five-line script, not its command line tool, which loads more."
+    },
+    {
+      "id": "memory_docx_list_resumed_numbering",
+      "label": "Peak memory, docx_list_resumed_numbering.docx",
+      "unit": "MB",
+      "before": 195.33,
+      "after": 4.8988,
+      "higher_is_better": false,
+      "headline": false,
+      "runs": 5,
+      "before_spread": [
+        194.8221,
+        196.0018
+      ],
+      "after_spread": [
+        4.8988,
+        4.9316
+      ],
+      "how": "Largest resident size of a new process that converts docx_list_resumed_numbering.docx (0.04 MB) to a Markdown file."
+    },
+    {
+      "id": "memory_long",
+      "label": "Peak memory, long.docx",
+      "unit": "MB",
+      "before": 494.8132,
+      "after": 47.2515,
+      "higher_is_better": false,
+      "headline": false,
+      "runs": 5,
+      "before_spread": [
+        493.9121,
+        496.468
+      ],
+      "after_spread": [
+        47.2351,
+        47.2515
+      ],
+      "how": "Largest resident size of a new process that converts long.docx (1.27 MB) to a Markdown file."
+    },
+    {
+      "id": "memory_big",
+      "label": "Peak memory, big.xlsx",
+      "unit": "MB",
+      "before": 1730.5928,
+      "after": 81.9692,
+      "higher_is_better": false,
+      "headline": false,
+      "runs": 5,
+      "before_spread": [
+        1730.0685,
+        1732.1656
+      ],
+      "after_spread": [
+        81.9692,
+        81.9692
+      ],
+      "how": "Largest resident size of a new process that converts big.xlsx (3.44 MB) to a Markdown file."
+    },
+    {
+      "id": "size",
+      "label": "Install size",
+      "unit": "MB",
+      "before": 205.6242,
+      "after": 6.1389,
+      "higher_is_better": false,
+      "headline": false,
+      "runs": 1,
+      "before_spread": [
+        205.6242,
+        205.6242
+      ],
+      "after_spread": [
+        6.1389,
+        6.1389
+      ],
+      "how": "Files of the 54 Python packages that docling-slim needs for these formats (Python itself, PDF, OCR and chunking left out) against the one binary."
+    }
+  ],
+  "parity": [
+    {
+      "suite": "Docling's own expected outputs (tests/data/*/groundtruth)",
+      "passed": 430,
+      "total": 444,
+      "note": "Markdown, indented text, JSON and HTML with the options of Docling's tests. Ignore embedded image data, normalize line endings and strip trailing whitespace from stored Markdown for Markdown inputs. Compare parsed JSON without the schema version, rounding coordinates and confidence scores. The release misses the same 14 outputs on this machine."
+    },
+    {
+      "suite": "Fresh exports from docling-slim 2.159.2",
+      "passed": 644,
+      "total": 644,
+      "note": "Four exports for 161 cases on 160 inputs, including one page with and without pictures and three inputs without stored outputs. Same comparison rules as above, without stripping trailing whitespace. The PDFium helper is enabled."
+    },
+    {
+      "suite": "Default options: Markdown, JSON, HTML and text per input file",
+      "passed": 179,
+      "total": 186,
+      "note": "Of 186 inputs both programs read, 165 match byte for byte on all four outputs, 177 after removing base64 image data and 179 after ignoring padding in Markdown tables with images. The seven remaining files use PDF figures without the optional PDFium helper."
+    },
+    {
+      "suite": "Chunks of docling-core's HierarchicalChunker",
+      "passed": 198,
+      "total": 198,
+      "note": "Input files whose chunk records are all equal, 5,467 chunks together."
+    },
+    {
+      "suite": "Chunks of docling-core's HybridChunker",
+      "passed": 198,
+      "total": 198,
+      "note": "Input files whose chunk records are all equal with the all-MiniLM-L6-v2 tokenizer at 32, 64, 256 and 512 tokens, 154,923 chunks together (121,783, 25,744, 4,843 and 2,553 respectively). The reference uses --index-tokenizer as documented in docs/chunking.md."
+    },
+    {
+      "suite": "Real documents: Word",
+      "passed": 2474,
+      "total": 2474,
+      "note": "Files from the test data of Apache POI, Tika, LibreOffice and others that Docling converts. Markdown and JSON with default options must be equal apart from embedded image data and the table padding that depends on it. At first sight, before any fix for these files, 2,452 of 2,474 were equal."
+    },
+    {
+      "suite": "Real documents: Excel",
+      "passed": 928,
+      "total": 932,
+      "note": "Files from the test data of Apache POI, Tika, LibreOffice and others that Docling converts. Markdown and JSON with default options must be equal apart from embedded image data and the table padding that depends on it. At first sight, before any fix for these files, 923 of 932 were equal."
+    },
+    {
+      "suite": "Real documents: PowerPoint",
+      "passed": 719,
+      "total": 719,
+      "note": "Files from the test data of Apache POI, Tika, LibreOffice and others that Docling converts. Markdown and JSON with default options must be equal apart from embedded image data and the table padding that depends on it. At first sight, before any fix for these files, 715 of 719 were equal."
+    },
+    {
+      "suite": "Real documents: HTML",
+      "passed": 455,
+      "total": 462,
+      "note": "Files from the test data of Apache POI, Tika, LibreOffice and others that Docling converts. Markdown and JSON with default options must be equal apart from embedded image data and the table padding that depends on it. At first sight, before any fix for these files, 451 of 462 were equal."
+    },
+    {
+      "suite": "Real documents: EPUB",
+      "passed": 16,
+      "total": 16,
+      "note": "Files from the test data of Apache POI, Tika, LibreOffice and others that Docling converts. Markdown and JSON with default options must be equal apart from embedded image data and the table padding that depends on it. At first sight, before any fix for these files, 15 of 16 were equal."
+    },
+    {
+      "suite": "Real documents: OpenDocument",
+      "passed": 2464,
+      "total": 2466,
+      "note": "Files from the test data of Apache POI, Tika, LibreOffice and others that Docling converts. Markdown and JSON with default options must be equal apart from embedded image data and the table padding that depends on it. At first sight, before any fix for these files, 2,407 of 2,466 were equal."
+    },
+    {
+      "suite": "Real documents: Email (.eml and .msg)",
+      "passed": 156,
+      "total": 156,
+      "note": "Files from the test data of Apache POI, Tika, LibreOffice and others that Docling converts. Markdown and JSON with default options must be equal apart from embedded image data and the table padding that depends on it. At first sight, before any fix for these files, 87 of 156 were equal."
+    },
+    {
+      "suite": "Real documents: All",
+      "passed": 7212,
+      "total": 7225,
+      "note": "Files from the test data of Apache POI, Tika, LibreOffice and others that Docling converts. Markdown and JSON with default options must be equal apart from embedded image data and the table padding that depends on it. At first sight, before any fix for these files, 7,050 of 7,225 were equal."
+    }
+  ],
+  "works": [
+    "DOCX, PPTX, XLSX, ODT, ODS, ODP, HTML, MHTML, EPUB, Markdown, AsciiDoc, LaTeX, CSV, WebVTT, JATS, USPTO, email (EML, MSG), calendars (ICS), Box notes and DoclingDocument JSON as input, and EBCDIC data files in the library",
+    "Markdown, HTML, DoclingDocument JSON, plain text and chunks as output",
+    "JSON loads in Python's docling-core",
+    "Hierarchical chunks, and hybrid chunks with a local BERT or GPT-2 style tokenizer",
+    "Files and folders, converted in parallel by one command that goes on after a damaged file or a crash",
+    "A Blood library with the same converters and exporters"
+  ],
+  "missing": [
+    "PDF, images, audio and video, and everything else that needs a model",
+    "DOC, XLS, PPT, RTF, XBRL, MediaWiki, DocLang, DCLX, METS GBS, AFP and iWork files",
+    "YAML, DocTags, DocLang, DCLX, split-page HTML, LaTeX and WebVTT outputs",
+    "PDF figures of LaTeX papers, unless the PDFium helper is built",
+    "ICO, JPEG 2000, WMF and EMF pictures, and rarer kinds of TIFF"
+  ],
+  "caveats": [
+    "Docling is mostly used for PDF. Nothing here measures that, and this program cannot do it.",
+    "Both sides read the inputs and export Markdown with image placeholders. The four default exports of the test files match after ignoring embedded image bytes and the padding they affect in Markdown tables. The six generated files go through the same comparison.",
+    "The test files are Docling's own and mostly small. The large files are generated by bench/generate.py and have a regular structure.",
+    "Docling's work here is Python code on top of native libraries such as lxml, so this is not a comparison with pure Python.",
+    "Docling is used through its Python API with one warm DocumentConverter for each process and its default options. All cores means a pool of 14 processes for Docling, because of Python's global lock, and 14 threads here.",
+    "The machine has 10 fast and 4 slow cores, so throughput does not grow evenly up to 14.",
+    "The install size of Docling leaves out Python itself and the packages for PDF, OCR and chunking."
+  ]
+}

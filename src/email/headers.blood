@@ -1,0 +1,807 @@
+/// RFC 5322 / 2045 / 2047 / 2231 header, address, date, and transfer-encoding parsing for `.eml`.
+namespace docling.email
+
+pub struct Header {
+    pub name: std.bytes.Bytes
+    pub value: std.bytes.Bytes
+}
+
+pub struct Param {
+    pub name: std.bytes.Bytes
+    pub value: std.bytes.Bytes
+}
+
+pub struct ContentType {
+    pub maintype: std.bytes.Bytes
+    pub subtype: std.bytes.Bytes
+    pub params: Vec<Param>
+}
+
+pub struct ContentDisposition {
+    pub kind: std.bytes.Bytes
+    pub params: Vec<Param>
+}
+
+pub struct Address {
+    pub name: std.bytes.Bytes
+    pub addr: std.bytes.Bytes
+}
+
+priv fn make_bytes(s: [u8]) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    b.push_bytes(s)
+    b
+}
+
+priv fn ascii_lower_bytes(s: [u8]) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() { b.push_byte(std.text.ascii_lower(s[i])) }
+    b
+}
+
+priv fn is_ascii_ws(b: u8) -> bool { b == ' ' || b == '\t' || b == '\r' || b == '\n' }
+
+priv fn trim_ascii_ws(s: [u8]) -> [u8] {
+    let a: u64 = 0
+    let b = s.len()
+    while a < b && is_ascii_ws(s[a]) { a += 1 }
+    while b > a && is_ascii_ws(s[b - 1]) { b -= 1 }
+    s[a..b]
+}
+
+priv fn hex_val(b: u8) -> i64 {
+    if b >= '0' && b <= '9' { return (b - '0').to_i64() }
+    if b >= 'A' && b <= 'F' { return (b - 'A').to_i64() + 10 }
+    if b >= 'a' && b <= 'f' { return (b - 'a').to_i64() + 10 }
+    -1
+}
+
+/// Find the end of the current line (index of `\r` or `\n`, or `n`) and the start of the next line.
+pub fn next_line_bounds(s: [u8], pos: u64) -> (u64, u64) {
+    let n = s.len()
+    let i = pos
+    while i < n && s[i] != '\r' && s[i] != '\n' { i += 1 }
+    let next = i
+    if next < n {
+        if s[next] == '\r' && next + 1 < n && s[next + 1] == '\n' {
+            next += 2
+        } else {
+            next += 1
+        }
+    }
+    (i, next)
+}
+
+/// Parse RFC 5322 headers from the start of `raw`. Returns `(headers, body_offset)`.
+/// Header names are lowercased; continuation lines are unfolded keeping their whitespace.
+pub fn parse_headers(raw: [u8]) -> (Vec<Header>, u64) {
+    let headers: Vec<Header> = []
+    let n = raw.len()
+    let pos: u64 = 0
+    // Skip Unix mbox "From " line if present at the very beginning.
+    if raw.starts_with("From ") {
+        let (_, next) = next_line_bounds(raw, 0)
+        pos = next
+    }
+    while pos < n {
+        let (eol, next) = next_line_bounds(raw, pos)
+        if eol == pos {
+            return (headers, next)
+        }
+        let line = raw[pos..eol]
+        if (line[0] == ' ' || line[0] == '\t') && headers.len() > 0 {
+            let last = headers.len() - 1
+            headers[last].value.push_byte('\n')
+            headers[last].value.push_bytes(line)
+            pos = next
+            continue
+        }
+        // Check for valid header field name before ':'
+        if line[0] == ':' || line.starts_with("From ") || line[0] == ' ' || line[0] == '\t' {
+            // Python drops these lines. The ones that continue them go to the header before.
+            pos = next
+            continue
+        }
+        let colon = line.find_byte(0, line.len(), ':')
+        let valid_name = colon < line.len()
+        if valid_name {
+            for i in 0..colon {
+                let c = line[i]
+                if c < 33 || c > 126 { valid_name = false; break }
+            }
+        }
+        if !valid_name {
+            // Non-header line: body starts here (matching Python email.parser)
+            return (headers, pos)
+        }
+        let name = ascii_lower_bytes(line[0..colon])
+        let val_start = colon + 1
+        while val_start < line.len() && (line[val_start] == ' ' || line[val_start] == '\t') {
+            val_start += 1
+        }
+        let value = make_bytes(line[val_start..line.len()])
+        headers.push(Header { name, value })
+        pos = next
+    }
+    (headers, n)
+}
+
+pub fn get_first_header(headers: [Header], name: [u8]) -> Option<[u8]> {
+    for i in 0..headers.len() {
+        if headers[i].name.view_of() == name {
+            return .Some(headers[i].value.view_of())
+        }
+    }
+    .None
+}
+
+/// How often a header occurs.
+priv fn count_headers(headers: [Header], name: [u8]) -> u64 {
+    let n: u64 = 0
+    for h in headers { if h.name.view_of() == name { n += 1 } }
+    n
+}
+
+/// Unfold `\r\n`, `\n`, `\r` followed by spaces/tabs into a single stream (preserving the folding whitespace).
+pub fn unfold_header(raw: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let n = raw.len()
+    let i: u64 = 0
+    while i < n {
+        if raw[i] == '\r' || raw[i] == '\n' {
+            if raw[i] == '\r' && i + 1 < n && raw[i + 1] == '\n' { i += 2 } else { i += 1 }
+            // Preserve leading space/tab on continuation line (RFC 5322 unfolding removes only CRLF)
+            continue
+        }
+        out.push_byte(raw[i])
+        i += 1
+    }
+    out
+}
+
+/// Check whether `s` at `pos` is a Python `str.split()` whitespace character; returns byte length or 0.
+pub fn py_space_len(s: [u8], pos: u64) -> u64 {
+    if pos >= s.len() { return 0 }
+    let b = s[pos]
+    if b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 0x0B || b == 0x0C
+        || b == 0x1C || b == 0x1D || b == 0x1E || b == 0x1F {
+        return 1
+    }
+    if b < 0x80 { return 0 }
+    let sl = docling.text.space_len(s, pos)
+    if sl > 0 { return sl }
+    // U+0085 NEXT LINE (C2 85)
+    if b == 0xC2 && pos + 1 < s.len() && s[pos + 1] == 0x85 { return 2 }
+    // U+2028 LINE SEPARATOR (E2 80 A8), U+2029 PARAGRAPH SEPARATOR (E2 80 A9)
+    if b == 0xE2 && pos + 2 < s.len() && s[pos + 1] == 0x80 && (s[pos + 2] == 0xA8 || s[pos + 2] == 0xA9) {
+        return 3
+    }
+    0
+}
+
+/// `" ".join(value.replace("\x00", "").split())` — matches `EmailDocumentBackend._header_safe`.
+pub fn header_safe(s: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let n = s.len()
+    let i: u64 = 0
+    let need_space = false
+    while i < n {
+        if s[i] == 0 {
+            i += 1
+            continue
+        }
+        let sp = py_space_len(s, i)
+        if sp > 0 {
+            if out.len() > 0 { need_space = true }
+            i += sp
+            continue
+        }
+        if need_space {
+            out.push_byte(' ')
+            need_space = false
+        }
+        out.push_byte(s[i])
+        i += 1
+    }
+    out
+}
+
+/// Strip leading and trailing Python whitespace from UTF-8 bytes.
+pub fn py_strip(s: [u8]) -> [u8] {
+    let n = s.len()
+    let start: u64 = 0
+    while start < n {
+        let sp = py_space_len(s, start)
+        if sp == 0 { break }
+        start += sp
+    }
+    let end = n
+    while end > start {
+        // Check 1-byte, 2-byte, 3-byte trailing whitespace
+        if s[end - 1] < 0x80 {
+            if py_space_len(s, end - 1) == 1 { end -= 1; continue }
+            break
+        }
+        if end >= start + 2 && (s[end - 2] & 0xE0) == 0xC0 {
+            if py_space_len(s, end - 2) == 2 { end -= 2; continue }
+            break
+        }
+        if end >= start + 3 && (s[end - 3] & 0xF0) == 0xE0 {
+            if py_space_len(s, end - 3) == 3 { end -= 3; continue }
+            break
+        }
+        break
+    }
+    s[start..end]
+}
+
+/// The value of a base64 character, or -1.
+@inline
+priv fn base64_value(b: u8) -> i32 {
+    match b {
+        x if x >= 'A' && x <= 'Z' => (b - 'A').to_i32(),
+        x if x >= 'a' && x <= 'z' => (b - 'a').to_i32() + 26,
+        x if x >= '0' && x <= '9' => (b - '0').to_i32() + 52,
+        '+' => 62,
+        '/' => 63,
+        _ => -1,
+    }
+}
+
+/// Decode base64 as Python's email package does. Other characters are skipped. Text with one character too many can't
+/// be decoded and stays as it is.
+pub fn decode_base64(raw: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity((raw.len() * 3) / 4 + 4)
+    let buf: u32 = 0
+    let have: u32 = 0
+    let pads: u32 = 0
+    for b in raw {
+        if b == '=' {
+            if have >= 2 {
+                pads += 1
+                if have + pads >= 4 { return out }
+            }
+            continue
+        }
+        let v = base64_value(b)
+        if v < 0 { continue }
+        pads = 0
+        buf = (buf << 6) | v.to_u32()
+        have += 1
+        if have == 1 { continue }
+        out.push_byte(((buf >> (8 - have * 2)) & 0xFF).to_u8())
+        if have == 4 {
+            have = 0
+            buf = 0
+        }
+    }
+    if have != 1 { return out }
+    let same = std.bytes.Bytes.with_capacity(raw.len())
+    for b in raw { if b != '\r' && b != '\n' { same.push_byte(b) } }
+    same
+}
+
+/// Decode quoted-printable text as Python's `binascii.a2b_qp` does.
+pub fn decode_qp(raw: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let n = raw.len()
+    let i: u64 = 0
+    while i < n {
+        if raw[i] != '=' {
+            let end = raw.find_byte(i, n, '=')
+            out.push_bytes(raw[i..end])
+            i = end
+            continue
+        }
+        i += 1
+        if i >= n { break }
+        if raw[i] == '\r' || raw[i] == '\n' {
+            i = std.num.min(raw.find_byte(i, n, '\n') + 1, n)
+        } else if raw[i] == '=' {
+            out.push_byte('=')
+            i += 1
+        } else if i + 1 < n && hex_val(raw[i]) >= 0 && hex_val(raw[i + 1]) >= 0 {
+            out.push_byte(((hex_val(raw[i]) << 4) | hex_val(raw[i + 1])).to_u8())
+            i += 2
+        } else {
+            out.push_byte('=')
+        }
+    }
+    out
+}
+
+/// Decode a body as mail-parser does: with its character set, or else as UTF-8 with U+FFFD for the bytes that are none.
+pub fn decode_body_bytes(raw: [u8], charset: [u8]) -> std.bytes.Bytes {
+    if charset.len() > 0 && is_charset_name(charset) && docling.html.decode_charset(raw, charset, false) is .Some(decoded) {
+        return decoded
+    }
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    out.push_str(std.text.from_utf8_lossy(raw))
+    out
+}
+
+/// Decode encoded words that are left in a name, as `str(make_header(decode_header(value)))` in Python.
+/// If one of them can't be decoded, all of the name stays. Python puts a space between such a word and the text next to it.
+pub fn decode_rfc2047(raw: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let from: u64 = 0
+    let i = raw.find_byte(0, raw.len(), '=')
+    while i < raw.len() {
+        let .Some(w) = word_at(raw, i) else {
+            i = raw.find_byte(i + 1, raw.len(), '=')
+            continue
+        }
+        let gap = trim_ascii_ws(raw[from..i])
+        if from == 0 || gap.len() > 0 {
+            push_spaced(mut out, raw[from..i])
+            if i > from && !beside_word(raw[i - 1]) { out.push_byte(' ') }
+        }
+        let end = w.end
+        let .Some(text) = word_text(w) else { return make_bytes(raw) }
+        out.push_bytes(text.view_of())
+        from = end
+        i = raw.find_byte(end, raw.len(), '=')
+    }
+    push_spaced(mut out, raw[from..])
+    out
+}
+
+priv fn push_spaced(mut out: std.bytes.Bytes, s: [u8]) {
+    if out.len() > 0 && s.len() > 0 && !beside_word(s[0]) { out.push_byte(' ') }
+    out.push_bytes(s)
+}
+
+priv fn beside_word(b: u8) -> bool { is_ascii_ws(b) || b == '(' || b == ')' || b == '\\' }
+
+/// Percent-decode an RFC 2231 extended parameter value (bytes).
+priv fn percent_decode(s: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let n = s.len()
+    let i: u64 = 0
+    while i < n {
+        if s[i] == '%' && i + 2 < n {
+            let h1 = hex_val(s[i + 1])
+            let h2 = hex_val(s[i + 2])
+            if h1 >= 0 && h2 >= 0 {
+                out.push_byte(((h1 << 4) | h2).to_u8())
+                i += 3
+                continue
+            }
+        }
+        out.push_byte(s[i])
+        i += 1
+    }
+    out
+}
+
+/// Decode an RFC 2231 extended value `charset'lang'percent-encoded`.
+priv fn decode_rfc2231_value(raw: [u8]) -> std.bytes.Bytes {
+    let q1 = raw.find_byte(0, raw.len(), '\'')
+    if q1 >= raw.len() { return percent_decode(raw) }
+    let q2 = raw.find_byte(q1 + 1, raw.len(), '\'')
+    if q2 >= raw.len() { return percent_decode(raw) }
+    let charset = raw[0..q1]
+    let pct = percent_decode(raw[q2 + 1..raw.len()])
+    decode_body_bytes(pct.view_of(), charset)
+}
+
+/// Skip RFC 822 comments `(...)` and whitespace in a parameterized header.
+priv fn skip_ws_and_comments(s: [u8], start: u64) -> u64 {
+    let n = s.len()
+    let i = start
+    while i < n {
+        if is_ascii_ws(s[i]) {
+            i += 1
+            continue
+        }
+        if s[i] == '(' {
+            let depth: u64 = 1
+            i += 1
+            while i < n && depth > 0 {
+                if s[i] == '\\' && i + 1 < n {
+                    i += 2
+                } else if s[i] == '(' {
+                    depth += 1
+                    i += 1
+                } else if s[i] == ')' {
+                    depth -= 1
+                    i += 1
+                } else {
+                    i += 1
+                }
+            }
+            continue
+        }
+        break
+    }
+    i
+}
+
+/// Parse a parameterized header (`main_value; key=val; key2*=utf-8''...`), collapsing RFC 2231
+/// continuations (`key*0`, `key*1*`, etc.) and unquoting quoted-strings.
+priv fn parse_header_with_params(raw: [u8]) -> (std.bytes.Bytes, Vec<Param>) {
+    let unfolded = unfold_header(raw)
+    let s = unfolded.view_of()
+    let n = s.len()
+    let i = skip_ws_and_comments(s, 0)
+    let main_start = i
+    while i < n && s[i] != ';' { i += 1 }
+    let main_val = ascii_lower_bytes(trim_ascii_ws(s[main_start..i]))
+
+    let raw_params: Vec<Param> = []
+    while i < n {
+        if s[i] == ';' { i += 1 }
+        i = skip_ws_and_comments(s, i)
+        if i >= n { break }
+        let kstart = i
+        while i < n && s[i] != '=' && s[i] != ';' { i += 1 }
+        let key = ascii_lower_bytes(trim_ascii_ws(s[kstart..i]))
+        if i >= n || s[i] != '=' { continue }
+        i += 1
+        i = skip_ws_and_comments(s, i)
+        let val = std.bytes.Bytes.new()
+        if i < n && s[i] == '"' {
+            i += 1
+            while i < n && s[i] != '"' {
+                if s[i] == '\\' && i + 1 < n {
+                    val.push_byte(s[i + 1])
+                    i += 2
+                } else {
+                    val.push_byte(s[i])
+                    i += 1
+                }
+            }
+            if i < n && s[i] == '"' { i += 1 }
+            while i < n && s[i] != ';' { i += 1 }
+        } else {
+            let vstart = i
+            while i < n && s[i] != ';' { i += 1 }
+            val.push_bytes(trim_ascii_ws(s[vstart..i]))
+        }
+        if key.len() > 0 {
+            raw_params.push(Param { name: key, value: val })
+        }
+    }
+
+    let params = collapse_rfc2231_params(raw_params)
+    (main_val, params)
+}
+
+/// Collapse RFC 2231 continuations (`name*0`, `name*1*`) and extended parameters (`name*`).
+priv fn collapse_rfc2231_params(raw_params: [Param]) -> Vec<Param> {
+    let out: Vec<Param> = []
+    let used = Vec.filled<bool>(raw_params.len(), false)
+
+    for i in 0..raw_params.len() {
+        if used[i] { continue }
+        let k = raw_params[i].name.view_of()
+        let star = k.find_byte(0, k.len(), '*')
+        if star >= k.len() {
+            // Plain parameter
+            set_or_add_param(mut out, k, make_bytes(raw_params[i].value.view_of()))
+            used[i] = true
+            continue
+        }
+        let base = k[0..star]
+        if star + 1 == k.len() {
+            // Single extended parameter `base*`
+            let decoded = decode_rfc2231_value(raw_params[i].value.view_of())
+            set_or_add_param(mut out, base, move decoded)
+            used[i] = true
+            continue
+        }
+        // Continuation `base*<num>[*]`: collect all segments for `base`
+        let seg_nums: Vec<u64> = []
+        let seg_vals: Vec<std.bytes.Bytes> = []
+        let seg_ext: Vec<bool> = []
+        for j in i..raw_params.len() {
+            if used[j] { continue }
+            let kj = raw_params[j].name.view_of()
+            if kj.len() <= base.len() + 1 || !kj.starts_with(base) || kj[base.len()] != '*' { continue }
+            let rest = kj[base.len() + 1..kj.len()]
+            let is_ext = rest.len() > 0 && rest[rest.len() - 1] == '*'
+            let num_slice = if is_ext { rest[0..rest.len() - 1] } else { rest }
+            if num_slice.len() == 0 { continue }
+            let num: u64 = 0
+            let all_digits = true
+            for di in 0..num_slice.len() {
+                let d = num_slice[di]
+                if d < '0' || d > '9' { all_digits = false; break }
+                num = num * 10 + (d - '0').to_u64()
+            }
+            if !all_digits { continue }
+            seg_nums.push(num)
+            seg_vals.push(make_bytes(raw_params[j].value.view_of()))
+            seg_ext.push(is_ext)
+            used[j] = true
+        }
+        if seg_nums.len() == 0 {
+            set_or_add_param(mut out, k, make_bytes(raw_params[i].value.view_of()))
+            used[i] = true
+            continue
+        }
+        // Simple insertion sort by segment number
+        let order: Vec<u64> = []
+        for si in 0..seg_nums.len() { order.push(si) }
+        for a in 1..order.len() {
+            let idx = order[a]
+            let key_num = seg_nums[idx]
+            let b = a
+            while b > 0 && seg_nums[order[b - 1]] > key_num {
+                order[b] = order[b - 1]
+                b -= 1
+            }
+            order[b] = idx
+        }
+        let any_ext = false
+        let combined = std.bytes.Bytes.new()
+        for oi in 0..order.len() {
+            let idx = order[oi]
+            if seg_ext[idx] { any_ext = true }
+            combined.push_bytes(seg_vals[idx].view_of())
+        }
+        let final_val = if any_ext { decode_rfc2231_value(combined.view_of()) } else { combined }
+        set_or_add_param(mut out, base, move final_val)
+    }
+    out
+}
+
+/// Add a parameter. The first one of a name counts.
+priv fn set_or_add_param(mut params: Vec<Param>, name: [u8], move value: std.bytes.Bytes) {
+    for i in 0..params.len() {
+        if params[i].name.view_of() == name {
+            return
+        }
+    }
+    params.push(Param { name: make_bytes(name), value: move value })
+}
+
+pub fn param_get(params: [Param], name: [u8]) -> Option<[u8]> {
+    for i in 0..params.len() {
+        if params[i].name.view_of() == name {
+            return .Some(params[i].value.view_of())
+        }
+    }
+    .None
+}
+
+pub fn parse_content_type(raw: Option<[u8]>, default_ct: [u8]) -> ContentType {
+    let src = match raw {
+        .Some(v) => v,
+        .None => default_ct,
+    }
+    let (main_val, params) = parse_header_with_params(src)
+    let mv = main_val.view_of()
+    let slash = mv.find_byte(0, mv.len(), '/')
+    if slash > 0 && slash + 1 < mv.len() {
+        return ContentType {
+            maintype: make_bytes(trim_ascii_ws(mv[0..slash])),
+            subtype: make_bytes(trim_ascii_ws(mv[slash + 1..mv.len()])),
+            params,
+        }
+    }
+    // Python reads a type that makes no sense as text/plain. A multipart keeps its parts.
+    ContentType {
+        maintype: make_bytes(if mv.starts_with("multipart/") { "multipart" } else { "text" }),
+        subtype: make_bytes("plain"),
+        params,
+    }
+}
+
+pub fn parse_content_disposition(raw: Option<[u8]>) -> ContentDisposition {
+    match raw {
+        .None => ContentDisposition { kind: std.bytes.Bytes.new(), params: [] },
+        .Some(v) => {
+            let (kind, params) = parse_header_with_params(v)
+            ContentDisposition { kind, params }
+        },
+    }
+}
+
+/// Quote a display name if it contains RFC 5322 specials (minus `.`), matching `EmailDocumentBackend._quote_display_name`.
+pub fn quote_display_name(name: [u8]) -> std.bytes.Bytes {
+    let needs_quote = false
+    for i in 0..name.len() {
+        let b = name[i]
+        if b == '[' || b == ']' || b == '(' || b == ')' || b == '<' || b == '>'
+            || b == '@' || b == ',' || b == ':' || b == ';' || b == '"' || b == '\\' {
+            needs_quote = true
+            break
+        }
+    }
+    if !needs_quote { return make_bytes(name) }
+    let out = std.bytes.Bytes.with_capacity(name.len() + 4)
+    out.push_byte('"')
+    for i in 0..name.len() {
+        let b = name[i]
+        if b == '\\' || b == '"' { out.push_byte('\\') }
+        out.push_byte(b)
+    }
+    out.push_byte('"')
+    out
+}
+
+/// Read a Date header by the rules of mail-parser's `dates.py`. Returns UTC as `YYYY-MM-DDTHH:MM:SS+00:00`.
+pub fn parse_mail_date(raw: [u8]) -> Option<std.bytes.Bytes> {
+    // White space and comments become one space.
+    let clean = std.bytes.Bytes.with_capacity(raw.len())
+    let depth: u64 = 0
+    let escaped = false
+    let gap = false
+    for b in raw {
+        if depth > 0 {
+            if escaped { escaped = false } else if b == '\\' { escaped = true } else if b == '(' { depth += 1 } else if b == ')' { depth -= 1 }
+            continue
+        }
+        if b == ')' { return .None }
+        if b == '(' || is_ascii_ws(b) {
+            if b == '(' { depth = 1 }
+            gap = true
+            continue
+        }
+        if gap && clean.len() > 0 { clean.push_byte(' ') }
+        gap = false
+        clean.push_byte(std.text.ascii_lower(b))
+    }
+    if depth > 0 { return .None }
+    let s = clean.view_of()
+    let i: u64 = 0
+    if s.len() > 3 && "mon tue wed thu fri sat sun".contains(std.text.from_utf8_slice(s[0..3]) ?? "?") && s[0] != ' ' && s[1] != ' ' && s[2] != ' ' {
+        i = skip_blanks(s, 3)
+        if i >= s.len() || s[i] != ',' { return .None }
+        i = skip_blanks(s, i + 1)
+    }
+    let (day, after_day) = digits(s, i)
+    if after_day == i || after_day - i > 2 { return .None }
+    i = skip_blanks(s, after_day)
+    if i + 3 > s.len() { return .None }
+    let month: i64 = match std.text.from_utf8_slice(s[i..i + 3]) ?? "" {
+        "jan" => 1, "feb" => 2, "mar" => 3, "apr" => 4, "may" => 5, "jun" => 6,
+        "jul" => 7, "aug" => 8, "sep" => 9, "oct" => 10, "nov" => 11, "dec" => 12,
+        _ => return .None,
+    }
+    i = skip_blanks(s, i + 3)
+    let (year_raw, after_year) = digits(s, i)
+    let year_len = after_year - i
+    if year_len < 2 { return .None }
+    // Without a space, the last two digits are the hour.
+    let hour_at = skip_blanks(s, after_year)
+    if hour_at == after_year {
+        if year_len < 4 { return .None }
+        hour_at = after_year - 2
+        year_len -= 2
+        year_raw = digits(s[i..hour_at], 0).0
+    }
+    let year = if year_len == 2 { if year_raw < 50 { year_raw + 2000 } else { year_raw + 1900 } } else if year_len == 3 { year_raw + 1900 } else { year_raw }
+    let (hour, after_hour) = digits(s, hour_at)
+    if after_hour - hour_at != 2 { return .None }
+    i = skip_blanks(s, after_hour)
+    if i >= s.len() || s[i] != ':' { return .None }
+    i = skip_blanks(s, i + 1)
+    let (minute, after_minute) = digits(s, i)
+    if after_minute - i != 2 { return .None }
+    let at = after_minute
+    let second: i64 = 0
+    i = skip_blanks(s, at)
+    if i < s.len() && s[i] == ':' {
+        i = skip_blanks(s, i + 1)
+        let (sec, after_second) = digits(s, i)
+        if after_second - i != 2 { return .None }
+        second = sec
+        at = after_second
+    }
+    let zone_at = skip_blanks(s, at)
+    let zone = s[zone_at..]
+    if zone.len() == 0 { return .None }
+    let offset: i64 = 0
+    if zone[0] == '+' || zone[0] == '-' {
+        if zone.len() != 5 || zone_at == at { return .None }
+        let (z, end) = digits(zone, 1)
+        if end != 5 || z % 100 > 59 { return .None }
+        offset = z / 100 * 60 + z % 100
+        if zone[0] == '-' { offset = -offset }
+    } else {
+        for b in zone { if b < 'a' || b > 'z' { return .None } }
+        offset = match std.text.from_utf8_slice(zone) ?? "" {
+            "j" => return .None,
+            "edt" => -240,
+            "est" | "cdt" => -300,
+            "cst" | "mdt" => -360,
+            "mst" | "pdt" => -420,
+            "pst" => -480,
+            _ => 0,
+        }
+    }
+    if year < 1900 || year > 9999 || day < 1 || day > days_in_month(year, month) { return .None }
+    if hour > 23 || minute > 59 || second > 60 { return .None }
+    let total = civil_to_days(year, month, day) * 86400 + hour * 3600 + minute * 60 + second - offset * 60
+    utc_text(total)
+}
+
+/// Digits from `at` as a number, at most 9999999, and where they end.
+priv fn digits(s: [u8], at: u64) -> (i64, u64) {
+    let v: i64 = 0
+    let i = at
+    while i < s.len() && s[i] >= '0' && s[i] <= '9' {
+        v = std.num.min(v * 10 + (s[i] - '0').to_i64(), 9_999_999)
+        i += 1
+    }
+    (v, i)
+}
+
+/// Seconds since 1970 as `YYYY-MM-DDTHH:MM:SS+00:00`.
+priv fn utc_text(total: i64) -> Option<std.bytes.Bytes> {
+    let utc_days = floor_div(total, 86400)
+    let rem = total - utc_days * 86400
+    let (y, m, d) = days_to_civil(utc_days)
+    if y < 1 || y > 9999 { return .None }
+    let out = std.bytes.Bytes.with_capacity(25)
+    push_pad(mut out, y, 4)
+    out.push_byte('-')
+    push_pad(mut out, m, 2)
+    out.push_byte('-')
+    push_pad(mut out, d, 2)
+    out.push_byte('T')
+    push_pad(mut out, rem / 3600, 2)
+    out.push_byte(':')
+    push_pad(mut out, rem % 3600 / 60, 2)
+    out.push_byte(':')
+    push_pad(mut out, rem % 60, 2)
+    out.push_str("+00:00")
+    .Some(out)
+}
+
+priv fn is_leap_year(y: i64) -> bool { (y % 4 == 0 && y % 100 != 0) || (y % 400 == 0) }
+
+priv fn days_in_month(y: i64, m: i64) -> i64 {
+    match m {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => if is_leap_year(y) { 29 } else { 28 },
+        _ => 0,
+    }
+}
+
+priv fn floor_div(a: i64, b: i64) -> i64 {
+    let q = a / b
+    let r = a % b
+    if r != 0 && ((r < 0) != (b < 0)) { q - 1 } else { q }
+}
+
+priv fn civil_to_days(y: i64, m: i64, d: i64) -> i64 {
+    let yr = if m <= 2 { y - 1 } else { y }
+    let era = floor_div(yr, 400)
+    let yoe = yr - era * 400
+    let mp = if m > 2 { m - 3 } else { m + 9 }
+    let doy = (153 * mp + 2) / 5 + d - 1
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    era * 146097 + doe - 719468
+}
+
+priv fn days_to_civil(z_in: i64) -> (i64, i64, i64) {
+    let z = z_in + 719468
+    let era = floor_div(z, 146097)
+    let doe = z - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let y = yoe + era * 400
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let d = doy - (153 * mp + 2) / 5 + 1
+    let m = if mp < 10 { mp + 3 } else { mp - 9 }
+    let yr = if m <= 2 { y + 1 } else { y }
+    (yr, m, d)
+}
+
+priv fn push_pad(mut out: std.bytes.Bytes, v: i64, width: u64) {
+    let digits = std.bytes.Bytes.new()
+    let x = if v < 0 { 0i64 } else { v }
+    for _ in 0..width {
+        digits.push_byte((48i64 + (x % 10)).to_u8())
+        x /= 10
+    }
+    let i = digits.len()
+    while i > 0 {
+        i -= 1
+        out.push_byte(digits.view_of()[i])
+    }
+}

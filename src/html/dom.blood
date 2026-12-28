@@ -1,0 +1,243 @@
+/// The HTML tree: a flat node array over the input bytes.
+///
+/// Nodes link to each other by index. Text and attribute values are slices of the input, or of
+/// `Dom.aux` if a character reference had to be decoded. Node 0 is the document.
+namespace docling.html
+
+priv const NONE: u32 = 0xFFFF_FFFF
+
+/// Node kinds. `K_SPECIAL` is text inside `<rt>` and the like, which BeautifulSoup does not count as
+/// content. `K_COMMENT` is a comment, doctype or processing instruction.
+priv const K_TEXT: u8 = 0
+priv const K_SPECIAL: u8 = 1
+priv const K_COMMENT: u8 = 2
+priv const K_CDATA: u8 = 3
+priv const K_TAG: u8 = 4
+
+@derive(Copy)
+priv struct Node {
+    priv parent: u32 = NONE
+    priv first: u32 = NONE
+    priv last: u32 = NONE
+    priv next: u32 = NONE
+    priv prev: u32 = NONE
+    /// Text: where it starts. Tag: its first attribute.
+    priv off: u32 = 0
+    /// Text: its length. Tag: how many attributes it has.
+    priv len: u32 = 0
+    /// Which attributes the tag has: bit `1 << A_...`.
+    priv seen: u32 = 0
+    /// What the passes after parsing found out about the node, as `N_` bits.
+    priv bits: u32 = 0
+    /// The nearest `<a>` with a target above this node.
+    priv link: u32 = NONE
+    /// Formatting tags above this node, as `FA_` bits.
+    priv above: u8 = 0
+    priv kind: u8 = K_TAG
+    priv tag: u8 = 0
+    /// The text is in `Dom.aux`.
+    priv aux: bool = false
+}
+
+@derive(Copy)
+priv struct Attr {
+    priv name_off: u32
+    priv name_len: u32
+    priv off: u32
+    priv len: u32
+    priv id: u8
+    priv aux: bool
+}
+
+/// A value of an attribute, as a place and not a view.
+@derive(Copy)
+priv struct Str {
+    priv off: u32
+    priv len: u32
+    priv aux: bool
+}
+
+priv struct Dom {
+    priv src: [u8]
+    /// Decoded text. It starts with a newline, a space and `BR_MARK`, which many nodes share.
+    priv aux: std.bytes.Bytes
+    priv nodes: Vec<Node>
+    priv attrs: Vec<Attr>
+    /// Some item was opened inside one that it closes, so `close_implied` has work.
+    priv nested: bool = false
+    /// A tag that may not be in a `<p>` was opened inside one, so `fix_paragraphs` has work.
+    priv broken: bool = false
+    /// Some element has a `data-docling-id`.
+    priv has_ids: bool = false
+}
+
+/// Stands for a `<br>` in text, as upstream's `_BR_SENTINEL` does.
+priv const BR_MARK: str = "\u{E000}"
+
+priv fn new_dom(src: [u8]) -> Dom {
+    let aux = std.bytes.Bytes.with_capacity(src.len() / 16 + 64)
+    aux.push_str("\n ")
+    aux.push_str(BR_MARK)
+    let d = Dom {
+        src
+        aux
+        nodes: Vec.with_capacity<Node>(src.len() / 12 + 16)
+        attrs: Vec.with_capacity<Attr>(src.len() / 24 + 16)
+    }
+    d.nodes.push(Node {})
+    d
+}
+
+@inline
+priv fn node(d: Dom, id: u32) -> view Node { d.nodes[id.to_u64()] }
+
+@inline
+priv fn is_tag(d: Dom, id: u32, tag: u8) -> bool {
+    let n = d.nodes[id.to_u64()]
+    n.kind == K_TAG && n.tag == tag
+}
+
+/// The `F_` bits of a node, which are 0 for text.
+@inline
+priv fn flags_of(d: Dom, id: u32) -> u32 {
+    let n = d.nodes[id.to_u64()]
+    if n.kind == K_TAG { TAG_FLAGS[n.tag.to_u64()] } else { 0 }
+}
+
+@inline
+priv fn has(d: Dom, id: u32, flag: u32) -> bool { (flags_of(d, id) & flag) != 0 }
+
+@inline
+priv fn slice(d: Dom, off: u32, len: u32, aux: bool) -> [u8] {
+    let a = off.to_u64()
+    let b = a + len.to_u64()
+    if aux { d.aux.view_range(a, b) } else { d.src[a..b] }
+}
+
+@inline
+priv fn text_of(d: Dom, id: u32) -> [u8] {
+    let n = d.nodes[id.to_u64()]
+    slice(d, n.off, n.len, n.aux)
+}
+
+@inline
+priv fn str_of(d: Dom, s: Str) -> [u8] { slice(d, s.off, s.len, s.aux) }
+
+@inline
+priv fn has_attr(d: Dom, id: u32, name: u8) -> bool { (d.nodes[id.to_u64()].seen & (1u32 << name.to_u32())) != 0 }
+
+/// Find an attribute. The last one wins if a tag repeats it.
+priv fn attr(d: Dom, id: u32, name: u8) -> Option<Str> {
+    let n = d.nodes[id.to_u64()]
+    if (n.seen & (1u32 << name.to_u32())) == 0 { return .None }
+    let from = n.off.to_u64()
+    let i = from + n.len.to_u64()
+    while i > from {
+        i -= 1
+        let a = d.attrs[i]
+        if a.id == name { return .Some(Str { off: a.off, len: a.len, aux: a.aux }) }
+    }
+    .None
+}
+
+/// The value of an attribute, or an empty string.
+priv fn attr_text(d: Dom, id: u32, name: u8) -> [u8] {
+    match attr(d, id, name) {
+        .Some(s) => str_of(d, s),
+        .None => d.src[0..0],
+    }
+}
+
+/// Whether an attribute has one of the values that mean yes.
+priv fn attr_is_yes(d: Dom, id: u32, name: u8, allow_on: bool) -> bool {
+    let v = docling.text.trim(attr_text(d, id, name))
+    if v.len() == 0 || v.len() > 4 { return false }
+    let n = v.len()
+    v.eq_ignore_ascii_case(0, n, "true") || v.eq_ignore_ascii_case(0, n, "1") || v.eq_ignore_ascii_case(0, n, "yes")
+        || (allow_on && v.eq_ignore_ascii_case(0, n, "on"))
+}
+
+/// Add a node as the last child of `parent`.
+priv fn append(mut d: Dom, move n: Node, parent: u32) -> u32 {
+    let id = d.nodes.len().to_u32()
+    d.nodes.push(n)
+    link_last(mut d, id, parent)
+    id
+}
+
+priv fn link_last(mut d: Dom, id: u32, parent: u32) {
+    let p = parent.to_u64()
+    let last = d.nodes[p].last
+    let i = id.to_u64()
+    d.nodes[i].parent = parent
+    d.nodes[i].prev = last
+    d.nodes[i].next = NONE
+    if last == NONE { d.nodes[p].first = id } else { d.nodes[last.to_u64()].next = id }
+    d.nodes[p].last = id
+}
+
+/// Insert a detached node before `at`, or as the last child if `at` is `NONE`.
+priv fn link_before(mut d: Dom, id: u32, at: u32, parent: u32) {
+    if at == NONE { link_last(mut d, id, parent); return }
+    let prev = d.nodes[at.to_u64()].prev
+    let i = id.to_u64()
+    d.nodes[i].parent = parent
+    d.nodes[i].prev = prev
+    d.nodes[i].next = at
+    d.nodes[at.to_u64()].prev = id
+    if prev == NONE { d.nodes[parent.to_u64()].first = id } else { d.nodes[prev.to_u64()].next = id }
+}
+
+/// Take a node, with everything below it, out of the tree.
+priv fn detach(mut d: Dom, id: u32) {
+    let n = d.nodes[id.to_u64()].clone()
+    if n.parent == NONE { return }
+    let p = n.parent.to_u64()
+    if n.prev == NONE { d.nodes[p].first = n.next } else { d.nodes[n.prev.to_u64()].next = n.next }
+    if n.next == NONE { d.nodes[p].last = n.prev } else { d.nodes[n.next.to_u64()].prev = n.prev }
+    let i = id.to_u64()
+    d.nodes[i].parent = NONE
+    d.nodes[i].prev = NONE
+    d.nodes[i].next = NONE
+}
+
+/// The node after `id` in document order inside `top`, going into children first, or `NONE`.
+@inline
+priv fn following(d: Dom, id: u32, top: u32) -> u32 {
+    let first = d.nodes[id.to_u64()].first
+    if first != NONE { return first }
+    following_outside(d, id, top)
+}
+
+/// The node after `id` and everything below it, inside `top`, or `NONE`.
+@inline
+priv fn following_outside(d: Dom, id: u32, top: u32) -> u32 {
+    let i = id
+    while i != top && i != NONE {
+        let n = d.nodes[i.to_u64()]
+        if n.next != NONE { return n.next }
+        i = n.parent
+    }
+    NONE
+}
+
+/// The nearest element above `id` with a tag.
+priv fn find_parent(d: Dom, id: u32, tag: u8) -> u32 {
+    let i = d.nodes[id.to_u64()].parent
+    while i != NONE && d.nodes[i.to_u64()].tag != tag { i = d.nodes[i.to_u64()].parent }
+    i
+}
+
+/// The first child element with a tag.
+priv fn child_tag(d: Dom, id: u32, tag: u8) -> u32 {
+    let i = d.nodes[id.to_u64()].first
+    while i != NONE && !is_tag(d, i, tag) { i = d.nodes[i.to_u64()].next }
+    i
+}
+
+/// Whether `id` is `top` or inside it.
+priv fn is_inside(d: Dom, id: u32, top: u32) -> bool {
+    let i = id
+    while i != NONE && i != top { i = d.nodes[i.to_u64()].parent }
+    i == top
+}

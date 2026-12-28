@@ -1,0 +1,79 @@
+/// The parent chooses output names once, including for files retried after a crash.
+namespace docling.cli
+
+priv const WORKER: str = "--docling-batch-worker"
+
+priv fn send_jobs(jobs: [Job], batch: [u64]) -> std.bytes.Bytes {
+    let bytes = std.bytes.Bytes.new()
+    for i in batch {
+        let j = jobs[i]
+        bytes.push_u64_le(j.size)
+        bytes.push_u64_le(j.path.len())
+        bytes.push_str(j.path)
+        bytes.push_u64_le(j.name.len())
+        bytes.push_str(j.name)
+    }
+    bytes
+}
+
+priv fn receive_jobs(bytes: [u8]) -> Option<Vec<Job>> {
+    let r = std.bytes.Reader.new(bytes)
+    let jobs: Vec<Job> = []
+    while r.remaining() > 0 {
+        let size = r.u64_le() ?? return .None
+        let n = r.u64_le() ?? return .None
+        let path = std.text.from_utf8_slice(r.take(n) ?? return .None) ?? return .None
+        let m = r.u64_le() ?? return .None
+        let name = std.text.from_utf8_slice(r.take(m) ?? return .None) ?? return .None
+        jobs.push(Job { path, name, size })
+    }
+    .Some(jobs)
+}
+
+/// Each record has a job number, a state and the length of the following error or output.
+/// The parent ignores an incomplete last record if the child dies during a write.
+priv fn report(k: u64, result: Option<Outcome>) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let header: [u8; 16] = [0; 16]
+    let state: u64 = 0
+    let length: u64 = 0
+    if result is .Some(o) {
+        if o.error.is_empty() {
+            state = 1
+            for out in o.printed { length += out.len() }
+        } else {
+            state = 2
+            length = o.error.len()
+        }
+    }
+    std.bytes.store_u64_le_slice(mut header, 0, k * 3 + state)
+    std.bytes.store_u64_le_slice(mut header, 8, length)
+    std.sys.Stdio.write_out(header)?
+    if result is .Some(o) && length > 0 {
+        if state == 2 { std.sys.Stdio.write_out(o.error)? }
+        else { for out in o.printed { std.sys.Stdio.write_out(out)? } }
+    }
+}
+
+priv fn worker(a: Args, formats: [Wanted], renderer: str, tokenizer: Option<docling.chunk.Tokenizer>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, std.os.Libc, std.sys.Process } {
+    let input = std.sys.Stdio.read_all_bytes(2_147_483_647) ?? return 2
+    let jobs = receive_jobs(input) ?? return 2
+    let threads = if a.threads == 0 { std.tasks.Tasks.width() } else { a.threads }
+    let stop = std.sync.Atomic.new(false)
+    let pipe = std.sync.Mutex.new(false)
+    let _ = std.tasks.for_n_bounded(jobs.len(), threads, |k| {
+        pipe.with { mut failed =>
+            if (try report(k, .None)) is .Err(_) { failed = true }
+        }
+        let o = if stop.load(.Relaxed) { Outcome { error: "skipped", printed: [] } }
+            else { one(a, formats, jobs[k], a.output == "-", false, renderer, tokenizer) }
+        if a.abort && !o.error.is_empty() { stop.store(true, .Relaxed) }
+        pipe.with { mut failed =>
+            if (try report(k, .Some(move o))) is .Err(_) {
+                // Without the parent there is nobody to work for.
+                failed = true
+                stop.store(true, .Relaxed)
+            }
+        }
+    })
+    if std.sync.Mutex.into_inner(move pipe) { 2 } else { 0 }
+}

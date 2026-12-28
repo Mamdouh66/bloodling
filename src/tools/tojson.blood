@@ -1,0 +1,28 @@
+/// Converts files and prints the JSON of each, for tests/compat/fuzz.py.
+///
+/// usage: tojson FORMAT INPUT...
+/// Each result ends with a line `==END==`. An error is one line that starts with `ERROR`.
+namespace docling.tools.tojson
+
+pub fn main() -> u8 fails { std.sys.IoError } {
+    provide { std.sys.Host, std.os.Libc } {
+        let args = std.os.args()
+        for i in 1..args.len() {
+            let data = std.sys.Fs.read(args[i]) catch {
+                std.sys.IoError { .. } => {
+                    std.sys.Stdio.eprintln("cannot read ${args[i]}")
+                    return 1
+                }
+            }
+            match try docling.convert_path(data, args[i], docling.Format.from_name(args[0]), docling.latex.pdf_renderer()) {
+                .Ok(d) => {
+                    let out = docling.json.write(d, docling.json.Options { round: true }) ?? std.bytes.Bytes.new()
+                    std.sys.Stdio.write_out(out)?
+                },
+                .Err(e) => std.sys.Stdio.write_out("ERROR $e")?,
+            }
+            std.sys.Stdio.write_out("\n==END==\n")?
+        }
+        0
+    }
+}

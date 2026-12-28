@@ -1,0 +1,163 @@
+// SPDX-FileCopyrightText: The Docling Contributors
+// SPDX-License-Identifier: MIT
+namespace docling.xlsx
+
+pub struct Options {
+    pub max_member_count: u64 = 10_000
+    pub max_file_bytes: u64 = 134_217_728
+    pub max_total_bytes: u64 = 536_870_912
+    pub gap_tolerance: u32 = 0
+    pub treat_singleton_as_text: bool = false
+    pub parse_charts: bool = true
+    pub sheet_names: Option<Vec<str>> = .None
+    pub first_page: u32 = 1
+    pub last_page: u32 = 0xffff_ffff
+}
+
+@derive(Copy)
+priv struct Page {
+    priv parent: u32
+    priv layer: docling.doc.Layer
+    priv no: u32
+}
+
+@derive(Copy)
+priv struct Pending {
+    priv vm: u32
+    priv parent: u32
+    priv cell: u32
+    priv rect: Rect
+}
+
+priv fn prov(page: Page, r: Rect) -> docling.doc.Prov {
+    docling.doc.Prov { page: page.no, l: r.left.to_f64(), t: r.top.to_f64(),
+        r: (r.right+1).to_f64(), b: (r.bottom+1).to_f64() }
+}
+
+priv fn label(mut doc: docling.doc.Doc, page: Page, text: docling.doc.Span, r: Rect) {
+    let id = doc.add(docling.doc.Node {
+        kind: .Text, label: .Text, layer: page.layer, text, orig: text
+    }, page.parent)
+    doc.add_prov(id, prov(page, r))
+}
+
+priv fn nonempty(doc: docling.doc.Doc, cell: Entry) -> bool {
+    cell.rows != 0 && docling.text.strip(doc.get(cell.value.text)).len() > 0
+}
+
+priv fn section_label(doc: docling.doc.Doc, cells: [Entry], r: Rect, at: u64) -> bool {
+    if r.bottom == r.top || r.left == r.right || at >= cells.len() { return false }
+    let title = cells[at]
+    if title.point.row != r.top || title.point.col != r.left || title.rows != 1 ||
+        title.cols <= 1 || (!nonempty(doc, title) && title.vm == 0) { return false }
+    let count: u64 = 0
+    let i = at + 1
+    while i < cells.len() && cells[i].point.row <= r.top + 1 {
+        let c = cells[i]
+        if c.point.col >= r.left && c.point.col <= r.right {
+            if c.point.row == r.top && (nonempty(doc, c) || c.vm > 0) { return false }
+            if c.point.row == r.top + 1 && c.cols == 1 && nonempty(doc, c) { count += 1 }
+        }
+        i += 1
+    }
+    count >= 2
+}
+
+@inline
+priv fn push_cell(mut doc: docling.doc.Doc, row: u32, col: u32, rows: u32, cols: u32, text: docling.doc.Span) {
+    doc.cells.push(docling.doc.Cell { row, col, row_end: row + rows, col_end: col + cols,
+        row_span: rows, col_span: cols, text, flags: if row == 0 { docling.doc.COL_HEADER } else { 0 } })
+}
+
+/// Materialize only the rectangles selected by the component pass.
+priv fn extract(mut doc: docling.doc.Doc, page: Page, cells: [Entry], rect: Rect, options: Options,
+    mut visited: Vec<bool>, mut pending: Vec<Pending>, mut budget: Budget) fails { docling.Error } {
+    let r = rect
+    if area(r) > budget.output || doc.tables.len() >= 300000 { fail .TooLarge { what: "XLSX tables" } }
+    budget.output -= area(r)
+    let at = lower(cells, Point { row: r.top, col: r.left })
+    if section_label(doc, cells, r, at) {
+        let title = cells[at]
+        label(mut doc, page, title.value.text, Rect { top: r.top, bottom: r.top, left: r.left,
+            right: std.num.min(r.right, r.left + title.cols - 1) })
+        r.top += 1
+        if !visited.is_empty() { visited[at] = true }
+        at = lower(cells, Point { row: r.top, col: r.left })
+    }
+    let rows = r.bottom - r.top + 1
+    let cols = r.right - r.left + 1
+    if options.treat_singleton_as_text && at < cells.len() && cells[at].rows >= rows && cells[at].cols >= cols &&
+        cells[at].point == (Point { row: r.top, col: r.left }) {
+        if !visited.is_empty() { visited[at] = true }
+        if cells[at].vm != 0 {
+            pending.push(Pending { vm: cells[at].vm, parent: page.parent, cell: NONE, rect: r })
+        } else { label(mut doc, page, cells[at].value.text, r) }
+        return
+    }
+    let id = doc.open_table(page.parent)
+    doc.set_layer(id, page.layer)
+    doc.add_prov(id, prov(page, r))
+    let start = doc.cells.len()
+    doc.cells.reserve(area(r))
+    let dense = visited.is_empty()
+    for y in 0..rows.to_u64() {
+        let row = r.top + y.to_u32()
+        if !dense && at < cells.len() && before(cells[at].point, Point { row, col: r.left }) {
+            at = lower(cells, Point { row, col: r.left })
+        }
+        for x in 0..cols.to_u64() {
+            let col = r.left + x.to_u32()
+            if at == cells.len() || (!dense && (cells[at].point.row != row || cells[at].point.col != col)) {
+                push_cell(mut doc, y.to_u32(), x.to_u32(), 1, 1, docling.doc.EMPTY)
+                continue
+            }
+            let c = cells[at]
+            if !dense { visited[at] = true }
+            at += 1
+            if c.rows == 0 { continue }
+            let height = std.num.min(c.rows, rows - y.to_u32())
+            let width = std.num.min(c.cols, cols - x.to_u32())
+            if c.vm != 0 {
+                pending.push(Pending { vm: c.vm, cell: doc.cells.len().to_u32(), parent: id,
+                    rect: Rect { top: row, left: col, bottom: row + height - 1, right: col + width - 1 } })
+            }
+            let value = if c.value.text.is_some() { c.value.text } else { docling.doc.EMPTY }
+            push_cell(mut doc, y.to_u32(), x.to_u32(), height, width, value)
+        }
+    }
+    let table = doc.nodes[id.to_u64()].table.to_u64()
+    doc.tables[table] = docling.doc.Table { start: start.to_u32(), count: (doc.cells.len() - start).to_u32(), rows, cols }
+}
+
+priv fn tables(mut doc: docling.doc.Doc, page: Page, sheet: Sheet, options: Options, mut budget: Budget)
+    -> Vec<Pending> fails { docling.Error } {
+    let pending: Vec<Pending> = []
+    let cells = sheet.cells.view_of()
+    let .Some(all) = data_bounds(cells) else { return pending }
+    // Dense sheets need no queue or visited bitmap.
+    if area(all) == cells.len() {
+        for c in cells {
+            if c.value.text.is_some() {
+                let visited: Vec<bool> = []
+                extract(mut doc, page, cells, all, options, mut visited, mut pending, mut budget)?
+                break
+            }
+        }
+        return pending
+    }
+    let (parents, next) = components(cells, options.gap_tolerance)
+    let visited = Vec.filled<bool>(cells.len(), false)
+    let done = Vec.filled<bool>(cells.len(), false)
+    let rects: Vec<Rect> = []
+    for i in 0..cells.len() {
+        let root_id = parents[i]
+        if visited[i] || done[root_id.to_u64()] || !cells[i].value.text.is_some() { continue }
+        done[root_id.to_u64()] = true
+        rects.clear()
+        regions(cells, next, root_id, options.gap_tolerance, mut budget, mut rects)
+        for r in rects {
+            extract(mut doc, page, cells, r, options, mut visited, mut pending, mut budget)?
+        }
+    }
+    pending
+}

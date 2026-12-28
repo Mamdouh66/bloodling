@@ -1,0 +1,45 @@
+/// Read the tokenizer once, before starting file workers.
+namespace docling.cli
+
+priv fn model_file(path: str, optional: bool) -> Vec<u8> needs { std.sys.Fs } fails { docling.Error } {
+    let stat = std.sys.Fs.stat(path) catch {
+        std.sys.IoError { .. } => {
+            if optional { return [] }
+            fail docling.Error.Malformed { what: "cannot find tokenizer file $path" }
+        }
+    }
+    if stat.len > 16_777_216 { fail docling.Error.TooLarge { what: "tokenizer file $path" } }
+    if !(stat.kind is .File) { fail docling.Error.Malformed { what: "expected tokenizer file at $path" } }
+    std.sys.Fs.read(path) catch {
+        std.sys.IoError { .. } => { fail docling.Error.Malformed { what: "cannot read tokenizer file $path" } }
+    }
+}
+
+fn load_tokenizer(a: Args) -> Option<docling.chunk.Tokenizer> needs { std.sys.Fs } fails { docling.Error } {
+    if a.chunks_type is .Some(kind) && kind is .Hierarchical { return .None }
+    if a.chunks_tokenizer is .Some(path) {
+        let limit: u64 = 0
+        if a.chunks_max_tokens is .Some(n) {
+            if n == 0 || n > 1_000_000 {
+                fail docling.Error.Unsupported { what: "--chunks-max-tokens must be between 1 and 1000000" }
+            }
+            limit = n
+        }
+        let stat = std.sys.Fs.stat(path) catch {
+            std.sys.IoError { .. } => { fail docling.Error.Malformed { what: "cannot find --chunks-tokenizer $path" } }
+        }
+        let dir = if stat.kind is .Dir { path.clone() } else { std.path.parent(path) ?? "." }
+        if dir.is_empty() { dir = "." }
+        let model = if stat.kind is .Dir {
+            if (try std.sys.Fs.stat("$dir/tokenizer.json")) is .Ok(_) { "$dir/tokenizer.json" } else { "$dir/vocab.txt" }
+        } else { path.clone() }
+        let data = model_file(model, false)?
+        let cfg = model_file("$dir/tokenizer_config.json", true)?
+        let sentence = model_file("$dir/sentence_bert_config.json", true)?
+        return .Some(docling.chunk.tokenizer(data, model.ends_with(".txt"), cfg, sentence, limit)?)
+    }
+    if a.chunks_type is .Some(_) || a.chunks_max_tokens is .Some(_) {
+        fail docling.Error.Unsupported { what: "hybrid chunks require --chunks-tokenizer PATH to a local tokenizer.json or vocab.txt" }
+    }
+    .None
+}
