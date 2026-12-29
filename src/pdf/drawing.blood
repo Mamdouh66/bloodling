@@ -1,0 +1,126 @@
+/// The images of a page: one for tables and pictures, and one for the layout model.
+namespace docling.pdf
+
+/// The largest page image: an A4 page at 500 dots per inch has 24 million pixels.
+priv const MAX_PIXELS: f32 = 40_000_000.0
+
+/// The larger scale of the image for the layout model, which then gets it at half the size.
+priv const DOUBLE: f32 = 2.0
+
+/// A side in pixels. The page is stretched to an even number of them, so that `Raster.halved` gives the size that Docling
+/// has at half the scale.
+priv fn side(points: f32, scale: f32) -> f32 { 2.0 * (0.5 * points * scale).ceil() }
+
+/// The pixels of a page, over white and with its annotations. A page that is too large gets fewer than `scale` for each
+/// point.
+priv fn read_raster(c: Calls, document: u64, no: u32, scale: f32) -> Option<Raster> needs { Native } {
+    let page = Native.handle_at(c.load_page, document, no.to_i32() - 1)
+    if page == 0 { return .None }
+    defer Native.drop(c.close_page, page)
+    draw(c, page, scale)
+}
+
+/// The image for the layout model, one pixel for each point.
+///
+/// The scores of the model change with small things, and many are close to a limit. So this comes as near as PDFium can
+/// to what Docling's own renderer draws: letters and boxes at their exact places, where PDFium moves them to whole
+/// pixels, no line thinner than a pixel, and dashed lines without gaps. The changes are lost with the page.
+priv fn read_layout_image(c: Calls, document: u64, no: u32, slow: bool) -> Option<Raster> needs { Native } {
+    let page = Native.handle_at(c.load_page, document, no.to_i32() - 1)
+    if page == 0 { return .None }
+    defer Native.drop(c.close_page, page)
+    let left = MAX_OBJECTS
+    for i in 0..Native.int(c.object_count, page) {
+        if left == 0 { break }
+        adapt(c, Native.handle_at(c.object, page, i), IDENTITY, mut left, 0)
+    }
+    if slow || side(Native.float(c.page_width, page), DOUBLE) * side(Native.float(c.page_height, page), DOUBLE) > MAX_PIXELS { return draw(c, page, 1.0) }
+    let twice = draw(c, page, DOUBLE) ?? return .None
+    .Some(twice.halved())
+}
+
+/// Change one object for `read_layout_image`, and the objects inside it if it is a form. `m` maps its positions to the page.
+priv fn adapt(c: Calls, object: u64, m: [f32; 6], mut left: u64, depth: u32) needs { Native } {
+    if object == 0 || left == 0 { return }
+    left -= 1
+    match Native.int(c.object_kind, object) {
+        1 => {
+            // PDFium moves letters to whole pixels unless they have an outline, too. This one is invisible. 0 and 4 are the
+            // modes for letters without an outline, and 2 more those with one.
+            let mode = Native.int(c.text_mode, object)
+            if mode != 0 && mode != 4 { return }
+            Native.set_color(c.set_line_color, object, 0, 0, 0, 0)
+            Native.set_float(c.set_line_width, object, 0.0)
+            Native.set_int(c.set_text_mode, object, mode + 2)
+            turn(c, object)
+        },
+        2 => {
+            let fill: [i32; 1] = [0]
+            let stroke: [i32; 1] = [0]
+            if Native.paint(c.path_paint, object, mut fill, mut stroke) == 0 { return }
+            if stroke[0] != 0 {
+                let n = multiply(matrix_of(c, object), m)
+                let scale = (n[0] * n[3] - n[1] * n[2]).abs().sqrt()
+                let width: [f32; 1] = [0.0]
+                if Native.floats(c.line_width, object, mut width) != 0 && scale > 0.0 && width[0] * scale < 1.0 { Native.set_float(c.set_line_width, object, 1.0 / scale) }
+                if Native.int(c.dash_count, object) > 0 { Native.set_dashes(c.set_dashes, object, 0, 0, 0.0) }
+            }
+            if fill[0] != 0 { turn(c, object) }
+        },
+        5 => {
+            if depth >= MAX_FORM_DEPTH { return }
+            let inner = multiply(matrix_of(c, object), m)
+            for i in 0..Native.int(c.form_count, object) {
+                if left == 0 { return }
+                adapt(c, Native.part_at(c.form_object, object, i.to_u64()), inner, mut left, depth + 1)
+            }
+        },
+        _ => {},
+    }
+}
+
+/// PDFium moves the sides of upright boxes to whole pixels, also of letters such as `l`. After a turn by a thousandth of a
+/// degree they are no upright boxes any more, and nothing is more than 0.02 points away.
+priv fn turn(c: Calls, object: u64) needs { Native } { Native.transform(c.transform, object, 1.0, 0.00002, -0.00002, 1.0, 0.0, 0.0) }
+
+priv fn draw(c: Calls, page: u64, scale: f32) -> Option<Raster> needs { Native } {
+    let page_width = Native.float(c.page_width, page)
+    let page_height = Native.float(c.page_height, page)
+    if !is_page_size(page_width, page_height) { return .None }
+    let fitting = scale
+    while side(page_width, fitting) * side(page_height, fitting) > MAX_PIXELS { fitting *= 0.95 }
+    let width = side(page_width, fitting).to_u64()
+    let height = side(page_height, fitting).to_u64()
+    let stride = width * 3
+    let pixels: Vec<u8> = Vec.filled(stride * height, 255u8)
+    // Format 2 is BGR, flag 1 draws annotations.
+    let bitmap = Native.bitmap(c.create_bitmap, width.to_i32(), height.to_i32(), 2, mut pixels, stride.to_i32())
+    if bitmap == 0 { return .None }
+    Native.render(c.render, bitmap, page, 0, 0, width.to_i32(), height.to_i32(), 0, 1)
+    Native.drop(c.drop_bitmap, bitmap)
+    for i in 0..width * height {
+        let blue = pixels[i * 3]
+        pixels[i * 3] = pixels[i * 3 + 2]
+        pixels[i * 3 + 2] = blue
+    }
+    .Some(Raster { width: width.to_u32(), height: height.to_u32(), page_width, page_height, rgb: pixels })
+}
+
+/// The same image at half the size. This is nearer to what Docling draws at that size than what PDFium draws there.
+fn Raster.halved(r: Raster) -> Raster {
+    let (w, h) = (r.width.to_u64(), r.height.to_u64())
+    let rgb: Vec<u8> = Vec.with_capacity((w + 1) / 2 * ((h + 1) / 2) * 3)
+    for y in 0..(h + 1) / 2 {
+        let upper = 2 * y * w * 3
+        let lower = std.num.min(2 * y + 1, h - 1) * w * 3
+        for x in 0..(w + 1) / 2 {
+            let left = 2 * x * 3
+            let right = std.num.min(2 * x + 1, w - 1) * 3
+            for c in 0..3 {
+                let sum = r.rgb[upper + left + c].to_u32() + r.rgb[upper + right + c].to_u32() + r.rgb[lower + left + c].to_u32() + r.rgb[lower + right + c].to_u32()
+                rgb.push(((sum + 2) / 4).to_u8())
+            }
+        }
+    }
+    Raster { width: ((w + 1) / 2).to_u32(), height: ((h + 1) / 2).to_u32(), page_width: r.page_width, page_height: r.page_height, rgb }
+}

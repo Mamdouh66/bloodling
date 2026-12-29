@@ -1,0 +1,92 @@
+/// Resizing with the Lanczos filter, exact to the bit with Pillow.
+namespace docling.image
+
+/// The filter reaches this many output pixels to each side.
+priv const REACH: f64 = 3.0
+/// Weights are integers with this many bits behind the point.
+priv const WEIGHT_BITS: i32 = 22
+
+/// For each output pixel: the first input pixel, and `size` weights. Behind the last one there are zeros.
+priv struct Reach { first: Vec<u64>, count: Vec<u64>, size: u64, weights: Vec<i32> }
+
+priv fn sinc(x: f64) -> f64 { if x == 0.0 { 1.0 } else { (x * std.f64.PI).sin() / (x * std.f64.PI) } }
+
+priv fn reach_of(from: u64, to: u64) -> Reach {
+    let scale = from.to_f64() / to.to_f64()
+    let wide = std.num.max(scale, 1.0)
+    let size = (REACH * wide).ceil().to_u64() * 2 + 1
+    let r = Reach { first: Vec.with_capacity(to), count: Vec.with_capacity(to), size, weights: Vec.filled(to * size, 0i32) }
+    let exact: Vec<f64> = Vec.filled(size, 0.0)
+    for i in 0..to {
+        let center = (i.to_f64() + 0.5) * scale
+        let start = std.num.max(center - REACH * wide + 0.5, 0.0).to_u64()
+        let count = std.num.min((center + REACH * wide + 0.5).to_u64(), from) - start
+        let total = 0.0
+        for k in 0..count {
+            let x = ((start + k).to_f64() - center + 0.5) * (1.0 / wide)
+            exact[k] = if x >= -REACH && x < REACH { sinc(x) * sinc(x / REACH) } else { 0.0 }
+            total += exact[k]
+        }
+        for k in 0..count {
+            let w = exact[k] * (1.0 / total) * (1i32 << WEIGHT_BITS).to_f64()
+            r.weights[i * size + k] = (if w < 0.0 { w - 0.5 } else { w + 0.5 }).to_i32()
+        }
+        r.first.push(start)
+        r.count.push(count)
+    }
+    r
+}
+
+priv fn rounded(sum: i32) -> u8 { std.num.clamp(sum >> WEIGHT_BITS, 0, 255).to_u8() }
+
+priv fn resize_across(rgb: [u8], w: u64, h: u64, to: u64) -> Vec<u8> {
+    let r = reach_of(w, to)
+    let out: Vec<u8> = Vec.with_capacity(to * h * 3)
+    for y in 0..h {
+        let line = rgb[y * w * 3..(y + 1) * w * 3]
+        for x in 0..to {
+            let weights = r.weights.view_of()[x * r.size..x * r.size + r.count[x]]
+            let pixels = line[r.first[x] * 3..(r.first[x] + r.count[x]) * 3]
+            let red = 1i32 << (WEIGHT_BITS - 1)
+            let green = red
+            let blue = red
+            for k in 0..weights.len() {
+                red += pixels[3 * k].to_i32() * weights[k]
+                green += pixels[3 * k + 1].to_i32() * weights[k]
+                blue += pixels[3 * k + 2].to_i32() * weights[k]
+            }
+            out.push(rounded(red))
+            out.push(rounded(green))
+            out.push(rounded(blue))
+        }
+    }
+    out
+}
+
+priv fn resize_down(rgb: [u8], w: u64, h: u64, to: u64) -> Vec<u8> {
+    let r = reach_of(h, to)
+    let row = w * 3
+    let out: Vec<u8> = Vec.with_capacity(row * to)
+    let sums: Vec<i32> = Vec.filled(row, 0i32)
+    for y in 0..to {
+        for i in 0..row { sums[i] = 1 << (WEIGHT_BITS - 1) }
+        for k in 0..r.count[y] {
+            let weight = r.weights[y * r.size + k]
+            let line = rgb[(r.first[y] + k) * row..(r.first[y] + k + 1) * row]
+            for i in 0..row { sums[i] += line[i].to_i32() * weight }
+        }
+        for i in 0..row { out.push(rounded(sums[i])) }
+    }
+    out
+}
+
+/// The pixels of a page at another size.
+pub fn Scan.resized(s: Scan, width: u32, height: u32) -> Vec<u8> {
+    let (w, h, to_w, to_h) = (s.width.to_u64(), s.height.to_u64(), width.to_u64(), height.to_u64())
+    if w == to_w && h == to_h { return s.rgb.clone() }
+    if h == to_h { return resize_across(s.rgb, w, h, to_w) }
+    if w == to_w { return resize_down(s.rgb, w, h, to_h) }
+    // The direction that saves more work comes first, by the rule of Pillow 13. The order shows in the last bit.
+    if h > to_h && h.to_i64() - to_h.to_i64() > 2 * (w.to_i64() - to_w.to_i64()) { return resize_across(resize_down(s.rgb, w, h, to_h), w, to_h, to_w) }
+    resize_down(resize_across(s.rgb, w, h, to_w), to_w, h, to_h)
+}

@@ -1,0 +1,318 @@
+/// Collects the parts of all pages in reading order and finds out which belong together. A port of
+/// `page_assemble_model.py` and of the relations in `reading_order_rb.py` in Docling.
+namespace docling.pdf
+
+/// The cells of a table with their text.
+struct Filled {
+    grid: Grid
+    texts: Vec<str>
+}
+
+/// A part of the document.
+struct Part {
+    label: docling.doc.Label
+    /// The number of its page.
+    page: u32
+    rect: Rect
+    text: str
+    href: str = ""
+    /// Parts inside a table or a picture.
+    children: Vec<Child>
+    /// Parts inside a form in reading order, as indexes into `Draft.parts`.
+    inner: Vec<u32>
+    table: Option<Filled>
+    /// Pictures in the cells of a table: the index of the cell and that of the part.
+    in_cells: Vec<(u32, u32)> = []
+    /// What the page shows there, as PNG.
+    image: Vec<u8>
+    /// Indexes of the parts that belong to this one. Each of those has `taken` set.
+    captions: Vec<u32>
+    footnotes: Vec<u32>
+    merged: Vec<u32>
+    taken: bool = false
+}
+
+struct Child {
+    label: docling.doc.Label
+    rect: Rect
+    text: str
+}
+
+/// A page. Its size and the places of its parts are those after `turns` quarter turns to the right.
+struct Sheet {
+    no: u32
+    width: f32
+    height: f32
+    turns: u8 = 0
+    /// Whether the exports have the text in its pictures.
+    legible: bool = false
+}
+
+struct Draft {
+    sheets: Vec<Sheet>
+    parts: Vec<Part>
+    /// The parts in reading order, without those inside a form.
+    order: Vec<u32>
+}
+
+fn Draft.new() -> Draft { Draft { sheets: [], parts: [], order: [] } }
+
+/// The parts in reading order, with those of a form in its place.
+fn Draft.leaves(d: Draft) -> Vec<u32> { d.leaves_of(d.order) }
+
+priv fn Draft.leaves_of(d: Draft, order: [u32]) -> Vec<u32> {
+    let leaves: Vec<u32> = []
+    for id in order {
+        let p = d.parts[id.to_u64()]
+        if is_container(p.label) { for i in p.inner { leaves.push(i) } } else { leaves.push(id) }
+    }
+    leaves
+}
+
+/// Above this many parts on a page the order of the file has to do. The time to sort them grows with the square.
+priv const MAX_SORTED: u64 = 2000
+
+/// Comparisons of parts with links on one page. Ordinary pages need a few tens of thousands.
+priv const MAX_LINK_CHECKS: u64 = 5_000_000
+
+/// Add a page. `tables` and `images` hold what belongs to `layout.top` at the same position.
+fn Draft.add_page(mut d: Draft, page: Page, layout: Layout, move tables: Vec<Option<Filled>>, move images: Vec<Vec<u8>>) {
+    d.sheets.push(Sheet { no: page.no, width: page.width, height: page.height, turns: layout.turns })
+    let base = d.parts.len().to_u32()
+    // Where the parts of the page are in `d.parts`.
+    let place = Vec.filled(layout.clusters.len(), docling.doc.NONE)
+    for k in 0..layout.top.len() { place[layout.top[k].to_u64()] = base + k.to_u32() }
+    let targets = targets_of(page.links)
+    let left = MAX_LINK_CHECKS
+    for k in 0..layout.top.len() {
+        let c = layout.clusters[layout.top[k].to_u64()]
+        let plain = !(is_table(c.label) || is_container(c.label) || c.label == .Picture)
+        let children: Vec<Child> = []
+        if !plain && !is_container(c.label) {
+            for id in c.children {
+                let child = layout.clusters[id.to_u64()]
+                children.push(Child { label: child.label, rect: child.rect, text: join_plain(page.lines, child.cells) })
+            }
+        }
+        let table: Option<Filled> = .None
+        let image: Vec<u8> = []
+        std.mem.swap(mut table, mut tables[k])
+        std.mem.swap(mut image, mut images[k])
+        d.parts.push(Part {
+            label: c.label
+            page: page.no
+            rect: c.rect
+            text: if plain { join_lines(page.lines, c.cells) } else { "" }
+            href: if plain { link_over(page.links, targets, c.rect, mut left) } else { "" }
+            children, inner: [], table, image, captions: [], footnotes: [], merged: []
+        })
+    }
+    let whole = Rect { l: 0.0, t: 0.0, r: page.width, b: page.height }
+    d.sheets[d.sheets.len() - 1].legible = reads_pictures(d.parts[base.to_u64()..], page.bitmaps.any({ b => whole.inside(b) > 0.9 }))
+    let walls = separators(page, d.parts[base.to_u64()..])
+    let loose: Vec<u32> = []
+    let owned = Vec.filled(layout.top.len(), false)
+    for k in 0..layout.top.len() {
+        let c = layout.clusters[layout.top[k].to_u64()]
+        if !is_container(c.label) { continue }
+        let ids: Vec<u32> = []
+        for id in c.children { ids.push(place[id.to_u64()]) }
+        ids.sort()
+        for id in ids { owned[(id - base).to_u64()] = true }
+        d.parts[base.to_u64() + k].inner = d.sort_parts(ids, [], page.width, page.height)
+    }
+    for k in 0..layout.top.len() { if !owned[k] { loose.push(base + k.to_u32()) } }
+    let order = d.sort_parts(loose, walls, page.width, page.height)
+    let leaves = d.leaves_of(order)
+    for id in order { d.order.push(id) }
+    pair_captions(mut d.parts, leaves)
+    pair_footnotes(mut d.parts, leaves)
+    put_into_cells(mut d.parts, base.to_u64())
+}
+
+/// For each link the first one with the same target.
+priv fn targets_of(links: [Link]) -> Vec<u64> {
+    let first: Map<str, u64> = Map.new()
+    let targets: Vec<u64> = []
+    for i in 0..links.len() {
+        if !first.contains(links[i].uri) { first.insert(links[i].uri.clone(), i) }
+        targets.push(first.get_cloned(links[i].uri) ?? i)
+    }
+    targets
+}
+
+/// The target of the links that cover most of a box, if they cover half of it.
+priv fn link_over(links: [Link], targets: [u64], box: Rect, mut left: u64) -> str {
+    if links.is_empty() || links.len() > left { return "" }
+    left -= links.len()
+    // A link over several lines has several boxes. They count together.
+    let covered: Map<u64, f32> = Map.new()
+    let best: f32 = 0.0
+    let found: u64 = 0
+    for i in 0..links.len() {
+        let part = box.inside(links[i].rect)
+        if part > 0.0 { covered.insert(targets[i], (covered.get_cloned(targets[i]) ?? 0.0) + part) }
+    }
+    if covered.is_empty() { return "" }
+    for i in 0..links.len() {
+        if targets[i] != i { continue }
+        let part = covered.get_cloned(i) ?? 0.0
+        if part > best {
+            best = part
+            found = i
+        }
+    }
+    if best < 0.5 { "" } else { links[found].uri.clone() }
+}
+
+/// Sort parts of one page: headers, then the content, then footers.
+priv fn Draft.sort_parts(d: Draft, ids: [u32], walls: [Rect], width: f32, height: f32) -> Vec<u32> {
+    let sorted: Vec<u32> = []
+    for group in 0..3 {
+        let items: Vec<Item> = []
+        for id in ids {
+            let p = d.parts[id.to_u64()]
+            let own = match p.label { .PageHeader => 0, .PageFooter => 2, _ => 1 }
+            if own == group { items.push(Item { id, rect: p.rect, graphic: is_graphic(p.label) }) }
+        }
+        let vertical: Vec<Rect> = []
+        let count = items.len()
+        if group == 1 {
+            for w in walls {
+                if w.r > w.l { items.push(Item { id: docling.doc.NONE, rect: w, line: true }) } else { vertical.push(w) }
+            }
+        }
+        if count > MAX_SORTED {
+            for i in items { if !i.line { sorted.push(i.id) } }
+            continue
+        }
+        for i in read_order(items, vertical, width, height) { if !items[i.to_u64()].line { sorted.push(items[i.to_u64()].id) } }
+    }
+    sorted
+}
+
+priv fn gap(a: Rect, b: Rect) -> f32 {
+    let u = a.union(b)
+    let x = std.f32.max(0.0, u.width() - a.width() - b.width())
+    let y = std.f32.max(0.0, u.height() - a.height() - b.height())
+    (x * x + y * y).sqrt()
+}
+
+/// Give each caption one of the graphics right before or after it, the nearest one if possible. A caption with another
+/// choice makes room for one that has none.
+priv fn pair_captions(mut parts: Vec<Part>, order: [u32]) {
+    let choices: Vec<Vec<u32>> = []
+    let captions: Vec<u32> = []
+    // For a graphic, the caption that holds it, as an index into `captions`.
+    let owner = Vec.filled(order.len(), docling.doc.NONE)
+    for i in 0..order.len() {
+        let c = parts[order[i].to_u64()]
+        if c.label != .Caption { continue }
+        let near: Vec<(f32, u32)> = []
+        let k = i
+        while k > 0 && is_graphic(parts[order[k - 1].to_u64()].label) {
+            k -= 1
+            near.push((gap(c.rect, parts[order[k].to_u64()].rect), k.to_u32()))
+        }
+        k = i + 1
+        while k < order.len() && is_graphic(parts[order[k].to_u64()].label) {
+            near.push((gap(c.rect, parts[order[k].to_u64()].rect), k.to_u32()))
+            k += 1
+        }
+        near.sort_by { a, b => compare(a.0, b.0) }
+        captions.push(order[i])
+        choices.push(near.map { x => x.1 })
+    }
+    for first in 0..captions.len() {
+        let seen = Vec.filled(order.len(), false)
+        // A chain of captions that each take the graphic of the next one.
+        let stack: Vec<(u32, u64)> = [(first.to_u32(), 0)]
+        let moves: Vec<(u32, u32)> = []
+        while !stack.is_empty() {
+            let top = stack.len() - 1
+            let (claimant, at) = stack[top]
+            let list = choices[claimant.to_u64()].view_of()
+            while at < list.len() && seen[list[at].to_u64()] { at += 1 }
+            if at == list.len() {
+                let _ = stack.try_pop()
+                let _ = moves.try_pop()
+                continue
+            }
+            let graphic = list[at]
+            seen[graphic.to_u64()] = true
+            stack[top] = (claimant, at + 1)
+            moves.push((graphic, claimant))
+            let holder = owner[graphic.to_u64()]
+            if holder == docling.doc.NONE {
+                for (g, c) in moves { owner[g.to_u64()] = c }
+                break
+            }
+            stack.push((holder, 0))
+        }
+    }
+    for g in 0..order.len() {
+        if owner[g] == docling.doc.NONE { continue }
+        let caption = captions[owner[g].to_u64()]
+        parts[order[g].to_u64()].captions.push(caption)
+        parts[caption.to_u64()].taken = true
+    }
+}
+
+/// Footnotes right after a table or a picture belong to it.
+priv fn pair_footnotes(mut parts: Vec<Part>, order: [u32]) {
+    for i in 0..order.len() {
+        let label = parts[order[i].to_u64()].label
+        if label != .Table && label != .Picture { continue }
+        for k in i + 1..order.len() {
+            if parts[order[k].to_u64()].label != .Footnote { break }
+            parts[order[i].to_u64()].footnotes.push(order[k])
+            parts[order[k].to_u64()].taken = true
+        }
+    }
+}
+
+/// Join paragraphs that go on in the next column or on the next page.
+fn Draft.merge(mut d: Draft) {
+    let order = d.order.clone()
+    merge_among(mut d.parts, order)
+    for id in order {
+        let inner = d.parts[id.to_u64()].inner.clone()
+        merge_among(mut d.parts, inner)
+    }
+}
+
+priv fn merge_among(mut parts: Vec<Part>, order: [u32]) {
+    let i: u64 = 0
+    while i < order.len() {
+        let first = order[i].to_u64()
+        let at = i
+        i += 1
+        if parts[first].label != .Text { continue }
+        while true {
+            let k = at + 1
+            while k < order.len() && stays_between(parts[order[k].to_u64()].label) { k += 1 }
+            if k == order.len() { break }
+            let a = parts[order[at].to_u64()]
+            let b = parts[order[k].to_u64()]
+            if b.label != .Text || (a.page == b.page && !a.rect.left_of(b.rect)) || !goes_on(a.text, b.text) { break }
+            parts[first].merged.push(order[k])
+            parts[order[k].to_u64()].taken = true
+            at = k
+            i = k + 1
+        }
+    }
+}
+
+/// What can stand between the two halves of a paragraph.
+priv fn stays_between(l: docling.doc.Label) -> bool {
+    match l { .PageHeader | .PageFooter | .Table | .Picture | .Caption | .Footnote => true, _ => false }
+}
+
+/// Whether a paragraph ends in the middle of a sentence and the next one starts with a letter.
+priv fn goes_on(a: [u8], b: [u8]) -> bool {
+    if docling.text.count_chars(a) < 2 || docling.text.count_chars(b) < 2 { return false }
+    let last = char_before(a, a.len())
+    let next = docling.text.char_at(b, 0)
+    let open = (last >= 'a' && last <= 'z') || last == ',' || last == '-' || last == 0xAD
+    open && ((next | 32) >= 'a' && (next | 32) <= 'z' || (next >= 0xC0 && next <= 0x24F))
+}

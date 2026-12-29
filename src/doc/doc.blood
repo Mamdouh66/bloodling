@@ -50,6 +50,8 @@ pub struct Node {
     pub enumerated: bool = false
     /// Unlinked by `remove`; not written, not counted.
     pub dead: bool = false
+    /// A picture whose text belongs to the text of the document. Exports have it after the picture. JSON does not say so.
+    pub reads: bool = false
     /// Position among the nodes of the same kind.
     pub ord: u32 = 0
     pub parent: u32 = NONE

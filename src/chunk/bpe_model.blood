@@ -79,7 +79,8 @@ fn load_bpe(mut t: Tokenizer, obj: std.json.Value) fails { docling.Error } {
         fail unsupported("BPE decoder")
     }
     for name in ["dropout", "continuing_subword_prefix", "end_of_word_suffix"] {
-        if m.get_view(name) is .Some(v) && !v.is_null() { fail unsupported("BPE $name") }
+        // The file of GPT-2 itself has empty strings here.
+        if m.get_view(name) is .Some(v) && !v.is_null() && v.as_str_view() != .Some("") { fail unsupported("BPE $name") }
     }
     for name in ["byte_fallback", "ignore_merges", "fuse_unk"] {
         if m.get_view(name) is .Some(_) && flag(m, name)? { fail unsupported("BPE $name") }

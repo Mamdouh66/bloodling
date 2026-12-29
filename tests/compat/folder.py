@@ -154,9 +154,9 @@ def check(exe, folder, out, good, bad, expected, *flags, readonly=False):
 
 def check_unsupported(exe, root):
     for name, message in [
-        ("scan.PDF", "bloodling cannot read PDFs, but Docling can."),
-        ("scan.md", "bloodling cannot read PDFs, but Docling can."),
-        ("scan.JPEG", "bloodling cannot read images, but Docling can."),
+        ("scan.PDF", "reading PDF files needs models and libraries. Run: bloodling models download"),
+        ("scan.md", "this is a PDF file. Give it the extension .pdf"),
+        ("scan.JPEG", "reading images needs models and libraries. Run: bloodling models download"),
         ("other.bin", "bloodling cannot read this type of file."),
     ]:
         path = root / name
@@ -179,6 +179,9 @@ def main():
     exe = parser.parse_args().exe.resolve()
     with workspace() as tmp:
         root = Path(tmp)
+        # Without the models and PDFium, also on a computer that has them.
+        os.environ["BLOODLING_MODELS"] = str(root / "no-models")
+        os.environ.pop("BLOODLING_PDFIUM", None)
         check_unsupported(exe, root)
         folder = root / "input"
         good, bad = make_folder(folder, 10_000, 0.05, 901)

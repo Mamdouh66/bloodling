@@ -1,0 +1,155 @@
+/// The messages between the converter and the reader process, little-endian. The converter does not trust the reader:
+/// every length is checked against the bytes that are there.
+namespace docling.pdf
+
+/// The first number of each answer.
+priv const OK: u32 = 0
+/// With a text that says why, or without one if PDFium does not tell.
+priv const BAD_FILE: u32 = 1
+priv const BAD_PASSWORD: u32 = 2
+/// The answer is a text that says why.
+priv const REFUSED: u32 = 3
+
+/// What the converter asks for: the content of a page, its pixels, or its image for the layout model.
+priv const ASK_PAGE: u32 = 1
+priv const ASK_RASTER: u32 = 2
+priv const ASK_LAYOUT_IMAGE: u32 = 3
+
+fn put_f32(mut out: std.bytes.Bytes, x: f32) { out.push_u32_le(x.to_bits()) }
+
+fn put_text(mut out: std.bytes.Bytes, s: str) {
+    out.push_u32_le(s.len().to_u32())
+    out.push_str(s)
+}
+
+priv fn put_rects(mut out: std.bytes.Bytes, rects: [Rect]) {
+    out.push_u32_le(rects.len().to_u32())
+    for r in rects { put_rect(mut out, r) }
+}
+
+fn put_rect(mut out: std.bytes.Bytes, r: Rect) {
+    put_f32(mut out, r.l)
+    put_f32(mut out, r.t)
+    put_f32(mut out, r.r)
+    put_f32(mut out, r.b)
+}
+
+priv fn put_cells(mut out: std.bytes.Bytes, cells: [TextCell]) {
+    out.push_u32_le(cells.len().to_u32())
+    for c in cells {
+        put_rect(mut out, c.rect)
+        put_text(mut out, c.text)
+    }
+}
+
+fn encode_page(p: Page) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_u32_le(p.no)
+    put_f32(mut out, p.width)
+    put_f32(mut out, p.height)
+    out.push_u32_le(p.fonts.len().to_u32())
+    for f in p.fonts {
+        put_text(mut out, f.name)
+        out.push_byte(if f.bold { 1 } else { 0 })
+        out.push_byte(if f.italic { 1 } else { 0 })
+        out.push_byte(if f.fixed { 1 } else { 0 })
+    }
+    put_cells(mut out, p.lines)
+    for s in p.styles {
+        out.push_u32_le(s.font)
+        put_f32(mut out, s.size)
+        out.push_byte(if s.uniform { 1 } else { 0 })
+        out.push_byte(if s.hidden { 1 } else { 0 })
+        out.push_byte(s.turn)
+    }
+    put_cells(mut out, p.words)
+    put_rects(mut out, p.bitmaps)
+    put_rects(mut out, p.rules)
+    put_rects(mut out, p.shapes)
+    out.push_u32_le(p.links.len().to_u32())
+    for l in p.links {
+        put_rect(mut out, l.rect)
+        put_text(mut out, l.uri)
+    }
+    out
+}
+
+priv fn take_f32(mut r: std.bytes.Reader) -> Option<f32> {
+    let x = f32.from_bits(r.u32_le() ?? return .None)
+    if x.is_finite() { .Some(x) } else { .None }
+}
+
+priv fn take_rect(mut r: std.bytes.Reader) -> Option<Rect> {
+    let rect = Rect {
+        l: take_f32(mut r) ?? return .None
+        t: take_f32(mut r) ?? return .None
+        r: take_f32(mut r) ?? return .None
+        b: take_f32(mut r) ?? return .None
+    }
+    if rect.is_possible() && rect.l <= rect.r && rect.t <= rect.b { .Some(rect) } else { .None }
+}
+
+fn take_text(mut r: std.bytes.Reader) -> Option<str> {
+    let n = r.u32_le() ?? return .None
+    (try std.text.from_utf8_slice(r.take(n.to_u64()) ?? return .None)).ok()
+}
+
+/// A count of things that take at least `size` bytes each.
+priv fn take_count(mut r: std.bytes.Reader, size: u64) -> Option<u64> {
+    let n = (r.u32_le() ?? return .None).to_u64()
+    if n * size > r.remaining() { .None } else { .Some(n) }
+}
+
+priv fn take_rects(mut r: std.bytes.Reader) -> Option<Vec<Rect>> {
+    let rects: Vec<Rect> = []
+    for _ in 0..take_count(mut r, 16) ?? return .None { rects.push(take_rect(mut r) ?? return .None) }
+    .Some(rects)
+}
+
+priv fn take_cells(mut r: std.bytes.Reader) -> Option<Vec<TextCell>> {
+    let cells: Vec<TextCell> = []
+    for _ in 0..take_count(mut r, 20) ?? return .None {
+        cells.push(TextCell { rect: take_rect(mut r) ?? return .None, text: take_text(mut r) ?? return .None })
+    }
+    .Some(cells)
+}
+
+fn decode_page(bytes: [u8]) -> Option<Page> {
+    let r = std.bytes.Reader.new(bytes)
+    let no = r.u32_le() ?? return .None
+    let width = take_f32(mut r) ?? return .None
+    let height = take_f32(mut r) ?? return .None
+    if !is_page_size(width, height) { return .None }
+    let fonts: Vec<Font> = []
+    for _ in 0..take_count(mut r, 7) ?? return .None {
+        fonts.push(Font {
+            name: take_text(mut r) ?? return .None
+            bold: r.bool() ?? return .None
+            italic: r.bool() ?? return .None
+            fixed: r.bool() ?? return .None
+        })
+    }
+    let lines = take_cells(mut r) ?? return .None
+    let styles: Vec<Style> = []
+    for _ in lines {
+        let s = Style {
+            font: r.u32_le() ?? return .None
+            size: take_f32(mut r) ?? return .None
+            uniform: r.bool() ?? return .None
+            hidden: r.bool() ?? return .None
+            turn: r.u8() ?? return .None
+        }
+        if s.font.to_u64() >= fonts.len() || !(s.size >= 0.0 && s.size < FAR) || s.turn > 3 { return .None }
+        styles.push(s)
+    }
+    let words = take_cells(mut r) ?? return .None
+    let bitmaps = take_rects(mut r) ?? return .None
+    let rules = take_rects(mut r) ?? return .None
+    let shapes = take_rects(mut r) ?? return .None
+    let links: Vec<Link> = []
+    for _ in 0..take_count(mut r, 20) ?? return .None {
+        links.push(Link { rect: take_rect(mut r) ?? return .None, uri: take_text(mut r) ?? return .None })
+    }
+    if r.remaining() > 0 { return .None }
+    .Some(Page { no, width, height, lines, styles, words, fonts, bitmaps, rules, shapes, links })
+}

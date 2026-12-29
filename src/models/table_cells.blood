@@ -1,0 +1,443 @@
+/// From the prediction for a table to its grid: which cell gets which words, and where the cells really are. This is
+/// `CellMatcher` and `MatchingPostProcessor` of `docling_ibm_models` 4.0.6, step by step, because every step can change
+/// the grid.
+namespace docling.models
+
+/// Left, top, right, bottom in pixels of the page image.
+@derive(Copy)
+struct Box { l: f64, t: f64, r: f64, b: f64 }
+
+/// A cell as predicted, by its place in the structure.
+struct Slot {
+    id: u64
+    row: u64
+    col: u64
+    box: Box
+    /// 2 is a cell with content.
+    class: u64
+    tag: i64
+    /// Columns and rows of a cell that is wider or higher than one.
+    span: Option<(u64, u64)>
+}
+
+/// A cell that covers a part of a word.
+@derive(Copy)
+priv struct Match { slot: u64, part: f64 }
+
+/// For each word the cells that it can belong to. `order` has the words with a cell as they came.
+priv struct Matches {
+    order: Vec<u64>
+    of: Vec<Vec<Match>>
+}
+
+/// The structure as lines without their ends. Empty lines vanish.
+priv fn lines(tags: [i64]) -> Vec<Vec<i64>> {
+    let all: Vec<Vec<i64>> = []
+    let line: Vec<i64> = []
+    for t in tags {
+        if t != NL { line.push(t); continue }
+        if !line.is_empty() { all.push(std.mem.replace(mut line, [])) }
+    }
+    if !line.is_empty() { all.push(move line) }
+    all
+}
+
+/// How many places a cell takes from `at` on, up to a tag that starts another one or is `stop`.
+priv fn reach(limit: u64, at: u64, stop: i64, tag: u64 -> i64) -> u64 {
+    let n: u64 = 1
+    while at + n < limit && !starts_cell(tag(at + n)) && tag(at + n) != stop { n += 1 }
+    n
+}
+
+/// The cells of each line of the HTML that upstream writes. A cell has attributes in this order: a number of columns
+/// (`true`) or rows.
+priv fn html_cells(tags: [i64]) -> Vec<Vec<Vec<(bool, u64)>>> {
+    let grid = lines(tags)
+    // A structure that starts with something else counts as HTML already.
+    if tags.is_empty() || !starts_cell(tags[0]) {
+        return [tags.to_vec().filter { t => starts_cell(t) }.map { _ => Vec.new<(bool, u64)>() }]
+    }
+    let longest: u64 = 0
+    for line in grid { longest = std.num.max(longest, line.len()) }
+    for i in 0..grid.len() { while grid[i].len() < longest { grid[i].push(LCEL) } }
+    let taken: Vec<(u64, u64)> = []
+    let out: Vec<Vec<Vec<(bool, u64)>>> = []
+    for y in 0..grid.len() {
+        let cells: Vec<Vec<(bool, u64)>> = []
+        for x in 0..longest {
+            if !starts_cell(grid[y][x]) { continue }
+            let right = if x + 1 < longest { grid[y][x + 1] } else { NL }
+            let below = if y + 1 < grid.len() { grid[y + 1][x] } else { NL }
+            let across = reach(longest, x, UCEL, { k => grid[y][k] })
+            let down = reach(grid.len(), y, LCEL, { k => grid[k][x] })
+            let cell: Vec<(bool, u64)> = []
+            if right == XCEL {
+                // Cells that go both ways never overlap. The first one wins.
+                let free = true
+                for i in x..x + across { for k in y..y + down { if taken.contains((i, k)) { free = false } } }
+                if free {
+                    for i in x..x + across { for k in y..y + down { taken.push((i, k)) } }
+                    if below == UCEL { cell.push((false, down)) }
+                    cell.push((false, down))
+                    cell.push((true, across))
+                }
+            } else {
+                if right == LCEL { cell.push((true, across)) }
+                if below == UCEL { cell.push((false, down)) }
+            }
+            cells.push(move cell)
+        }
+        out.push(move cells)
+    }
+    out
+}
+
+/// The columns and rows of each cell that takes more than one place, by the number of the cell. Upstream gets them by
+/// reading its own HTML. That fails for some wrong structures, and then no cell takes more than one place.
+priv fn read_spans(html: [Vec<Vec<(bool, u64)>>]) -> Vec<Option<(u64, u64)>> {
+    let found: Vec<Option<(u64, u64)>> = []
+    // For each column how far its cell still goes to the right, and down.
+    let above: Vec<(i64, i64)> = []
+    for y in 0..html.len() {
+        let line: Vec<(i64, i64)> = []
+        let col: u64 = 0
+        for k in 0..html[y].len() + 1 {
+            while y > 0 {
+                if col >= above.len() { return [] }
+                let (right, down) = above[col]
+                if down <= 0 { break }
+                if right == 0 { line.push((0, down - 1)) }
+                for i in 0..right { line.push((right - i, down - 1)) }
+                col += std.num.max(right, 1).to_u64()
+            }
+            if k == html[y].len() { break }
+            line.push((0, 0))
+            col += 1
+            let span: Option<(u64, u64)> = .None
+            let cell = html[y][k].view_of()
+            for i in 0..cell.len() {
+                let (wide, n) = cell[i]
+                if !readable(n) { continue }
+                let alone = true
+                for j in 0..cell.len() {
+                    let (other, width) = cell[j]
+                    if (j + 1 != i && j != i + 1) || other == wide || !readable(width) { continue }
+                    alone = false
+                    if !wide {
+                        span = .Some((width, n))
+                        // It forgets to count these columns.
+                        go_on(mut line, width, n)
+                    }
+                }
+                if !alone { continue }
+                if wide {
+                    span = .Some((n, 1))
+                    go_on(mut line, n, 1)
+                    col += n - 1
+                } else {
+                    span = .Some((1, n))
+                    let end = line.len() - 1
+                    line[end] = (0, n.to_i64() - 1)
+                }
+            }
+            found.push(span)
+        }
+        for k in line.len()..std.num.max(above.len(), line.len() + 1) - 1 {
+            let (right, down) = above[k]
+            line.push((right, down - 1))
+        }
+        line.push((-1, -1))
+        above = move line
+    }
+    found
+}
+
+/// The reader has a list of numbers for its attributes.
+priv fn readable(n: u64) -> bool { n >= 2 && n <= 20 }
+
+/// Let the last place of a line go on to the right and down.
+priv fn go_on(mut line: Vec<(i64, i64)>, width: u64, height: u64) {
+    let end = line.len() - 1
+    line[end] = (width.to_i64(), height.to_i64() - 1)
+    for j in 1..width.to_i64() { line.push((width.to_i64() - j, height.to_i64() - 1)) }
+}
+
+/// The cells of a structure with their boxes in pixels.
+fn slots(p: Prediction, table: Box) -> Vec<Slot> {
+    let html = html_cells(p.tags)
+    let count: u64 = 0
+    for line in html { count += line.len() }
+    let boxes: Vec<[f32; 4]> = []
+    if count == p.boxes.len() {
+        boxes = p.boxes.clone()
+    } else {
+        // Too many boxes or not enough: upstream drops the one after each cell with attributes.
+        let drop: Vec<u64> = []
+        let n: u64 = 0
+        for line in html { for cell in line { n += 1; if !cell.is_empty() { drop.push(n) } } }
+        for i in 0..p.boxes.len() { if !drop.contains(i) { boxes.push(p.boxes[i]) } }
+    }
+    if boxes.is_empty() { return [] }
+    let spans = read_spans(html)
+    let w = table.r - table.l
+    let h = table.b - table.t
+    let out: Vec<Slot> = []
+    let row: u64 = 0
+    let col: u64 = 0
+    for tag in p.tags {
+        if tag == NL { row += 1; col = 0; continue }
+        if starts_cell(tag) || tag == XCEL {
+            let id = out.len()
+            let box = Box { l: 0.0, t: 0.0, r: 0.0, b: 0.0 }
+            if id < boxes.len() {
+                let part = boxes[id]
+                // Upstream turns the page upside down and back again.
+                box = Box {
+                    l: table.l + w * part[0].to_f64()
+                    t: table.b - (table.b + -h * part[1].to_f64()) + table.t
+                    r: table.l + w * part[2].to_f64()
+                    b: table.b - (table.b + -h * part[3].to_f64()) + table.t
+                }
+            }
+            out.push(Slot { id, row, col, box, class: if id < p.classes.len() { p.classes[id] } else { 2 }, tag, span: if id < spans.len() { spans[id] } else { .None } })
+        }
+        col += 1
+    }
+    out
+}
+
+fn Box.center_x(b: Box) -> f64 { (b.l + b.r) / 2.0 }
+fn Box.center_y(b: Box) -> f64 { (b.t + b.b) / 2.0 }
+
+priv fn Box.around(a: Box, b: Box) -> Box {
+    Box { l: std.num.min(a.l, b.l), t: std.num.min(a.t, b.t), r: std.num.max(a.r, b.r), b: std.num.max(a.b, b.b) }
+}
+
+/// The part of each word that lies in each cell.
+priv fn match_words(cells: [Slot], words: [Box]) -> Matches {
+    let m = Matches { order: [], of: [] }
+    for _ in words { m.of.push([]) }
+    for c in cells {
+        let a = c.box
+        for i in 0..words.len() {
+            let w = words[i]
+            if a.r < w.l || w.r < a.l || a.t > w.b || w.t > a.b { continue }
+            let common = (std.num.min(a.r, w.r) - std.num.max(a.l, w.l)) * (std.num.min(a.b, w.b) - std.num.max(a.t, w.t))
+            let area = (w.r - w.l) * (w.b - w.t)
+            if !(area > 0.0 && common / area > 0.0) { continue }
+            if m.of[i].is_empty() { m.order.push(i) }
+            m.of[i].push(Match { slot: c.id, part: common / area })
+        }
+    }
+    m
+}
+
+/// The middle value, or the mean of the two in the middle.
+fn median(move xs: Vec<f64>) -> f64 {
+    if xs.is_empty() { return 0.0 }
+    xs.sort()
+    let half = xs.len() / 2
+    if xs.len() % 2 == 1 { xs[half] } else { (xs[half - 1] + xs[half]) / 2.0 }
+}
+
+priv fn spread_of(xs: [f64]) -> f64 {
+    let (low, high) = (xs[0], xs[0])
+    for x in xs {
+        low = std.num.min(low, x)
+        high = std.num.max(high, x)
+    }
+    high - low
+}
+
+/// Move the cells of a column that have no words or no content to where its other cells are.
+priv fn straighten(mut cells: Vec<Slot>, col: u64, matches: Matches) {
+    // A cell counts once for each of its words.
+    let good: Vec<Slot> = []
+    let bad: Vec<u64> = []
+    for i in 0..cells.len() {
+        if cells[i].col != col { continue }
+        let words: u64 = 0
+        if cells[i].class > 1 { for w in matches.order { for m in matches.of[w] { if m.slot == cells[i].id { words += 1 } } } }
+        for _ in 0..words { good.push(cells[i].clone()) }
+        if words == 0 { bad.push(i) }
+    }
+    // The side on which the good cells agree the most.
+    let side: u64 = 0
+    if !good.is_empty() {
+        let spreads = [spread_of(good.clone().map { c => c.box.l }), spread_of(good.clone().map { c => c.box.center_x() }), spread_of(good.clone().map { c => c.box.r })]
+        for i in 1u64..3 { if spreads[i] < spreads[side] { side = i } }
+    }
+    let places: Vec<f64> = []
+    for c in good { if c.span.is_none() { places.push(match side { 0 => c.box.l, 1 => c.box.center_x(), _ => c.box.r }) } }
+    let x = median(move places)
+    for i in bad {
+        let box = cells[i].box
+        let w = box.r - box.l
+        let l = match side { 0 => x, 1 => x - w / 2.0, _ => x - w }
+        cells[i].box = Box { l, t: box.t, r: if side == 2 { x } else { l + w }, b: box.b }
+    }
+}
+
+/// How much of all words the cells of a column cover, and which words.
+priv fn cover(m: Matches, col_of: [u64], col: u64, mut covered: Vec<bool>) -> f64 {
+    let sum = 0.0
+    for w in m.order {
+        for x in m.of[w] {
+            if col_of[x.slot] != col { continue }
+            sum += x.part
+            covered[w] = true
+        }
+    }
+    sum
+}
+
+/// Of two neighboring columns that share most of their words, drop the one that covers less of them.
+priv fn drop_doubles(cells: [Slot], cols: u64, before: Matches, mut after: Matches) -> Vec<Slot> {
+    let scores: Vec<f64> = []
+    let words: Vec<Vec<bool>> = []
+    let col_of: Vec<u64> = []
+    for c in cells {
+        while col_of.len() <= c.id { col_of.push(cols) }
+        col_of[c.id] = c.col
+    }
+    for col in 0..cols {
+        let covered: Vec<bool> = Vec.filled(before.of.len(), false)
+        let score = cover(before, col_of, col, mut covered)
+        scores.push(score + cover(after, col_of, col, mut covered))
+        words.push(move covered)
+    }
+    let gone: Vec<u64> = []
+    for col in 0..cols - 1 {
+        let (all, common) = (0u64, 0u64)
+        for w in 0..words[col].len() {
+            if !words[col][w] { continue }
+            all += 1
+            if words[col + 1][w] { common += 1 }
+        }
+        if all == 0 || !(common.to_f64() / all.to_f64() > 0.6) { continue }
+        gone.push(if scores[col] >= scores[col + 1] { col + 1 } else { col })
+    }
+    for w in 0..after.of.len() { after.of[w] = after.of[w].clone().filter { m => !gone.contains(col_of[m.slot]) } }
+    let of = after.of.view_of()
+    after.order = after.order.clone().filter { w => !of[w].is_empty() }
+    cells.to_vec().filter { c => !gone.contains(c.col) }
+}
+
+/// The rows or columns that the cells of the grid cover, and the words that lie in one but in no cell.
+priv struct Bands {
+    /// The middle of each band that has cells.
+    middles: Vec<(u64, f64)>
+    /// For each word the best band.
+    of: Vec<Option<u64>>
+}
+
+priv fn bands(cells: [Slot], words: [Box], owner: [Option<u64>], count: u64, rows: bool) -> Bands {
+    let out = Bands { middles: [], of: Vec.filled(words.len(), Option<u64>.None) }
+    let depth: Vec<f64> = Vec.filled(words.len(), 0.0)
+    for n in 0..count {
+        let (low, high) = (-1.0f64, -1.0f64)
+        let empty = true
+        for c in cells {
+            if (if rows { c.row } else { c.col }) != n || c.span.is_some() || c.class <= 1 { continue }
+            let (from, to) = if rows { (c.box.t, c.box.b) } else { (c.box.l, c.box.r) }
+            low = if empty { from } else { std.num.min(low, from) }
+            high = if empty { to } else { std.num.max(high, to) }
+            empty = false
+        }
+        let middle = (high + low) / 2.0
+        if low >= 0.0 && high >= 0.0 { out.middles.push((n, middle)) }
+        for i in 0..words.len() {
+            if owner[i].is_some() { continue }
+            let (from, to) = if rows { (words[i].t, words[i].b) } else { (words[i].l, words[i].r) }
+            // Upstream compares the last case in two ways.
+            let across = if rows { from <= low && to >= high } else { from < low && to > high }
+            if !((from >= low && from <= high) || (to >= low && to <= high) || across) { continue }
+            let away = (middle - (to + from) / 2.0).abs().round_ties_even()
+            if out.of[i].is_some() && away >= depth[i] { continue }
+            out.of[i] = .Some(n)
+            depth[i] = away
+        }
+    }
+    out
+}
+
+priv fn nearest(middles: [(u64, f64)], x: f64) -> Option<u64> {
+    let best: Option<u64> = .None
+    let least = 0.0
+    for (n, middle) in middles {
+        if best.is_some() && (x - middle).abs() >= least { continue }
+        best = .Some(n)
+        least = (x - middle).abs()
+    }
+    best
+}
+
+/// Give a word without a cell to the cell at a place of the grid, or to a new one.
+priv fn adopt(mut cells: Vec<Slot>, mut next: u64, row: u64, col: u64, word: Box) -> u64 {
+    if cells.find_index({ c => c.row == row && c.col == col }) is .Some(i) {
+        cells[i].box = cells[i].box.around(word)
+        return cells[i].id
+    }
+    next += 1
+    cells.push(Slot { id: next, row, col, box: word, class: 2, tag: FCEL, span: .None })
+    next
+}
+
+/// The cells of a table that have words, each at a place of its own, and the cell of each word.
+fn fill_grid(move cells: Vec<Slot>, words: [Box]) -> (Vec<Slot>, Vec<u32>) {
+    let (rows, cols, last) = (1u64, 1u64, 0u64)
+    for c in cells {
+        rows = std.num.max(rows, c.row)
+        cols = std.num.max(cols, c.col)
+        last = std.num.max(last, c.id)
+    }
+    rows += 1
+    cols += 1
+    let before = match_words(cells, words)
+    for col in 0..cols { straighten(mut cells, col, before) }
+    let after = match_words(cells, words)
+    cells = drop_doubles(cells, cols, before, mut after)
+
+    // Each word goes to the cell that covers the most of it.
+    let owner: Vec<Option<u64>> = Vec.filled(words.len(), Option<u64>.None)
+    for w in after.order {
+        let best = after.of[w][0]
+        for m in after.of[w] { if m.part > best.part { best = m } }
+        owner[w] = .Some(best.slot)
+    }
+    // Upstream saves the time for this in long tables.
+    if words.len() <= 300 {
+        let tight: Vec<Slot> = []
+        for w in after.order {
+            let id = owner[w] ?? continue
+            if tight.find_index({ c => c.id == id }) is .Some(i) { tight[i].box = tight[i].box.around(words[w]); continue }
+            let i = cells.find_index({ c => c.id == id }) ?? continue
+            tight.push(Slot { box: words[w], ..cells[i] })
+        }
+        cells = move tight
+    }
+
+    let in_row = bands(cells, words, owner, rows, true)
+    let in_col = bands(cells, words, owner, cols, false)
+    // First the words in a row, then the ones that are only in a column.
+    for by_row in [true, false] {
+        for w in 0..words.len() {
+            if owner[w].is_some() || (by_row && in_row.of[w].is_none()) { continue }
+            let row = in_row.of[w] ?? (if in_col.of[w].is_some() { nearest(in_row.middles, words[w].center_y()) } else { Option<u64>.None }) ?? continue
+            let col = in_col.of[w] ?? nearest(in_col.middles, words[w].center_x()) ?? continue
+            owner[w] = .Some(adopt(mut cells, mut last, row, col, words[w]))
+        }
+    }
+
+    // One cell for each place, in the order of the words.
+    let out: Vec<Slot> = []
+    let homes = Vec.filled(words.len(), docling.doc.NONE)
+    for w in 0..words.len() {
+        let id = owner[w] ?? continue
+        let i = cells.find_index({ c => c.id == id }) ?? continue
+        let at = out.find_index({ o => o.row == cells[i].row && o.col == cells[i].col }) ?? out.len()
+        if at == out.len() { out.push(cells[i].clone()) }
+        homes[w] = at.to_u32()
+    }
+    (out, homes)
+}

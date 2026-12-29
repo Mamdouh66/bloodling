@@ -1,0 +1,123 @@
+/// From the order in which a line of Arabic shows its letters to the order in which one reads them, and back: the
+/// Unicode Bidirectional Algorithm (UAX #9) for one line without control characters. The model for Arabic sees letters
+/// from left to right, and Docling runs this over its text. Its library is from before Unicode 6.3, so both brackets of
+/// a pair can end up with different directions here (there is no rule N0).
+namespace docling.models
+
+@derive(Copy, std.Eq)
+priv enum Bidi { L, R, EN, AN, ES, ET, CS, NSM, ON }
+
+priv fn within(c: u32, ranges: [(u32, u32)]) -> bool {
+    for (from, to) in ranges { if c >= from && c <= to { return true } }
+    false
+}
+
+/// The class of a character that the model knows. Spaces are as neutral here as other signs.
+priv fn class_of(c: u32) -> Bidi {
+    if within(c, [(0x30, 0x39), (0xB2, 0xB3), (0xB9, 0xB9), (0x6F0, 0x6F9)]) { return .EN }
+    if within(c, [(0x660, 0x669), (0x66B, 0x66C)]) { return .AN }
+    if c == '+' || c == '-' || c == 0x2212 { return .ES }
+    if within(c, [(0x2C, 0x2C), (0x2E, 0x2F), (0x3A, 0x3A), (0x60C, 0x60C)]) { return .CS }
+    if within(c, [(0x23, 0x25), (0xA2, 0xA5), (0xB0, 0xB1), (0x66A, 0x66A), (0x2030, 0x2034), (0x20A0, 0x20C0), (0x212E, 0x212E), (0x2213, 0x2213)]) { return .ET }
+    if within(c, [(0x610, 0x61A), (0x64B, 0x65F), (0x670, 0x670), (0x6D6, 0x6DC), (0x6DF, 0x6E4), (0x6E7, 0x6E8), (0x6EA, 0x6ED)]) { return .NSM }
+    if within(c, [(0x60E, 0x60F), (0x6DE, 0x6DE), (0x6E9, 0x6E9)]) { return .ON }
+    if within(c, [(0x5BE, 0x8FF), (0xFB1D, 0xFDFF), (0xFE70, 0xFEFC)]) { return .R }
+    if within(c, [(0x41, 0x5A), (0x61, 0x7A), (0xAA, 0xAA), (0xB5, 0xB5), (0xBA, 0xBA), (0xC0, 0xD6), (0xD8, 0xF6), (0xF8, 0x2B8), (0x370, 0x373), (0x376, 0x37D), (0x37F, 0x383), (0x386, 0x386), (0x388, 0x3F5), (0x3F7, 0x482), (0x48A, 0x589), (0x966, 0x966), (0x1E00, 0x1FBC), (0x210F, 0x210F), (0x2126, 0x2126), (0x212B, 0x212B), (0x2160, 0x2188), (0x2375, 0x237A), (0xF8FF, 0xF8FF), (0x1D400, 0x1D7CB)]) { return .L }
+    .ON
+}
+
+/// Signs that face the other way in text from right to left (rule L4), out of those that the model knows. Unicode has
+/// partners for some angles too, but Docling's library does not turn them.
+priv const MIRRORED: [(u32, u32); 12] = [
+    ('(', ')'), ('<', '>'), ('[', ']'), ('{', '}'), (0xAB, 0xBB), (0x2039, 0x203A), (0x2208, 0x220B), (0x2215, 0x29F5),
+    (0x223C, 0x223D), (0x2264, 0x2265), (0x2282, 0x2283), (0xFE64, 0xFE65),
+]
+
+priv fn mirrored(c: u32) -> u32 {
+    for (left, right) in MIRRORED {
+        if c == left { return right }
+        if c == right { return left }
+    }
+    c
+}
+
+/// The direction that a character has for the neutral ones next to it.
+priv fn Bidi.side(b: Bidi) -> Option<Bidi> {
+    match b { .L => .Some(.L), .R | .EN | .AN => .Some(.R), _ => .None }
+}
+
+/// The order in which to read a line that was read from left to right.
+fn reading_order(line: str) -> str {
+    let chars: Vec<u32> = []
+    let i: u64 = 0
+    while i < line.len() {
+        chars.push(docling.text.char_at(line, i))
+        i += docling.text.char_len(line, i)
+    }
+    let n = chars.len()
+    let classes = chars.clone().map { c => class_of(c) }
+    // The first letter decides which way the whole line runs.
+    let base: Bidi = if classes.find_index({ c => c == .R }) is .Some(r) && !(classes.find_index({ c => c == .L }) is .Some(l) && l < r) { .R } else { .L }
+    settle_digits(mut classes, base)
+    // Neutral characters between two sides of the same direction get it, and all others get that of the line.
+    let at: u64 = 0
+    while at < n {
+        if classes[at].side().is_some() { at += 1; continue }
+        let end = at
+        while end < n && classes[end].side() is .None { end += 1 }
+        let before = if at == 0 { base } else { classes[at - 1].side() ?? base }
+        let after = if end == n { base } else { classes[end].side() ?? base }
+        for k in at..end { classes[k] = if before == after { before } else { base } }
+        at = end
+    }
+    let levels: Vec<u64> = []
+    for c in classes { levels.push(if c == .R { 1 } else if c == .L && base == .L { 0 } else { 2 }) }
+    let order: Vec<u64> = []
+    for k in 0..n { order.push(k) }
+    for level in [2u64, 1] {
+        let k: u64 = 0
+        while k < n {
+            if levels[k] < level { k += 1; continue }
+            let end = k
+            while end < n && levels[end] >= level { end += 1 }
+            for m in 0..(end - k) / 2 { order.swap(k + m, end - 1 - m) }
+            k = end
+        }
+    }
+    let out = std.bytes.Bytes.with_capacity(line.len())
+    for k in order {
+        let _ = out.push_scalar(if levels[k] == 1 { mirrored(chars[k]) } else { chars[k] })
+    }
+    out.to_str() ?? line.clone()
+}
+
+/// Rules W1 to W7: marks above letters, digits, and the signs next to digits.
+priv fn settle_digits(mut c: Vec<Bidi>, base: Bidi) {
+    let n = c.len()
+    let arabic = false
+    for i in 0..n {
+        // A mark goes with the letter below it, and at the start of the line there is no letter yet.
+        if c[i] == .NSM { c[i] = if i == 0 { base } else { c[i - 1] }; continue }
+        if c[i] == .R { arabic = true } else if c[i] == .L { arabic = false }
+        if c[i] == .EN && arabic { c[i] = .AN }
+    }
+    for i in 1..std.num.max(n, 2) - 1 {
+        if (c[i] == .ES || c[i] == .CS) && c[i - 1] == .EN && c[i + 1] == .EN { c[i] = .EN }
+        if c[i] == .CS && c[i - 1] == .AN && c[i + 1] == .AN { c[i] = .AN }
+    }
+    let at: u64 = 0
+    while at < n {
+        if c[at] != .ET { at += 1; continue }
+        let end = at
+        while end < n && c[end] == .ET { end += 1 }
+        let digits = (at > 0 && c[at - 1] == .EN) || (end < n && c[end] == .EN)
+        for k in at..end { c[k] = if digits { .EN } else { .ON } }
+        at = end
+    }
+    let latin = base == .L
+    for i in 0..n {
+        if c[i] == .L { latin = true } else if c[i] == .R { latin = false }
+        if c[i] == .EN && latin { c[i] = .L }
+        if c[i] == .ES || c[i] == .CS { c[i] = .ON }
+    }
+}

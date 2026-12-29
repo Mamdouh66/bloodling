@@ -281,6 +281,12 @@ fn Md.text(mut m: Md, d: docling.doc.Doc, id: u32, ctx: Ctx) -> u32 {
     let n = d.nodes[id.to_u64()]
     let start = m.out.len()
     let s = d.get(n.text)
+    if docling.doc.is_picture_text(d, id) {
+        let line = if n.label is .ListItem && n.orig.len > 0 { d.get(n.orig) } else { s }
+        m.escaped(line, .Break)
+        if m.out.len() > start { m.span(id) }
+        return id
+    }
     let sep: view str = if ctx.inline { " " } else { "\n\n" }
     match n.label {
         .ListItem => return m.list_item(d, id, ctx),

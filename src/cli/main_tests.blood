@@ -47,8 +47,8 @@ priv fn job(path: str) -> Job { Job { path: path.clone(), name: stem(path), size
 
 priv fn options(output: str, to: Vec<Target>) -> Args {
     Args {
-        sources: [], from: [], to: to.clone(), chunks_type: .None, chunks_tokenizer: .None, chunks_max_tokens: .None, output: output.clone(),
-        images: .Embedded, threads: 1, max_output: 1024, abort: false, quiet: false
+        sources: [], from: [], to: to.clone(), chunks_type: .None, chunks_tokenizer: .None, chunks_max_tokens: .None, page_range: .None, document_timeout: .None, pdf_password: .None, ocr: true, force_ocr: false, ocr_engine: .Auto, ocr_lang: .None, table_mode: .Accurate, artifacts: .None, output: output.clone(),
+        images: .Embedded, threads: .Some(1), max_output: 1024, abort: false, quiet: false
     }
 }
 
@@ -94,14 +94,29 @@ test "--from picks one kind of OpenDocument files, and leaves other files of a f
     assert accepts([Wanted { format: .Odf }], .Odf, "a.odp", [])
     provide { std.sys.MemFs } {
         // Without the file only the name counts.
-        assert may_accept(odt, "a.odt") && may_accept(odt, "a.ott")
-        assert !may_accept(odt, "a.ods") && !may_accept(odt, "a.odp") && !may_accept(odt, "a.md")
-        assert may_accept([], "a.md") && !may_accept([], "a.pdf")
+        assert may_accept(odt, "a.odt", { _ => false }) && may_accept(odt, "a.ott", { _ => false })
+        assert !may_accept(odt, "a.ods", { _ => false }) && !may_accept(odt, "a.odp", { _ => false }) && !may_accept(odt, "a.md", { _ => false })
+        assert may_accept([], "a.md", { _ => false })
         std.sys.write_text("page.txt", "<html><p>a</p>")?
         std.sys.write_text("notes.txt", "a")?
         std.sys.Fs.write("wrong.odt", sheet.to_vec())?
         let html = [Wanted { format: .Html }]
-        assert may_accept(html, "page.txt") && !may_accept(html, "notes.txt") && !may_accept(odt, "wrong.odt")
+        assert may_accept(html, "page.txt", { _ => false }) && !may_accept(html, "notes.txt", { _ => false }) && !may_accept(odt, "wrong.odt", { _ => false })
+    }
+}
+
+test "files of a folder that need missing models are left out, also those with another name" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("fake.txt", "%PDF-1.4\n")?
+        let pdf = [Wanted { format: .Pdf }]
+        for path in ["a.pdf", "fake.txt"] {
+            assert may_accept(pdf, path, { _ => true }) && !may_accept(pdf, path, { _ => false })
+        }
+        assert may_accept([], "a.pdf", { _ => true }) && !may_accept([], "a.pdf", { _ => false })
+        assert !may_accept(pdf, "a.md", { _ => true })
+        for path in ["a.png", "b.TIFF"] {
+            assert may_accept([], path, { f => f is .Image }) && !may_accept([], path, { f => f is .Pdf })
+        }
     }
 }
 
@@ -120,21 +135,52 @@ test "what a stopped worker was writing is removed, and nothing else" {
     }
 }
 
+test "a picture in a file of its own is not larger than an output may be" {
+    provide { std.sys.MemFs } {
+        let doc = docling.doc.Doc.new("a")
+        let picture = doc.picture(docling.doc.BODY)
+        doc.set_image(picture, image.png_encode(image.Image { w: 1, h: 1, pixels: [1, 2, 3, 255] })?, "image/png", 1.0, 1.0, 72)
+        let refused = try {
+            save_images(mut doc, "out/a", "a", 10)?
+            false
+        } catch { docling.Error.TooLarge { .. } => true, _ => false }
+        assert refused && std.sys.Fs.list("out/a_artifacts")?.is_empty()
+        save_images(mut doc, "out/a", "a", 1000)?
+        assert std.sys.Fs.list("out/a_artifacts")?.len() == 1
+    }
+}
+
 test "the lock files of open Office documents are not documents" {
     assert office_lock("in/~$$report.docx") && office_lock("~$$a.XLSX")
     assert !office_lock("in/report.docx") && !office_lock("~$$a.md")
 }
 
-test "PDF headers take precedence over a supported extension" {
+test "a file that starts like a PDF file is one, whatever its name" {
     provide { std.sys.MemFs } {
         std.sys.write_text("notes.md", "%PDF-1.5\nrest")?
         let data = std.bytes.Bytes.new()
-        assert read_input(Job { path: "notes.md", name: "notes", size: 13 }, mut data)? == PDF_ERROR
+        assert read_input(Job { path: "notes.md", name: "notes", size: 13 }, PdfFiles { has_library: true }, mut data)? == PDF_NAME
         assert data.len() == 5
+        // Docling looks at the content first, too, and reads this one. Here the name has to fit.
+        assert docling.detect("notes.md", data) == .Pdf
+        data.clear()
+        std.sys.write_text("notes", "%PDF-1.5\nrest")?
+        assert read_input(Job { path: "notes", name: "notes", size: 13 }, PdfFiles {}, mut data)? == PDF_ERROR
+        data.clear()
+        assert read_input(Job { path: "notes", name: "notes", size: 13 }, PdfFiles { has_library: true }, mut data)?.is_empty() && data.len() == 13
         for ext in ["png", "JPG", "jpeg", "tif", "tiff", "bmp", "webp", "gif", "PDF"] {
             let expected = if ext == "PDF" { PDF_ERROR } else { IMAGE_ERROR }
-            assert read_input(Job { path: "notes.$ext", name: "notes", size: 1 }, mut data)? == expected
+            assert read_input(Job { path: "notes.$ext", name: "notes", size: 1 }, PdfFiles { has_library: ext != "PDF", has_models: false }, mut data)? == expected
         }
+    }
+}
+
+test "--ocr-lang takes languages with the same letters" {
+    let a = options(".", [])
+    assert ocr_language(a) == .Some("")
+    for (given, used) in [("ru", "ru"), ("de, en", "de"), ("", ""), (",", ""), ("ar,", "ar"), ("en,", "en"), ("ar,,fa", "ar"), ("en,ru", "none"), ("klingon", "none")] {
+        a.ocr_lang = .Some(given.clone())
+        assert (ocr_language(a) ?? "none") == used
     }
 }
 
@@ -144,32 +190,43 @@ test "the summary separates other file types from failures" {
     assert summary(7, 0, Omitted {}) == "converted 7 of 7 files"
 }
 
-test "a retry preserves the assigned name and can carry newlines in paths" {
+test "a worker gets every argument and name as it is" {
+    // An output folder with the name of an option, and a line end in a path.
+    let args = ["--output", "--pdf-password=x", "--pdf-password", "secret", ""]
     let jobs = [Job { path: "x/a\nfile.md", name: "a\nfile.md-2", size: 17 }]
     let batch: Vec<u64> = [0]
-    let decoded = receive_jobs(send_jobs(jobs, batch)) ?? []
+    let (given, decoded) = receive_jobs(send_jobs(args, jobs, batch)) ?? ([], [])
+    assert given == args
     assert decoded[0].path == jobs[0].path
     assert decoded[0].name == jobs[0].name
     assert decoded[0].size == 17
 }
 
-test "a partial last reply leaves the file in progress" {
+priv fn record_header(mut out: std.bytes.Bytes, job: u64, state: u64, length: u64) {
+    out.push_u64_le(job * STATES + state)
+    out.push_u64_le(length)
+}
+
+test "a partial last reply leaves the file in progress, and a second start forgets the first" {
     let batch: Vec<u64> = [2, 0, 1]
     let progress: Vec<Progress> = [.Pending, .Pending, .Pending]
-    let results: Vec<Outcome> = []
-    for _ in batch { results.push(Outcome { error: "", printed: [] }) }
+    let results: Vec<Outcome> = [Outcome {}, Outcome {}, Outcome {}]
     let bytes = std.bytes.Bytes.new()
-    for tag in [0u64, 3u64, 1u64] {
-        bytes.push_u64_le(tag)
-        bytes.push_u64_le(0)
-    }
-    bytes.push_u64_le(5)
-    bytes.push_u64_le(8)
+    for (job, state) in [(0u64, STARTED), (1, STARTED), (0, SIMPLE), (0, DONE)] { record_header(mut bytes, job, state, 0) }
+    record_header(mut bytes, 1, WARNING, 4)
+    bytes.push_str("late")
+    record_header(mut bytes, 1, FAILED, 8)
     bytes.push_str("cut")
     read_reports(bytes, batch, mut progress, mut results)
+    assert results[0].warning == "late" && results[0].error.is_empty() && !results[0].simple
     assert progress[0] is .Started
     assert progress[1] is .Pending
-    assert progress[2] is .Finished
+    assert progress[2] is .Finished && results[2].simple
+    bytes.clear()
+    record_header(mut bytes, 1, STARTED, 0)
+    record_header(mut bytes, 1, DONE, 0)
+    read_reports(bytes, batch, mut progress, mut results)
+    assert progress[0] is .Finished && results[0].warning.is_empty()
 }
 
 test "a nested destination is excluded even under another spelling" {
@@ -180,5 +237,16 @@ test "a nested destination is excluded even under another spelling" {
         assert nested_output(walk.entries, "./in/out") == "in/out/"
         assert nested_output(walk.entries, "in") == ""
         assert nested_output(walk.entries, "-") == ""
+    }
+}
+
+test "a page range is one page or two that are in order" {
+    assert page_range("4") == .Some((4, 4)) && page_range("1-4") == .Some((1, 4))
+    for s in ["", "0", "4-1", "a", "1-", "-3", "1-2-3", "99999999999"] { assert page_range(s) == .None }
+}
+
+test "models download refuses an unknown --ocr-lang with exit code 2" {
+    provide { std.sys.Host, std.os.Libc } {
+        assert download(Download { dir: .None, languages: ["klingon"], fast_tables: false }) == 2
     }
 }

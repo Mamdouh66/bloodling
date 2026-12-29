@@ -1,0 +1,61 @@
+/// Relations between boxes, as docling-core defines them. The origin is at the top left here, at the bottom left there.
+namespace docling.pdf
+
+fn Rect.width(r: Rect) -> f32 { r.r - r.l }
+fn Rect.height(r: Rect) -> f32 { r.b - r.t }
+fn Rect.area(r: Rect) -> f32 { r.width().abs() * r.height().abs() }
+
+/// Nothing on a page is further away than this. The sides of a page have at most a tenth of it.
+priv const FAR: f32 = 1e7
+
+/// Whether the sides are numbers that a page can have. Those in a file can be anything.
+fn Rect.is_possible(r: Rect) -> bool { r.l.abs() < FAR && r.t.abs() < FAR && r.r.abs() < FAR && r.b.abs() < FAR }
+
+/// A box on a page whose sides have another length, `by` times the one before.
+fn Rect.scaled(r: Rect, by: (f32, f32)) -> Rect { Rect { l: r.l * by.0, t: r.t * by.1, r: r.r * by.0, b: r.b * by.1 } }
+
+fn Rect.scaled_back(r: Rect, by: (f32, f32)) -> Rect { r.scaled((1.0 / by.0, 1.0 / by.1)) }
+
+fn Rect.union(a: Rect, b: Rect) -> Rect {
+    Rect { l: std.f32.min(a.l, b.l), t: std.f32.min(a.t, b.t), r: std.f32.max(a.r, b.r), b: std.f32.max(a.b, b.b) }
+}
+
+fn Rect.shared(a: Rect, b: Rect) -> f32 {
+    let w = std.f32.min(a.r, b.r) - std.f32.max(a.l, b.l)
+    let h = std.f32.min(a.b, b.b) - std.f32.max(a.t, b.t)
+    if w <= 0.0 || h <= 0.0 { 0.0 } else { w * h }
+}
+
+/// How much of `a` is inside `b`, from 0 to 1.
+fn Rect.inside(a: Rect, b: Rect) -> f32 {
+    let area = a.area()
+    if area > 0.0 { a.shared(b) / area } else { 0.0 }
+}
+
+fn Rect.likeness(a: Rect, b: Rect) -> f32 {
+    let shared = a.shared(b)
+    shared / (a.area() + b.area() - shared + 0.000001)
+}
+
+/// The part that two boxes share, if they touch.
+fn Rect.common(a: Rect, b: Rect) -> Rect {
+    Rect { l: std.f32.max(a.l, b.l), t: std.f32.max(a.t, b.t), r: std.f32.min(a.r, b.r), b: std.f32.min(a.b, b.b) }
+}
+
+/// Whether two boxes overlap, also if one of them has no width or no height.
+fn Rect.shares_area(a: Rect, b: Rect) -> bool { a.l < b.r && a.r > b.l && a.t < b.b && a.b > b.t }
+
+/// Whether two boxes share a point.
+fn Rect.touches(a: Rect, b: Rect) -> bool { a.l <= b.r && b.l <= a.r && a.t <= b.b && b.t <= a.b }
+
+fn Rect.beside(a: Rect, b: Rect) -> bool { !(a.b <= b.t || b.b <= a.t) }
+fn Rect.same_column(a: Rect, b: Rect) -> bool { !(a.r <= b.l || b.r <= a.l) }
+
+/// Positions closer than this count as equal.
+const NEAR: f32 = 0.001
+
+/// Whether `a` ends before `b` starts. Boxes that touch count too.
+fn Rect.above(a: Rect, b: Rect) -> bool { a.b - NEAR < b.t }
+fn Rect.left_of(a: Rect, b: Rect) -> bool { a.r + NEAR < b.l }
+
+fn compare(a: f32, b: f32) -> std.Ordering { if a < b { .Less } else if a > b { .Greater } else { .Equal } }

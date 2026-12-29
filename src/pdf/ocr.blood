@@ -1,0 +1,102 @@
+/// Text that comes from the pixels of a page. A port of `base_ocr_model.py` in Docling.
+namespace docling.pdf
+
+/// Pixels for each point in the page image for OCR.
+priv const READING_SCALE: f32 = 3.0
+
+/// Comparisons of lines with each other on one page. Real pages need a thousandth of them.
+priv const MAX_TOUCHES: u64 = 300_000_000
+
+/// Read the text that the file does not have, or all of it. The regions are those of the layout model, before any clean-up.
+/// The page had `turns` quarter turns to the right.
+priv fn read_pixels(file: File, mut page: Page, turns: u8, regions: [Region], everything: bool, models: docling.models.Models) needs { std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { docling.Error, Late } {
+    let areas: Vec<Rect> = if everything { [Rect { l: 0.0, t: 0.0, r: page.width, b: page.height }] } else { areas_to_read(page, regions) }
+    if areas.is_empty() { return }
+    let image = file.raster(page.no, READING_SCALE)?.turned(turns)
+    let share = image.fit(READING_SCALE)
+    let lines = models.read(image, areas.map { a => a.scaled(share) }, file.pace)? ?? fail Late {}
+    for i in 0..lines.len() {
+        lines[i].rect = lines[i].rect.scaled_back(share)
+        if !lines[i].rect.is_possible() { fail docling.Error.Unsupported { what: "text recognition, because the model process gave lines far away from the page" } }
+    }
+    if everything {
+        page.lines = []
+        page.styles = []
+        page.words = []
+    }
+    merge_ocr(mut page, without_repeats(move lines))
+}
+
+/// The models take images of one scale. Those of very large pages have fewer pixels, so make them images of a smaller page.
+/// Gives the length of its sides compared to the real ones.
+fn Raster.fit(mut r: Raster, scale: f32) -> (f32, f32) {
+    let share = (side_share(r.width, r.page_width * scale), side_share(r.height, r.page_height * scale))
+    r.page_width *= share.0
+    r.page_height *= share.1
+    share
+}
+
+priv fn side_share(pixels: u32, wanted: f32) -> f32 {
+    let share = pixels.to_f32() / wanted
+    // Otherwise the side is only rounded.
+    if share > 0.99 { 1.0 } else { share }
+}
+
+/// Two areas can overlap, and then the lines between them were read twice, or once in full and once cut off. Keep the
+/// larger one. Docling keeps both.
+fn without_repeats(move found: Vec<TextCell>) -> Vec<TextCell> {
+    let kept: Vec<TextCell> = []
+    let left = MAX_TOUCHES
+    for line in move found {
+        let same: Option<u64> = .None
+        if kept.len() <= left {
+            left -= kept.len()
+            for i in 0..kept.len() { if line.rect.shared(kept[i].rect) > 0.5 * std.f32.min(line.rect.area(), kept[i].rect.area()) { same = .Some(i); break } }
+        }
+        match same {
+            .Some(i) => if line.rect.area() > kept[i].rect.area() { kept[i] = line },
+            .None => kept.push(line),
+        }
+    }
+    kept
+}
+
+/// Add what OCR has read to the lines of a page. Text of the PDF comes first: an OCR line that touches it is left out.
+/// Then comes the text of the PDF that cannot be seen, where nothing else is.
+fn merge_ocr(mut page: Page, move found: Vec<TextCell>) {
+    let lines: Vec<TextCell> = []
+    let styles: Vec<Style> = []
+    let hidden: Vec<TextCell> = []
+    let hidden_styles: Vec<Style> = []
+    let old = std.mem.replace(mut page.lines, [])
+    let at: u64 = 0
+    for line in move old {
+        let style = page.styles[at]
+        at += 1
+        if style.hidden { hidden.push(line); hidden_styles.push(style) } else { lines.push(line); styles.push(style) }
+    }
+    let visible = lines.len()
+    let left = MAX_TOUCHES
+    for line in move found {
+        if touches_any(line.rect, lines[..visible], mut left) { continue }
+        lines.push(line)
+        styles.push(Style { font: 0, size: 0.0, uniform: true, hidden: false, turn: 0 })
+    }
+    let seen = lines.len()
+    let i: u64 = 0
+    for line in move hidden {
+        i += 1
+        if touches_any(line.rect, lines[..seen], mut left) { continue }
+        lines.push(line)
+        styles.push(hidden_styles[i - 1])
+    }
+    page.lines = lines
+    page.styles = styles
+}
+
+priv fn touches_any(r: Rect, lines: [TextCell], mut left: u64) -> bool {
+    if lines.len() > left { return true }
+    left -= lines.len()
+    for line in lines { if r.touches(line.rect) { return true } }
+    false
+}

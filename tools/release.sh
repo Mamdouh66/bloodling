@@ -5,7 +5,7 @@
 # The build and the smoke test write down the commit, and the upload checks both and what GitHub has.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-version=0.1.0-beta.2
+version=0.1.0-beta.3
 out="$PWD/build/release"
 targets=(macos-arm64 linux-arm64 linux-x86_64)
 archives=()

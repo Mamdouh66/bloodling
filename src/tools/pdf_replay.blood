@@ -1,0 +1,131 @@
+/// Runs the steps after the models on what Docling's models found, for `tests/compat/pdf_replay.py`.
+///
+/// usage: pdf_replay INPUT.json OUTPUT.json
+namespace docling.tools.pdf_replay
+
+@derive(std.Json)
+struct Line { box: Vec<f64>, text: str, confidence: f64, hidden: bool }
+
+@derive(std.Json)
+struct Found { label: str, box: Vec<f64>, score: f64 }
+
+@derive(std.Json)
+struct TableCell {
+    box: Vec<f64>
+    row: u32
+    col: u32
+    row_span: u32
+    col_span: u32
+    column_header: bool
+    row_header: bool
+    row_section: bool
+    text: str
+}
+
+@derive(std.Json)
+struct Table { box: Vec<f64>, rows: u32, cols: u32, cells: Vec<TableCell> }
+
+@derive(std.Json)
+struct Link { box: Vec<f64>, uri: str }
+
+@derive(std.Json)
+struct Page {
+    no: u32
+    width: f64
+    height: f64
+    cells: Vec<Line>
+    ocr: Vec<Line>
+    raw: Vec<Found>
+    tables: Vec<Table>
+    rules: Vec<Vec<f64>>
+    shapes: Vec<Vec<f64>>
+    links: Vec<Link>
+}
+
+@derive(std.Json)
+struct Input { name: str, mime: str, pages: Vec<Page> }
+
+@derive(std.Json)
+struct Part { label: str, box: Vec<f64>, cells: Vec<u32>, children: u64 }
+
+@derive(std.Json)
+struct Output { clusters: Vec<Vec<Part>>, order: Vec<Part>, document: str }
+
+fn rect(b: [f64]) -> docling.pdf.Rect { docling.pdf.Rect { l: b[0].to_f32(), t: b[1].to_f32(), r: b[2].to_f32(), b: b[3].to_f32() } }
+
+priv fn rects(list: Vec<Vec<f64>>) -> Vec<docling.pdf.Rect> { list.map { b => rect(b) } }
+
+priv fn box_of(r: docling.pdf.Rect) -> Vec<f64> { [r.l.to_f64(), r.t.to_f64(), r.r.to_f64(), r.b.to_f64()] }
+
+priv fn cells(lines: Vec<Line>, ocr: bool) -> Vec<docling.pdf.TextCell> {
+    lines.map { c => docling.pdf.TextCell { rect: rect(c.box), text: c.text.clone(), confidence: c.confidence.to_f32(), ocr } }
+}
+
+priv fn replay(input: Input) -> Output fails { docling.Error } {
+    let draft = docling.pdf.Draft.new()
+    let clusters: Vec<Vec<Part>> = []
+    for p in input.pages {
+        let page = docling.pdf.Page {
+            no: p.no, width: p.width.to_f32(), height: p.height.to_f32(), lines: cells(p.cells, false)
+            styles: p.cells.map { c => docling.pdf.Style { font: 0, size: 0.0, uniform: true, hidden: c.hidden, turn: 0 } }
+            words: [], fonts: [], bitmaps: [], rules: rects(p.rules), shapes: rects(p.shapes)
+            links: p.links.map { l => docling.pdf.Link { rect: rect(l.box), uri: l.uri.clone() } }
+        }
+        docling.pdf.merge_ocr(mut page, cells(p.ocr, true))
+        let regions: Vec<docling.pdf.Region> = []
+        for r in p.raw {
+            let label = docling.doc.Label.from_name(r.label) ?? fail docling.Error.Malformed { what: "label ${r.label}" }
+            regions.push(docling.pdf.Region { label, rect: rect(r.box), score: r.score.to_f32() })
+        }
+        let layout = docling.pdf.arrange(page, regions)
+        let tables: Vec<Option<docling.pdf.Filled>> = []
+        let images: Vec<Vec<u8>> = []
+        let parts: Vec<Part> = []
+        for id in layout.top {
+            let c = layout.clusters[id.to_u64()]
+            parts.push(Part { label: c.label.name().to_owned(), box: box_of(c.rect), cells: c.cells.clone(), children: c.children.len() })
+            images.push([])
+            let filled: Option<docling.pdf.Filled> = .None
+            for t in p.tables {
+                if rect(t.box).likeness(c.rect) < 0.95 || t.cells.is_empty() || !docling.pdf.is_table(c.label) { continue }
+                filled = .Some(docling.pdf.Filled {
+                    grid: docling.pdf.Grid { rows: t.rows, cols: t.cols, cells: t.cells.map { x => docling.pdf.GridCell {
+                        rect: rect(x.box), row: x.row, col: x.col, row_span: x.row_span, col_span: x.col_span
+                        column_header: x.column_header, row_header: x.row_header, row_section: x.row_section
+                    } } }
+                    texts: t.cells.map { x => x.text.clone() }
+                })
+            }
+            tables.push(filled)
+        }
+        clusters.push(parts)
+        draft.add_page(page, layout, tables, images)
+    }
+    draft.merge()
+    let order: Vec<Part> = []
+    for id in draft.leaves() {
+        let p = draft.parts[id.to_u64()]
+        order.push(Part { label: p.label.name().to_owned(), box: box_of(p.rect), cells: [], children: 0 })
+    }
+    let doc = draft.build(docling.Info { filename: input.name.clone(), dir: "" }, input.mime)
+    let json = docling.json.write(doc, docling.json.Options { ascii: true })?
+    Output { clusters, order, document: json.into_str_lossy() }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        try {
+            let input: Input = std.json.decode_bytes(std.sys.Fs.read(args[0])?)?
+            std.sys.write_text(args[1], std.json.encode(replay(input)?))?
+        } catch {
+            std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("cannot read or write $path"); return 1 }
+            std.json.Bad { .. } => { std.sys.Stdio.eprintln("${args[0]} is not what tests/compat/pdf_replay.py writes"); return 1 }
+            docling.Error.Malformed { what } | docling.Error.Unsupported { what } | docling.Error.TooLarge { what } => {
+                std.sys.Stdio.eprintln(what)
+                return 1
+            }
+        }
+        0
+    }
+}

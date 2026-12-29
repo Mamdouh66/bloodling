@@ -45,10 +45,12 @@ priv fn read_special(mut t: Tokenizer, obj: std.json.Value) fails { docling.Erro
     if obj.get_view("added_tokens") is .Some(tokens) {
         if !tokens.is_array() { fail malformed("added_tokens") }
         if tokens.len() > 256 { fail unsupported("more than 256 added tokens") }
+        // Without a normalizer it makes no difference whether a token is normalized.
+        let normalizes = obj.get_view("normalizer") is .Some(n) && !n.is_null()
         for i in 0..tokens.len() {
             if tokens.at_view(i) is .Some(a) {
                 let token = string_field(a, "content")?
-                if !flag(a, "special")? || flag(a, "normalized")? || flag(a, "single_word")?
+                if !flag(a, "special")? || (normalizes && flag(a, "normalized")?) || flag(a, "single_word")?
                     || flag(a, "lstrip")? || flag(a, "rstrip")? {
                     fail unsupported("added tokens must be literal, unnormalized special tokens")
                 }

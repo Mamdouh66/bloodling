@@ -1,0 +1,335 @@
+/// ONNX Runtime through its C interface. The library is opened when the first model is needed and never linked.
+///
+/// The interface is one table of functions whose order never changes. The numbers below are places in that table, from
+/// `onnxruntime_c_api.h` of version 1.28. Nearly all functions return 0, or the address of a status that says what went
+/// wrong.
+namespace docling.models
+
+pub shareable extern service Native {
+    fn open(path: std.ffi.CStr, flags: i32) -> u64 = "dlopen"
+    fn symbol(library: u64, name: std.ffi.CStr) -> u64 = "dlsym"
+    fn reason() -> std.ffi.CStr = "dlerror"
+    fn put_bytes(to: u64, @ptr from: [u8], size: u64) -> u64 = "memcpy"
+    fn put_floats(to: u64, @ptr from: [f32], size: u64) -> u64 = "memcpy"
+    fn put_longs(to: u64, @ptr from: [i64], size: u64) -> u64 = "memcpy"
+    fn take_floats(@ptr mut to: [f32], from: u64, size: u64) -> u64 = "memcpy"
+    fn take_longs(@ptr mut to: [i64], from: u64, size: u64) -> u64 = "memcpy"
+    fn take_places(@ptr mut to: [u64], from: u64, size: u64) -> u64 = "memcpy"
+    @indirect fn base(fp: u64) -> u64
+    @indirect fn table(fp: u64, version: u32) -> u64
+    @indirect fn message(fp: u64, status: u64) -> std.ffi.CStr
+    @indirect fn release(fp: u64, object: u64)
+    @indirect fn create_env(fp: u64, level: i32, name: std.ffi.CStr, @ptr mut out: [u64]) -> u64
+    @indirect fn create(fp: u64, @ptr mut out: [u64]) -> u64
+    @indirect fn set_number(fp: u64, object: u64, value: i32) -> u64
+    @indirect fn describe_memory(fp: u64, allocator: i32, kind: i32, @ptr mut out: [u64]) -> u64
+    @indirect fn register_allocator(fp: u64, env: u64, memory: u64, settings: u64) -> u64
+    @indirect fn set_text(fp: u64, object: u64, key: std.ffi.CStr, value: std.ffi.CStr) -> u64
+    @indirect fn create_session(fp: u64, env: u64, @ptr model: [u8], size: u64, options: u64, @ptr mut out: [u64]) -> u64
+    @indirect fn create_tensor(fp: u64, allocator: u64, @ptr shape: [i64], rank: u64, kind: i32, @ptr mut out: [u64]) -> u64
+    @indirect fn run(fp: u64, session: u64, options: u64, @ptr names: [u64], @ptr inputs: [u64], count: u64, @ptr out_names: [u64], out_count: u64, @ptr mut outputs: [u64]) -> u64
+    @indirect fn get(fp: u64, object: u64, @ptr mut out: [u64]) -> u64
+    @indirect fn get_kind(fp: u64, info: u64, @ptr mut out: [i32]) -> u64
+    @indirect fn lookup(fp: u64, object: u64, allocator: u64, key: std.ffi.CStr, @ptr mut out: [u64]) -> u64
+    @indirect fn give_back(fp: u64, allocator: u64, memory: u64) -> u64
+    @indirect fn get_shape(fp: u64, info: u64, @ptr mut out: [i64], rank: u64) -> u64
+}
+
+/// Places in the table of functions.
+priv const MESSAGE: u64 = 2
+priv const CREATE_ENV: u64 = 3
+priv const CREATE_SESSION: u64 = 8
+priv const RUN: u64 = 9
+priv const CREATE_OPTIONS: u64 = 10
+priv const COPY_OPTIONS: u64 = 12
+priv const SET_THREADS: u64 = 24
+priv const CREATE_TENSOR: u64 = 48
+priv const TENSOR_DATA: u64 = 51
+priv const TENSOR_KIND: u64 = 60
+priv const TENSOR_RANK: u64 = 61
+priv const TENSOR_SHAPE: u64 = 62
+priv const TENSOR_INFO: u64 = 65
+priv const DESCRIBE_MEMORY: u64 = 69
+priv const DEFAULT_ALLOCATOR: u64 = 78
+priv const FREE_MEMORY: u64 = 76
+priv const RELEASE_ENV: u64 = 92
+priv const RELEASE_STATUS: u64 = 93
+priv const RELEASE_MEMORY: u64 = 94
+priv const RELEASE_TENSOR: u64 = 96
+priv const RELEASE_INFO: u64 = 99
+priv const RELEASE_OPTIONS: u64 = 100
+priv const MODEL_DETAILS: u64 = 111
+priv const FIND_DETAIL: u64 = 116
+priv const RELEASE_DETAILS: u64 = 118
+priv const SET_CONFIG: u64 = 130
+priv const REGISTER_ALLOCATOR: u64 = 144
+
+/// Settings of every model that save memory and work, and change no result.
+priv const SETTINGS: [(str, str); 3] = [
+    // Threads that wait for work sleep. Otherwise they are busy half of the time, and hardly faster.
+    ("session.intra_op.allow_spinning", "0")
+    // Memory for one run at a time, not a plan that is kept for the next one.
+    ("session.enable_mem_pattern", "0")
+    // One pool of memory for all models, which run one after the other.
+    ("session.use_env_allocators", "1")
+]
+
+/// Tensor element types.
+const FLOAT: i32 = 1
+priv const BYTE: i32 = 2
+const LONG: i32 = 7
+
+/// The version of the interface. A newer library still has it.
+priv const VERSION: u32 = 28
+
+/// No tensor of the models comes near this many elements.
+priv const MAX_ELEMENTS: u64 = 268_435_456
+
+/// The most sides that a tensor of the models has, and a few more.
+priv const MAX_RANK: u64 = 8
+
+/// An open ONNX Runtime. It stays open until the program ends.
+@derive(Copy)
+struct Runtime {
+    api: u64
+    env: u64
+    options: u64
+    /// For a model that is as fast without a second copy of its weights in another order.
+    small_options: u64
+    /// For a model that runs several times side by side, on one thread each time.
+    single_options: u64
+    allocator: u64
+}
+
+/// A loaded model.
+@derive(Copy)
+struct Session { raw: u64 }
+
+/// A tensor in the memory of the runtime, which `Runtime.free` gives back.
+@derive(Copy)
+struct Tensor { raw: u64 }
+
+priv fn broken(what: str) -> docling.Error { .Unsupported { what: "this page, because of ONNX Runtime: $what" } }
+
+/// Threads for one model, as many as upstream has.
+priv const THREADS: i32 = 4
+
+/// Open the library at `path`. Models can take their weights from files in `dir`.
+fn open_runtime(path: str, dir: str) -> Runtime needs { Native, std.Unsafe } fails { docling.Error } {
+    let api: u64 = 0
+    provide { std.mem.Arena } {
+        // 2 is RTLD_NOW on macOS and Linux.
+        let library = Native.open(std.ffi.CStr.from_str(path) ?? fail broken("the path has a zero byte"), 2)
+        if library == 0 { fail broken("${Native.reason().to_str() ?? "cannot open $path"}${if std.os.target() == .Linux { ". It needs glibc 2.27 or later and libstdc++" } else { "" }}") }
+        let base = Native.symbol(library, c"OrtGetApiBase")
+        if base == 0 { fail broken("$path is another library") }
+        let tables = Native.base(base)
+        if tables == 0 { fail broken("$path has no functions") }
+        api = Native.table(std.ffi.Ptr.from_raw<u64>(tables).read(), VERSION)
+    }
+    if api == 0 { fail broken("$path is older than version 1.$VERSION") }
+    let rt = Runtime { api, env: 0, options: 0, small_options: 0, single_options: 0, allocator: 0 }
+    if (try rt.set_up(dir)) is .Err(e) {
+        // The next page tries again.
+        for (what, object) in [(RELEASE_OPTIONS, rt.single_options), (RELEASE_OPTIONS, rt.small_options), (RELEASE_OPTIONS, rt.options), (RELEASE_ENV, rt.env)] {
+            if object != 0 { Native.release(rt.place(what), object) }
+        }
+        fail e
+    }
+    rt
+}
+
+priv fn Runtime.set_up(mut rt: Runtime, dir: str) needs { Native } fails { docling.Error } {
+    let out: [u64; 1] = [0]
+    // Level 3 keeps warnings about the machine off standard error.
+    rt.check(Native.create_env(rt.place(CREATE_ENV), 3, c"bloodling", mut out))?
+    rt.env = out[0]
+    // 1 is an allocator that keeps memory for later, 0 the usual memory.
+    rt.check(Native.describe_memory(rt.place(DESCRIBE_MEMORY), 1, 0, mut out))?
+    let shared = Native.register_allocator(rt.place(REGISTER_ALLOCATOR), rt.env, out[0], 0)
+    Native.release(rt.place(RELEASE_MEMORY), out[0])
+    rt.check(shared)?
+    rt.check(Native.create(rt.place(CREATE_OPTIONS), mut out))?
+    rt.options = out[0]
+    rt.check(Native.set_number(rt.place(SET_THREADS), rt.options, THREADS))?
+    provide { std.mem.Arena } {
+        rt.set(rt.options, "session.model_external_initializers_file_folder_path", dir)?
+        for (key, value) in SETTINGS { rt.set(rt.options, key, value)? }
+        rt.check(Native.get(rt.place(COPY_OPTIONS), rt.options, mut out))?
+        rt.small_options = out[0]
+        rt.set(rt.small_options, "session.disable_prepacking", "1")?
+        rt.check(Native.get(rt.place(COPY_OPTIONS), rt.options, mut out))?
+        rt.single_options = out[0]
+        rt.check(Native.set_number(rt.place(SET_THREADS), rt.single_options, 1))?
+    }
+    rt.check(Native.create(rt.place(DEFAULT_ALLOCATOR), mut out))?
+    rt.allocator = out[0]
+}
+
+/// The address of a function of the runtime.
+priv fn Runtime.place(rt: Runtime, n: u64) -> u64 needs { Native } {
+    let out: [u64; 1] = [0]
+    let _ = Native.take_places(mut out, rt.api + n * 8, 8)
+    out[0]
+}
+
+priv fn Runtime.set(rt: Runtime, options: u64, key: str, value: str) needs { Native, std.mem.Arena } fails { docling.Error } {
+    let k = std.ffi.CStr.from_str(key) ?? fail broken("the path has a zero byte")
+    let v = std.ffi.CStr.from_str(value) ?? fail broken("the path has a zero byte")
+    rt.check(Native.set_text(rt.place(SET_CONFIG), options, k, v))?
+}
+
+priv fn Runtime.check(rt: Runtime, status: u64) needs { Native } fails { docling.Error } {
+    if status == 0 { return }
+    let text = Native.message(rt.place(MESSAGE), status).to_str() ?? "an error without a readable message"
+    Native.release(rt.place(RELEASE_STATUS), status)
+    fail broken(text)
+}
+
+/// `options` are one of the three kinds of the runtime.
+fn Runtime.load(rt: Runtime, model: [u8], options: u64) -> Session needs { Native } fails { docling.Error } {
+    let out: [u64; 1] = [0]
+    rt.check(Native.create_session(rt.place(CREATE_SESSION), rt.env, model, model.len(), options, mut out))?
+    Session { raw: out[0] }
+}
+
+/// A text that the authors of a model put into its file under `key`.
+fn Runtime.detail(rt: Runtime, s: Session, key: std.ffi.CStr) -> str needs { Native, std.Unsafe } fails { docling.Error } {
+    let out: [u64; 1] = [0]
+    rt.check(Native.get(rt.place(MODEL_DETAILS), s.raw, mut out))?
+    let details = out[0]
+    defer Native.release(rt.place(RELEASE_DETAILS), details)
+    rt.check(Native.lookup(rt.place(FIND_DETAIL), details, rt.allocator, key, mut out))?
+    if out[0] == 0 { fail broken("a model without the text ${key.to_str() ?? ""}") }
+    let from = std.ffi.Ptr.from_raw<u8>(out[0])
+    let text: Vec<u8> = []
+    while from.read_at(text.len()) != 0 { text.push(from.read_at(text.len())) }
+    rt.check(Native.give_back(rt.place(FREE_MEMORY), rt.allocator, out[0]))?
+    text.to_str() ?? fail broken("a model with a text that is not UTF-8")
+}
+
+fn Runtime.free(rt: Runtime, t: Tensor) needs { Native } { Native.release(rt.place(RELEASE_TENSOR), t.raw) }
+
+fn Runtime.free_each(rt: Runtime, tensors: [Tensor]) needs { Native } {
+    for t in tensors { rt.free(t) }
+}
+
+priv fn elements(shape: [i64]) -> u64 fails { docling.Error } {
+    let n: u64 = 1
+    for d in shape {
+        if d < 0 || d > MAX_ELEMENTS.to_i64() || n * d.to_u64() > MAX_ELEMENTS { fail .TooLarge { what: "a tensor is too large" } }
+        n *= d.to_u64()
+    }
+    n
+}
+
+/// An empty tensor and the address of its elements.
+priv fn Runtime.tensor(rt: Runtime, shape: [i64], kind: i32, size: u64) -> (Tensor, u64) needs { Native } fails { docling.Error } {
+    if elements(shape)? != size { fail broken("a tensor has $size elements and another shape") }
+    let out: [u64; 1] = [0]
+    rt.check(Native.create_tensor(rt.place(CREATE_TENSOR), rt.allocator, shape, shape.len(), kind, mut out))?
+    let t = Tensor { raw: out[0] }
+    let status = Native.get(rt.place(TENSOR_DATA), t.raw, mut out)
+    if status != 0 { rt.free(t) }
+    rt.check(status)?
+    (t, out[0])
+}
+
+fn Runtime.bytes(rt: Runtime, shape: [i64], data: [u8]) -> Tensor needs { Native } fails { docling.Error } {
+    let (t, at) = rt.tensor(shape, BYTE, data.len())?
+    let _ = Native.put_bytes(at, data, data.len())
+    t
+}
+
+fn Runtime.floats(rt: Runtime, shape: [i64], data: [f32]) -> Tensor needs { Native } fails { docling.Error } {
+    let (t, at) = rt.tensor(shape, FLOAT, data.len())?
+    let _ = Native.put_floats(at, data, data.len() * 4)
+    t
+}
+
+fn Runtime.longs(rt: Runtime, shape: [i64], data: [i64]) -> Tensor needs { Native } fails { docling.Error } {
+    let (t, at) = rt.tensor(shape, LONG, data.len())?
+    let _ = Native.put_longs(at, data, data.len() * 8)
+    t
+}
+
+/// Run a model. `outputs` names the results that come back, in that order.
+fn Runtime.run(rt: Runtime, s: Session, inputs: [(std.ffi.CStr, Tensor)], outputs: [std.ffi.CStr]) -> Vec<Tensor> needs { Native } fails { docling.Error } {
+    let names: Vec<u64> = []
+    let values: Vec<u64> = []
+    for (name, t) in inputs {
+        names.push(name.as_ptr())
+        values.push(t.raw)
+    }
+    let out_names: Vec<u64> = []
+    for name in outputs { out_names.push(name.as_ptr()) }
+    let out: Vec<u64> = Vec.filled(outputs.len(), 0u64)
+    rt.check(Native.run(rt.place(RUN), s.raw, 0, names, values, names.len(), out_names, out_names.len(), mut out))?
+    out.map { raw => Tensor { raw } }
+}
+
+/// The shape of a tensor and the address of its elements, which must be of `kind`.
+priv fn Runtime.look(rt: Runtime, t: Tensor, kind: i32) -> (Vec<i64>, u64) needs { Native } fails { docling.Error } {
+    let out: [u64; 1] = [0]
+    rt.check(Native.get(rt.place(TENSOR_INFO), t.raw, mut out))?
+    let info = out[0]
+    defer Native.release(rt.place(RELEASE_INFO), info)
+    let found: [i32; 1] = [0]
+    rt.check(Native.get_kind(rt.place(TENSOR_KIND), info, mut found))?
+    if found[0] != kind { fail broken("the model gave a tensor of type ${found[0]} instead of $kind") }
+    rt.check(Native.get(rt.place(TENSOR_RANK), info, mut out))?
+    let rank = out[0]
+    if rank > MAX_RANK { fail broken("the model gave a tensor with $rank sides") }
+    let shape: Vec<i64> = Vec.filled(rank, 0i64)
+    rt.check(Native.get_shape(rt.place(TENSOR_SHAPE), info, mut shape, rank))?
+    rt.check(Native.get(rt.place(TENSOR_DATA), t.raw, mut out))?
+    (shape, out[0])
+}
+
+/// The shape and the elements of a tensor of 32-bit floats.
+fn Runtime.read_floats(rt: Runtime, t: Tensor) -> (Vec<i64>, Vec<f32>) needs { Native } fails { docling.Error } {
+    let (shape, at) = rt.look(t, FLOAT)?
+    let n = elements(shape)?
+    let data: Vec<f32> = Vec.filled(n, 0.0f32)
+    let _ = Native.take_floats(mut data, at, n * 4)
+    (shape, data)
+}
+
+/// For each row of a tensor of floats, along its last side: the place of the largest number, and that number.
+fn Runtime.read_largest(rt: Runtime, t: Tensor) -> (Vec<i64>, Vec<(u64, f32)>) needs { Native } fails { docling.Error } {
+    let (shape, at) = rt.look(t, FLOAT)?
+    let n = elements(shape)?
+    let width = if n == 0 { 1 } else { shape[shape.len() - 1].to_u64() }
+    let out: Vec<(u64, f32)> = Vec.with_capacity(n / width)
+    let row: Vec<f32> = Vec.filled(width, 0.0f32)
+    for i in 0..n / width {
+        let _ = Native.take_floats(mut row, at + i * width * 4, width * 4)
+        out.push(largest(row))
+    }
+    (shape, out)
+}
+
+/// The place of the largest number, the first one if there are more, and that number. It takes the numbers in groups of
+/// eight, which the processor compares at once.
+priv fn largest(row: [f32]) -> (u64, f32) {
+    let most: [f32; 8] = [row[0]; 8]
+    for k in 0..row.len() / 8 {
+        let some = row[k * 8..k * 8 + 8]
+        for i in 0..8 { most[i] = if some[i] > most[i] { some[i] } else { most[i] } }
+    }
+    let best = row[0]
+    for v in most { if v > best { best = v } }
+    for k in row.len() / 8 * 8..row.len() { if row[k] > best { best = row[k] } }
+    let at: u64 = 0
+    while at + 1 < row.len() && row[at] != best { at += 1 }
+    (at, best)
+}
+
+/// The shape and the elements of a tensor of 64-bit integers.
+fn Runtime.read_longs(rt: Runtime, t: Tensor) -> (Vec<i64>, Vec<i64>) needs { Native } fails { docling.Error } {
+    let (shape, at) = rt.look(t, LONG)?
+    let n = elements(shape)?
+    let data: Vec<i64> = Vec.filled(n, 0i64)
+    let _ = Native.take_longs(mut data, at, n * 8)
+    (shape, data)
+}

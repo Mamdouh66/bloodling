@@ -61,6 +61,13 @@ priv fn Page.styled(mut p: Page, d: docling.doc.Doc, n: docling.doc.Node) {
 
 fn Page.text(mut p: Page, d: docling.doc.Doc, id: u32, inline: bool) {
     let n = d.nodes[id.to_u64()]
+    if docling.doc.is_picture_text(d, id) {
+        let line = if n.label is .ListItem && n.orig.len > 0 { d.get(n.orig) } else { d.get(n.text) }
+        if !inline { p.out.push_str("<p>") }
+        push_lines(mut p.out, line, false)
+        if !inline { p.out.push_str("</p>") }
+        return
+    }
     let start = p.out.len()
     let g = content_group(d, n)
     match n.label {

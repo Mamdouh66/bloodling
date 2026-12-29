@@ -1,0 +1,64 @@
+/// Prints what the PDF reader finds on each page as JSON, for `tests/compat/pdf_cells.py`.
+///
+/// usage: pdf_cells BLOODLING PDFIUM FILE
+namespace docling.tools.pdf_cells
+
+fn push_rect(mut out: std.bytes.Bytes, r: docling.pdf.Rect) {
+    out.push_byte('[')
+    for i in 0..4 {
+        if i > 0 { out.push_byte(',') }
+        docling.text.push_float(mut out, match i { 0 => r.l, 1 => r.t, 2 => r.r, _ => r.b }.to_f64())
+    }
+    out.push_byte(']')
+}
+
+priv fn push_rects(mut out: std.bytes.Bytes, key: str, rects: [docling.pdf.Rect]) {
+    out.push_str(",\"$key\":[")
+    for i in 0..rects.len() {
+        if i > 0 { out.push_byte(',') }
+        push_rect(mut out, rects[i])
+    }
+    out.push_byte(']')
+}
+
+priv fn push_cells(mut out: std.bytes.Bytes, key: str, cells: [docling.pdf.TextCell]) {
+    out.push_str(",\"$key\":[")
+    for i in 0..cells.len() {
+        out.push_str(if i > 0 { ",{\"box\":" } else { "{\"box\":" })
+        push_rect(mut out, cells[i].rect)
+        out.push_str(",\"text\":")
+        std.json.push_str_with(mut out, cells[i].text, std.json.PutStrOptions {})
+        out.push_byte('}')
+    }
+    out.push_byte(']')
+}
+
+pub fn main() -> u8 fails { std.sys.IoError } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let args = std.os.args()
+        let data = std.sys.Fs.read(args[2])?
+        let file = docling.pdf.File.open(docling.pdf.Options { program: args[0].clone(), library: args[1].clone(), folder: "" }, data) catch {
+            docling.pdf.Late {} => return 1
+            e => {
+                std.sys.Stdio.eprintln("$e")
+                return 1
+            }
+        }
+        defer (move file).close()
+        let out = std.bytes.Bytes.new()
+        for no in 1..=file.pages {
+            let p = file.page(no) catch { docling.pdf.Late {} => return 1, e => { std.sys.Stdio.eprintln("page $no: $e"); return 1 } }
+            out.push_str(if no > 1 { ",\n" } else { "[" })
+            out.push_str("{\"size\":[${p.width},${p.height}]")
+            push_cells(mut out, "lines", p.lines)
+            push_cells(mut out, "words", p.words)
+            push_rects(mut out, "bitmaps", p.bitmaps)
+            push_rects(mut out, "rules", p.rules)
+            push_rects(mut out, "shapes", p.shapes)
+            out.push_byte('}')
+        }
+        out.push_byte(']')
+        std.sys.Stdio.write_out(out)?
+        0
+    }
+}

@@ -1,0 +1,132 @@
+namespace docling.image
+
+priv fn lines_of(data: [u8], kind: Fax) -> Vec<u8> {
+    let out: Vec<u8> = []
+    unpack_fax(data, 20, 5, kind, mut out)
+    out
+}
+
+test "fax: the same five lines in all four kinds, as libtiff packs them" {
+    // 11000111110000011111, 11100011111111111100, no black at all, 11111111111111111110 and 10101010101010101011.
+    let lines: Vec<u8> = b"\xc7\xc1\xf0\xe3\xff\xc0\x00\x00\x00\xff\xff\xe0\xaa\xaa\xb0".to_vec()
+    assert lines_of(b"\x26\xb9\x83\x38\x76\xc4\x28\x8c\x9a\x86\x7c\xa1\xca\x1c\xa1\xca\x1c\xa1\xca\x1c\xa1\xca\x1c\x20\x98\x00\x80\x08", .Four) == lines
+    assert lines_of(b"\x00\x13\x5e\x0f\x0c\x00\x4d\x68\x0e\xe0\x02\x20\x00\x4d\x43\x38\xe0\x02\x6a\x87\x43\xa1\xd0\xe8\x74\x3a\x1d\x0e\x87\xc0", .Three { mixed: false }) == lines
+    assert lines_of(b"\x00\x19\xaf\x07\x86\x00\x2b\x62\x14\x00\x62\x00\x04\x4d\x43\x3c\x00\x66\xa8\x74\x3a\x1d\x0e\x87\x43\xa1\xd0\xe8\x7c", .Three { mixed: true }) == lines
+    assert lines_of(b"\x35\xe0\xf0\xc0\x35\xa0\x3b\x80\x10\x35\x0c\xe3\x80\x35\x43\xa1\xd0\xe8\x74\x3a\x1d\x0e\x87\x43\xe0", .Plain) == lines
+}
+
+test "fax: what is missing at the end stays white" {
+    // The codes of the first line and a part of those of the second.
+    let first: Vec<u8> = [0xc7, 0xc1, 0xf0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    assert lines_of(b"\x26\xb9\x83\x38\x76\xc4", .Four) == first
+}
+
+test "the pages of a TIFF file end where one comes again" {
+    let file = tiff(2, 1, 8, 1, 1, 1, 1, b"\x0a\x14")
+    let first: Vec<u64> = [8]
+    assert scan_places(file) == first
+    // The place of the next page comes after nine entries. Here the page follows itself.
+    file[118] = 8
+    assert scan_places(file) == first
+    let second: Vec<u64> = [8, 122]
+    file[118] = 122
+    for b in b"\x00\x00\x00\x00\x00\x00" { file.push(b) }
+    assert scan_places(file) == second
+}
+
+/// No pixels if the picture cannot be read.
+priv fn colors(file: [u8]) -> Vec<u8> { match try read_scan(file, 8) { .Ok(s) => s.rgb, .Err(_) => [] } }
+
+test "a CMYK page, and one that is cut off" {
+    // 255 times (1 - 10 / 255) times (1 - 40 / 255), and so on.
+    let color: Vec<u8> = [207, 198, 190]
+    assert colors(tiff(1, 1, 8, 1, 5, 4, 1, b"\x0a\x14\x1e\x28")) == color
+    // One of 200 bytes is there.
+    assert colors(tiff(100, 2, 8, 1, 1, 1, 1, b"\x0a")).is_empty()
+}
+
+test "a TIFF page comes out as in Pillow, or not at all" {
+    // Three times the same value for each gray pixel.
+    let gray: Vec<u8> = [10, 10, 10, 20, 20, 20]
+    // Only LZW and Deflate know a predictor.
+    assert colors(tiff(2, 1, 8, 32773, 1, 1, 2, b"\x01\x0a\x14")) == gray
+    assert colors(tiff(2, 1, 8, 8, 1, 1, 2, std.compress.deflate.deflate_zlib(b"\x0a\x0a"))) == gray
+    // White is zero, but Pillow does not turn 16 bits around.
+    assert colors(tiff(2, 1, 8, 1, 0, 1, 1, b"\xf5\xeb")) == gray
+    assert colors(tiff(2, 1, 16, 1, 0, 1, 1, b"\x00\x0a\xff\x14")) == gray
+    // An alpha value beside one bit of gray, another number behind gray, and four samples in a JPEG.
+    for (bits, packing, color, samples) in [(1u32, 1u32, 1u32, 2u32), (4, 1, 3, 2), (8, 1, 1, 2), (16, 1, 1, 2), (8, 7, 2, 4), (8, 7, 1, 2)] {
+        assert !read_sheet(tiff(1, 1, bits, packing, color, samples, 1, b"\xff\xff\xff\xff"), 8)?.is_known()
+    }
+    assert read_sheet(tiff(1, 1, 8, 7, 2, 3, 1, []), 8)?.is_known()
+}
+
+test "the color of a TIFF file counts for its JPEG strips, and not what they say about themselves" {
+    let tables = b"\xff\xd8\xff\xe0\x00\x04JF\xff\xee\x00\x04Ad\xff\xc4\x00\x03h\xff\xd9"
+    let strip = b"\xff\xd8\xff\xe0\x00\x04JF\xff\xee\x00\x04Ad\xff\xdb\x00\x03q\xff\xda\x00\x02data"
+    for (color, transform) in [(2u64, 0u8), (6, 1)] {
+        let file: Vec<u8> = b"\xff\xd8\xff\xee\x00\x0eAdobe\x00\x64\x00\x00\x00\x00".to_vec()
+        file.push(transform)
+        file.push_bytes(b"\xff\xdb\x00\x03q\xff\xda\x00\x02data")
+        let t = Sheet { big: false, color }
+        assert t.jpeg(strip) == file
+        let with_tables: Vec<u8> = b"\xff\xd8\xff\xee\x00\x0eAdobe\x00\x64\x00\x00\x00\x00".to_vec()
+        with_tables.push(transform)
+        with_tables.push_bytes(b"\xff\xc4\x00\x03h\xff\xdb\x00\x03q\xff\xda\x00\x02data")
+        let shared = Sheet { big: false, color, tables: tables.to_vec() }
+        assert shared.jpeg(strip) == with_tables
+    }
+}
+
+test "a side of a picture has less than a million pixels, as one of a page has points" {
+    assert (try check_pixels(999_999, 1)).is_ok() && (try check_pixels(1, 999_999)).is_ok()
+    assert (try check_pixels(1_000_000, 1)).is_err() && (try check_pixels(1, 1_000_000)).is_err()
+}
+
+test "colors on white paper are those of Pillow" {
+    assert over_white(0, 128) == 127
+    assert over_white(100, 1) == 254
+    assert over_white(100, 254) == 101
+    assert over_white(37, 90) == 178
+    assert over_white(200, 0) == 255
+}
+
+test "a page is turned with its size" {
+    // Two pixels beside each other, 36 dots per inch across and 72 down.
+    let red_blue: Vec<u8> = [255, 0, 0, 0, 0, 255]
+    let blue_red: Vec<u8> = [0, 0, 255, 255, 0, 0]
+    let right = upright(2, 1, red_blue.clone(), (36.0, 72.0), 6)
+    assert (right.width, right.height, right.page_width, right.page_height) == (1, 2, 1.0, 4.0)
+    assert right.rgb == red_blue
+    assert upright(2, 1, red_blue.clone(), (36.0, 72.0), 8).rgb == blue_red
+    let over = upright(2, 1, red_blue.clone(), (36.0, 72.0), 3)
+    assert (over.width, over.page_width, over.page_height) == (2, 4.0, 1.0)
+    assert over.rgb == blue_red
+    // Without a resolution a pixel is a point.
+    let plain = upright(2, 1, red_blue.clone(), (0.0, 0.0), 1)
+    assert (plain.page_width, plain.page_height) == (2.0, 1.0)
+}
+
+test "the turn and the resolution from the headers" {
+    assert exif_turn(b"II\x2a\x00\x08\x00\x00\x00\x01\x00\x12\x01\x03\x00\x01\x00\x00\x00\x06\x00\x00\x00\x00\x00\x00\x00") == 6
+    assert exif_turn(b"MM\x00\x2a\x00\x00\x00\x08\x00\x01\x01\x12\x00\x03\x00\x00\x00\x01\x00\x08\x00\x00\x00\x00\x00\x00") == 8
+    assert exif_turn(b"II\x2a\x00\xff\xff\xff\xff") == 1
+    // 11,811 and 5,906 pixels per meter.
+    let (x, y) = dots_of(b"\x89PNG\x0d\x0a\x1a\x0a\x00\x00\x00\x09pHYs\x00\x00\x2e\x23\x00\x00\x17\x12\x01\x00\x00\x00\x00", [])
+    assert (x.round(), y.round()) == (300.0, 150.0)
+    // JFIF with 118 dots per centimeter.
+    let (across, down) = dots_of(b"\xff\xd8\xff\xe0\x00\x10JFIF\x00\x01\x02\x02\x00\x76\x00\x76\x00\x00", [])
+    assert (across.round(), down.round()) == (300.0, 300.0)
+}
+
+test "smaller and larger images are those of Pillow 13" {
+    let s = Scan { width: 4, height: 2, page_width: 4.0, page_height: 2.0, rgb: [0, 10, 255, 50, 20, 250, 100, 200, 245, 255, 90, 0, 5, 15, 25, 250, 240, 230, 128, 64, 32, 1, 2, 3] }
+    let small: Vec<u8> = [20, 36, 255, 172, 137, 131, 136, 127, 123, 95, 63, 47]
+    assert s.resized(2, 2) == small
+    let large: Vec<u8> = [
+        0, 16, 255, 8, 0, 255, 30, 25, 255, 68, 200, 255, 207, 176, 124, 255, 84, 0,
+        0, 7, 128, 73, 67, 192, 155, 147, 242, 124, 146, 163, 115, 82, 55, 128, 38, 3,
+        0, 0, 0, 138, 150, 122, 255, 255, 225, 179, 92, 47, 23, 0, 0, 0, 0, 7
+    ]
+    assert s.resized(6, 3) == large
+}

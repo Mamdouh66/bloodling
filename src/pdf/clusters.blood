@@ -1,0 +1,320 @@
+/// Cleans up what the layout model finds and assigns the text of the page to it. A port of Docling's
+/// `layout_postprocessor.py`.
+namespace docling.pdf
+
+/// A part of a page: what it is, where it is and which lines of text it holds.
+struct Cluster {
+    label: docling.doc.Label
+    rect: Rect
+    score: f32
+    /// Indexes of lines of the page, in order.
+    cells: Vec<u32>
+    /// Parts inside a table, a picture or a form, as indexes into the clusters of the page.
+    children: Vec<u32>
+    /// The box that the model gave. `NOWHERE` for a line outside of all regions.
+    found: Rect
+}
+
+priv const NOWHERE: Rect = Rect { l: 0.0, t: 0.0, r: -1.0, b: -1.0 }
+
+/// The parts of a page. `top` names those that are not inside a table or a picture, in the order of the file.
+struct Layout {
+    clusters: Vec<Cluster>
+    top: Vec<u32>
+    /// The quarter turns to the right that the page had before, see `turn.blood`.
+    turns: u8 = 0
+}
+
+/// When a part loses against an overlapping one: it is at most `area` times as large, and less certain by `score`.
+@derive(Copy)
+priv struct Rivalry { area: f32, score: f32 }
+
+priv const REGULAR: Rivalry = Rivalry { area: 1.3, score: 0.05 }
+priv const PICTURES: Rivalry = Rivalry { area: 2.0, score: 0.3 }
+priv const WRAPPERS: Rivalry = Rivalry { area: 2.0, score: 0.2 }
+
+priv const OVERLAP: f32 = 0.8
+
+fn is_table(l: docling.doc.Label) -> bool { l == .Table || l == .DocumentIndex }
+fn is_container(l: docling.doc.Label) -> bool { l == .Form || l == .KeyValueRegion }
+priv fn is_special(l: docling.doc.Label) -> bool { l == .Picture || is_table(l) || is_container(l) }
+
+/// The score that a region needs.
+priv fn threshold(l: docling.doc.Label) -> f32 {
+    match l {
+        .Caption | .Footnote | .Formula | .ListItem | .PageFooter | .PageHeader | .Picture | .Table | .Text => 0.5,
+        _ => 0.45,
+    }
+}
+
+/// Assign lines to regions and settle overlaps between regions.
+fn arrange(page: Page, regions: [Region]) -> Layout {
+    let all: Vec<Cluster> = []
+    let regular: Vec<u32> = []
+    let special: Vec<u32> = []
+    for r in regions {
+        if r.score < threshold(r.label) { continue }
+        let id = all.len().to_u32()
+        if is_special(r.label) { special.push(id) } else { regular.push(id) }
+        // Docling has no titles for PDF files.
+        let label = if r.label == .Title { docling.doc.Label.SectionHeader } else { r.label }
+        all.push(Cluster { label, rect: r.rect, score: r.score, cells: [], children: [], found: r.rect })
+    }
+    regular = arrange_regular(mut all, regular, page.lines)
+    special = arrange_special(mut all, special, regular, page.width * page.height)
+    let inside = Vec.filled(all.len(), false)
+    for id in special {
+        if is_container(all[id.to_u64()].label) { continue }
+        for child in all[id.to_u64()].children { inside[child.to_u64()] = true }
+    }
+    let top: Vec<u32> = []
+    for id in regular { if !inside[id.to_u64()] { top.push(id) } }
+    for id in special { top.push(id) }
+    by_source(all, mut top)
+    Layout { clusters: all, top }
+}
+
+/// Sort by the first line of each part. Parts without lines come last, from the top left.
+fn by_source(all: [Cluster], mut ids: Vec<u32>) {
+    ids.sort_by(|x, y| {
+        let a = all[x.to_u64()]
+        let b = all[y.to_u64()]
+        let first = if a.cells.is_empty() { std.u32.MAX } else { a.cells[0] }
+        let second = if b.cells.is_empty() { std.u32.MAX } else { b.cells[0] }
+        if first != second { return first.cmp(second) }
+        if a.rect.t != b.rect.t { return compare(a.rect.t, b.rect.t) }
+        compare(a.rect.l, b.rect.l)
+    })
+}
+
+priv fn arrange_regular(mut all: Vec<Cluster>, found: [u32], lines: [TextCell]) -> Vec<u32> {
+    let ids: Vec<u32> = []
+    let taken = assign(mut all, found, lines)
+    for id in found {
+        if !all[id.to_u64()].cells.is_empty() || all[id.to_u64()].label == .Formula { ids.push(id) }
+    }
+    // A line outside of all regions becomes a paragraph of its own.
+    for i in 0..lines.len() {
+        if taken[i] || docling.text.is_blank(lines[i].text) { continue }
+        ids.push(all.len().to_u32())
+        all.push(Cluster { label: .Text, rect: lines[i].rect, score: lines[i].confidence, cells: [i.to_u32()], children: [], found: NOWHERE })
+    }
+    let before = ids.len() + 1
+    for _ in 0..3 {
+        if before == ids.len() { break }
+        before = ids.len()
+        // A heading inside another one has to go before its box shrinks to its text.
+        let headers: Vec<u32> = []
+        let rest: Vec<u32> = []
+        for id in ids { if all[id.to_u64()].label == .SectionHeader { headers.push(id) } else { rest.push(id) } }
+        if !headers.is_empty() {
+            for id in settle(mut all, headers, REGULAR) { rest.push(id) }
+            by_source(all, mut rest)
+            ids = rest
+        }
+        for id in ids { fit(mut all[id.to_u64()], lines) }
+        ids = settle(mut all, ids, REGULAR)
+    }
+    ids
+}
+
+/// Give each line to the region that covers most of it, at least a fifth. Returns which lines are taken.
+priv fn assign(mut all: Vec<Cluster>, ids: [u32], lines: [TextCell]) -> Vec<bool> {
+    let taken = Vec.filled(lines.len(), false)
+    for i in 0..lines.len() {
+        if docling.text.is_blank(lines[i].text) { continue }
+        let best: f32 = 0.2
+        let owner = docling.doc.NONE
+        for id in ids {
+            let covered = lines[i].rect.inside(all[id.to_u64()].rect)
+            if covered > best {
+                best = covered
+                owner = id
+            }
+        }
+        if owner == docling.doc.NONE { continue }
+        all[owner.to_u64()].cells.push(i.to_u32())
+        taken[i] = true
+    }
+    taken
+}
+
+/// Shrink or grow a part to the box of its text.
+priv fn fit(mut c: Cluster, lines: [TextCell]) {
+    if c.cells.is_empty() { return }
+    let box = lines[c.cells[0].to_u64()].rect
+    for i in c.cells { box = box.union(lines[i.to_u64()].rect) }
+    // The drawn box of a checkbox holds no text.
+    c.rect = if c.label == .CheckboxSelected || c.label == .CheckboxUnselected { c.rect.union(box) } else { box }
+}
+
+priv fn conflict(a: Rect, b: Rect) -> bool {
+    a.likeness(b) > OVERLAP || a.inside(b) > OVERLAP || b.inside(a) > OVERLAP
+}
+
+/// Keep one part of each group that overlaps. It gets the text of the others.
+priv fn settle(mut all: Vec<Cluster>, ids: [u32], rivalry: Rivalry) -> Vec<u32> {
+    let group: Vec<u64> = []
+    for i in 0..ids.len() { group.push(i) }
+    // Lines outside of all regions overlap nothing that matters, and there can be many.
+    let regions: Vec<u64> = []
+    for i in 0..ids.len() { if all[ids[i].to_u64()].found.r >= 0.0 { regions.push(i) } }
+    for i in 0..ids.len() {
+        let a = all[ids[i].to_u64()].rect
+        for k in regions {
+            if i == k { continue }
+            let other = all[ids[k].to_u64()]
+            if !a.touches(other.found) || !conflict(a, other.rect) { continue }
+            let x = root(mut group, i)
+            let y = root(mut group, k)
+            // The first member names the group.
+            if x < y { group[y] = x } else { group[x] = y }
+        }
+    }
+    let members: Vec<Vec<u32>> = []
+    for _ in ids { members.push([]) }
+    for i in 0..ids.len() { members[root(mut group, i)].push(ids[i]) }
+    let kept: Vec<u32> = []
+    for m in members {
+        if m.is_empty() { continue }
+        let best = winner(all, m, rivalry)
+        if m.len() > 1 {
+            let cells: Vec<u32> = []
+            for id in m { for c in all[id.to_u64()].cells { cells.push(c) } }
+            all[best.to_u64()].cells = distinct(move cells)
+        }
+        kept.push(best)
+    }
+    kept
+}
+
+fn root(mut group: Vec<u64>, i: u64) -> u64 {
+    let at = i
+    while group[at] != at {
+        group[at] = group[group[at]]
+        at = group[at]
+    }
+    at
+}
+
+priv fn distinct(move ids: Vec<u32>) -> Vec<u32> {
+    ids.sort()
+    let kept: Vec<u32> = []
+    for id in ids { if kept.is_empty() || kept[kept.len() - 1] != id { kept.push(id) } }
+    kept
+}
+
+/// Whether `a` can stand against `b`.
+priv fn holds(a: Cluster, b: Cluster, rivalry: Rivalry) -> bool {
+    let ratio = a.rect.area() / b.rect.area()
+    if a.label == .ListItem && b.label == .Text && (1.0 - ratio).abs() < 0.2 { return true }
+    if a.label == .Code && b.rect.inside(a.rect) > 0.8 { return true }
+    !(ratio <= rivalry.area && b.score - a.score > rivalry.score)
+}
+
+priv fn winner(all: [Cluster], ids: [u32], rivalry: Rivalry) -> u32 {
+    let best = docling.doc.NONE
+    for id in ids {
+        let a = all[id.to_u64()]
+        let stands = true
+        for other in ids { if other != id && !holds(a, all[other.to_u64()], rivalry) { stands = false } }
+        if !stands { continue }
+        if best == docling.doc.NONE {
+            best = id
+            continue
+        }
+        let b = all[best.to_u64()]
+        if a.rect.area() > b.rect.area() && b.score - a.score <= rivalry.score { best = id }
+    }
+    if best == docling.doc.NONE { ids[0] } else { best }
+}
+
+/// Tables, pictures and forms, in this order: pictures, tables, forms. They get the parts inside them as children.
+priv fn arrange_special(mut all: Vec<Cluster>, found: [u32], regular: [u32], page_area: f32) -> Vec<u32> {
+    let pictures: Vec<u32> = []
+    let tables: Vec<u32> = []
+    let forms: Vec<u32> = []
+    for id in found {
+        let c = all[id.to_u64()]
+        if is_table(c.label) { tables.push(id) } else if is_container(c.label) { forms.push(id) }
+        else if !(page_area > 0.0 && c.rect.area() / page_area > 0.9) { pictures.push(id) }
+    }
+    pictures = settle(mut all, pictures, PICTURES)
+    tables = settle(mut all, tables, WRAPPERS)
+    forms = settle(mut all, forms, WRAPPERS)
+    let plain: Vec<u32> = []
+    let indexes: Vec<u32> = []
+    for id in tables { if all[id.to_u64()].label == .Table { plain.push(id) } else { indexes.push(id) } }
+    // The model can give one region several labels. The one that says more wins.
+    let lost = Vec.filled(all.len(), false)
+    yield_to(all, plain, indexes, mut lost)
+    yield_to(all, pictures, tables, mut lost)
+    let nested: Vec<u32> = []
+    for id in tables { if !lost[id.to_u64()] { nested.push(id) } }
+    for id in pictures { if !lost[id.to_u64()] { nested.push(id) } }
+    yield_to(all, forms, nested, mut lost)
+
+    let inner = Vec.filled(all.len(), false)
+    for id in nested {
+        let children: Vec<u32> = []
+        for r in regular { if all[r.to_u64()].rect.inside(all[id.to_u64()].rect) > OVERLAP { children.push(r) } }
+        for r in children { inner[r.to_u64()] = true }
+        adopt(mut all, id, move children)
+    }
+    let candidates: Vec<u32> = []
+    for id in regular { if !inner[id.to_u64()] { candidates.push(id) } }
+    for id in nested { candidates.push(id) }
+    forms.retain { id => !lost[id.to_u64()] }
+    let owners: Vec<u32> = []
+    for id in candidates { owners.push(smallest_around(all, forms, all[id.to_u64()].rect)) }
+    let result: Vec<u32> = []
+    for id in pictures { if !lost[id.to_u64()] { result.push(id) } }
+    for id in tables { if !lost[id.to_u64()] { result.push(id) } }
+    for form in forms {
+        let children: Vec<u32> = []
+        for i in 0..candidates.len() { if owners[i] == form { children.push(candidates[i]) } }
+        adopt(mut all, form, move children)
+        result.push(form)
+    }
+    result
+}
+
+/// Mark each loser that covers the same place as a winner, unless it is clearly more certain.
+priv fn yield_to(all: [Cluster], losers: [u32], winners: [u32], mut lost: Vec<bool>) {
+    for id in losers {
+        let a = all[id.to_u64()]
+        for other in winners {
+            let b = all[other.to_u64()]
+            if a.rect.likeness(b.rect) > OVERLAP && a.score - b.score < 0.1 { lost[id.to_u64()] = true }
+        }
+    }
+}
+
+/// The smallest form around a box, the more certain one of two that are equally large.
+priv fn smallest_around(all: [Cluster], forms: [u32], box: Rect) -> u32 {
+    let best = docling.doc.NONE
+    for id in forms {
+        let c = all[id.to_u64()]
+        if !(box.inside(c.rect) > OVERLAP) { continue }
+        if best != docling.doc.NONE {
+            let b = all[best.to_u64()]
+            if c.rect.area() > b.rect.area() || (c.rect.area() == b.rect.area() && c.score <= b.score) { continue }
+        }
+        best = id
+    }
+    best
+}
+
+fn adopt(mut all: Vec<Cluster>, id: u32, move children: Vec<u32>) {
+    if children.is_empty() { return }
+    by_source(all, mut children)
+    let cells: Vec<u32> = []
+    let box = all[children[0].to_u64()].rect
+    for c in children {
+        box = box.union(all[c.to_u64()].rect)
+        for i in all[c.to_u64()].cells { cells.push(i) }
+    }
+    if is_container(all[id.to_u64()].label) { all[id.to_u64()].rect = box }
+    all[id.to_u64()].cells = distinct(move cells)
+    all[id.to_u64()].children = children
+}

@@ -1,0 +1,213 @@
+/// Turns the parts of all pages into a document. A port of Docling's `readingorder_model.py`.
+namespace docling.pdf
+
+/// Pixels for each point of a page image. Pictures are cut from it and the table model gets it, as with Docling's command
+/// line.
+const PAGE_SCALE: f32 = 2.0
+
+fn Draft.build(d: Draft, info: docling.Info, mime: str) -> docling.doc.Doc {
+    let doc = docling.doc.Doc.new(info.stem())
+    doc.origin = .Some(docling.doc.Origin { mime: mime.clone(), hash: 0, filename: info.filename.clone() })
+    for s in d.sheets {
+        let (width, height) = s.size()
+        doc.add_page(s.no, width.to_f64(), height.to_f64())
+    }
+    let b = Builder { draft: d }
+    b.add_parts(mut doc, d.order, docling.doc.BODY, false)
+    doc
+}
+
+priv struct Builder { draft: view Draft }
+
+priv fn Builder.part(b: Builder, id: u32) -> view Part from { b } { b.draft.parts[id.to_u64()] }
+
+/// The size of the page in the file. A viewer shows a page that was scanned upside down as it is, so all places in the
+/// document are those on that page.
+priv fn Sheet.size(s: Sheet) -> (f32, f32) { if s.turns % 2 == 1 { (s.height, s.width) } else { (s.width, s.height) } }
+
+priv fn Sheet.place(s: Sheet, r: Rect) -> Rect { r.turned((4 - s.turns) % 4, s.width, s.height) }
+
+/// The pages follow each other without gaps.
+priv fn Builder.sheet(b: Builder, page: u32) -> view Sheet from { b } { b.draft.sheets[(page - b.draft.sheets[0].no).to_u64()] }
+
+/// Say where a node is on its page. `from..to` are the characters of its text that are there.
+priv fn Builder.locate(b: Builder, mut doc: docling.doc.Doc, id: u32, page: u32, r: Rect, from: u64, to: u64) {
+    let sheet = b.sheet(page)
+    let height = sheet.size().1.to_f64()
+    let r = sheet.place(r)
+    doc.add_prov(id, docling.doc.Prov {
+        page, l: r.l.to_f64(), t: height - r.t.to_f64(), r: r.r.to_f64(), b: height - r.b.to_f64(), bottom_left: true
+        from: from.to_u32(), to: to.to_u32()
+    })
+}
+
+/// Add parts in this order. In a form everything that is not a list item ends a list.
+priv fn Builder.add_parts(b: Builder, mut doc: docling.doc.Doc, order: [u32], parent: u32, form: bool) {
+    let list = docling.doc.NONE
+    for k in order {
+        let p = b.part(k)
+        if p.taken { continue }
+        if form && p.label != .ListItem { list = docling.doc.NONE }
+        match p.label {
+            .Table | .DocumentIndex => { b.add_table(mut doc, p, parent) },
+            .Picture => { b.add_picture(mut doc, p, parent) },
+            .Form | .KeyValueRegion => {
+                let group = doc.group(if p.label == .Form { .FormArea } else { .KeyValueArea }, "group", parent)
+                b.add_parts(mut doc, p.inner, group, p.label == .Form)
+            },
+            .Code => {
+                let id = doc.code(p.text, "", parent)
+                b.locate(mut doc, id, p.page, p.rect, 0, docling.text.count_chars(p.text))
+                b.add_related(mut doc, p, id)
+            },
+            .ListItem => {
+                if list == docling.doc.NONE { list = doc.group(.List, "list", parent) }
+                let id = add_text(mut doc, .ListItem, p.text, list)
+                b.finish(mut doc, p, id)
+            },
+            _ => {
+                list = docling.doc.NONE
+                let id = add_text(mut doc, p.label, p.text, parent)
+                b.finish(mut doc, p, id)
+                for m in p.merged { b.append(mut doc, id, p, b.part(m)) }
+            },
+        }
+    }
+}
+
+/// Add a text node with the rules of its label.
+priv fn add_text(mut doc: docling.doc.Doc, label: docling.doc.Label, text: [u8], parent: u32) -> u32 {
+    match label {
+        .ListItem => match list_marker(text) {
+            .Some((end, start, enumerated)) => {
+                let id = doc.list_item(text[start..], enumerated, text[..end], parent)
+                doc.set_orig(id, text)
+                id
+            },
+            .None => doc.list_item(text, false, "", parent),
+        },
+        .SectionHeader => doc.heading(text, 1, parent),
+        .PageHeader | .PageFooter => {
+            let id = doc.text(label, text, parent)
+            doc.set_layer(id, .Furniture)
+            id
+        },
+        _ => doc.text(label, text, parent),
+    }
+}
+
+/// The place and the link of a text.
+priv fn Builder.finish(b: Builder, mut doc: docling.doc.Doc, p: Part, id: u32) {
+    b.locate(mut doc, id, p.page, p.rect, 0, docling.text.count_chars(p.text))
+    if p.label == .Formula {
+        // Docling has no text for a formula until a model reads it.
+        doc.set_text(id, "")
+        return
+    }
+    if p.href.is_empty() { return }
+    let href = std.bytes.Bytes.new()
+    docling.url.normalize(mut href, p.href)
+    doc.set_href(id, href)
+}
+
+priv fn Builder.add_picture(b: Builder, mut doc: docling.doc.Doc, p: Part, parent: u32) {
+    let id = doc.picture(parent)
+    doc.nodes[id.to_u64()].reads = b.sheet(p.page).legible
+    b.locate(mut doc, id, p.page, p.rect, 0, 0)
+    if !p.image.is_empty() { let _ = docling.image.attach(mut doc, id, p.image.clone(), (72.0 * PAGE_SCALE).to_u32()) }
+    b.add_related(mut doc, p, id)
+    b.add_children(mut doc, p, id)
+}
+
+priv fn Builder.add_related(b: Builder, mut doc: docling.doc.Doc, p: Part, owner: u32) {
+    for k in p.captions {
+        let id = doc.text(b.part(k).label, b.part(k).text, owner)
+        b.finish(mut doc, b.part(k), id)
+        doc.add_caption(owner, id)
+    }
+    for k in p.footnotes {
+        let id = doc.text(b.part(k).label, b.part(k).text, owner)
+        b.finish(mut doc, b.part(k), id)
+        doc.add_footnote(owner, id)
+    }
+}
+
+priv fn Builder.add_children(b: Builder, mut doc: docling.doc.Doc, p: Part, parent: u32) {
+    for c in p.children {
+        let id = add_text(mut doc, c.label, c.text, parent)
+        b.locate(mut doc, id, p.page, c.rect, 0, docling.text.count_chars(c.text))
+    }
+}
+
+priv fn Builder.add_table(b: Builder, mut doc: docling.doc.Doc, p: Part, parent: u32) {
+    let id = doc.open_table(parent)
+    doc.nodes[id.to_u64()].label = p.label
+    b.locate(mut doc, id, p.page, p.rect, 0, 0)
+    b.add_related(mut doc, p, id)
+    if p.table is .Some(t) {
+        let rich = Vec.filled(t.grid.cells.len(), docling.doc.NONE)
+        for (cell, picture) in p.in_cells {
+            let i = cell.to_u64()
+            let c = t.grid.cells[i]
+            if rich[i] == docling.doc.NONE {
+                rich[i] = doc.group(.Unspecified, "rich_cell_group_${doc.count(.Table)}_${c.col}_${c.row}", id)
+                if !t.texts[i].is_empty() {
+                    let text = doc.text(.Text, t.texts[i], rich[i])
+                    b.locate(mut doc, text, p.page, c.rect, 0, docling.text.count_chars(t.texts[i]))
+                }
+            }
+            b.add_picture(mut doc, b.part(picture), rich[i])
+        }
+        let cells: Vec<docling.doc.Cell> = []
+        for i in 0..t.grid.cells.len() {
+            let c = t.grid.cells[i]
+            let flags = (if c.column_header { docling.doc.COL_HEADER } else { 0 }) | (if c.row_header { docling.doc.ROW_HEADER } else { 0 })
+                | (if c.row_section { docling.doc.ROW_SECTION } else { 0 })
+            let bbox = doc.bboxes.len().to_u32()
+            let r = b.sheet(p.page).place(c.rect)
+            doc.bboxes.push(docling.doc.BBox { l: r.l.to_f64(), t: r.t.to_f64(), r: r.r.to_f64(), b: r.b.to_f64() })
+            cells.push(docling.doc.Cell {
+                row: c.row, row_end: c.row + c.row_span, col: c.col, col_end: c.col + c.col_span, row_span: c.row_span, col_span: c.col_span
+                text: doc.put(t.texts[i]), flags, bbox, rich: rich[i]
+            })
+        }
+        doc.fill_table(id, cells, t.grid.rows, t.grid.cols)
+        return
+    }
+    if p.children.is_empty() { return }
+    // Without a structure the text of the table is a single cell.
+    let rich = doc.group(.Unspecified, "rich_cell_group_${doc.count(.Table)}_0_0", id)
+    b.add_children(mut doc, p, rich)
+    doc.fill_table(id, [docling.doc.Cell { row: 0, row_end: 1, col: 0, col_end: 1, text: docling.doc.EMPTY, rich }], 1, 1)
+}
+
+/// Append `p`, which goes on where the paragraph `first` ended, in the next column or on the next page.
+priv fn Builder.append(b: Builder, mut doc: docling.doc.Doc, id: u32, first: Part, p: Part) {
+    let text = doc.get(doc.nodes[id.to_u64()].text).to_vec()
+    let before = docling.text.count_chars(text)
+    b.locate(mut doc, id, p.page, p.rect, before + 1, before + 1 + docling.text.count_chars(p.text))
+    let more: [u8] = p.text
+    let last = char_before(text, text.len())
+    let next = docling.text.char_at(more, 0)
+    let out = std.bytes.Bytes.with_capacity(text.len() + more.len() + 1)
+    let belongs = last == '-' && hyphen_belongs(text, next)
+    if last == 0xAD || (last == '-' && !belongs && is_lower(next)) {
+        out.push_bytes(text[..text.len() - (if last == 0xAD { 2 } else { 1 })])
+    } else {
+        out.push_bytes(text)
+        if !belongs { out.push_byte(' ') }
+    }
+    out.push_bytes(more)
+    doc.set_text(id, out)
+    doc.set_orig(id, out)
+    if p.href != first.href { doc.nodes[id.to_u64()].href = docling.doc.NO_SPAN }
+}
+
+/// Whether the hyphen at the end of `text` is part of the word: after a single letter, before a digit, or after an
+/// abbreviation that goes on in small letters.
+priv fn hyphen_belongs(text: [u8], next: u32) -> bool {
+    let end = text.len() - 1
+    if end == 0 || !docling.unicode.is_word(char_before(text, end)) { return false }
+    let (_, word) = end_words(text[..end]) ?? return false
+    docling.text.count_chars(word) == 1 || docling.unicode.is_decimal(next) || (is_upper(char_before(text, end)) && is_lower(next))
+}

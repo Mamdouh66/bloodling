@@ -1,0 +1,297 @@
+/// Writes ONNX models without their weights.
+///
+/// Upstream publishes some models only as weights for PyTorch, in the safetensors format: a header in JSON that says
+/// where each tensor lies, and the plain numbers. ONNX can take a tensor from a place in another file, so a description
+/// of the calculation is all that is missing. Nobody has to convert the weights, and they keep upstream's checksum.
+///
+/// The numbers in `field` calls are the ones of `onnx.proto`.
+namespace docling.models
+
+/// A tensor in the header of a safetensors file. The offsets count from the end of the header.
+@derive(std.Json)
+priv struct Place {
+    shape: Vec<u64>
+    data_offsets: Vec<u64>
+}
+
+/// The tensors of a safetensors file by name.
+struct Safetensors {
+    /// The place of the file in the folder of the models.
+    priv path: str
+    priv places: std.Map<str, Place>
+    priv start: u64
+}
+
+priv enum Attr { Int(str, i64), Ints(str, Vec<i64>), Float(str, f32) }
+
+/// An input, a tensor of weights, or the result of an operation: its place in `Graph.names`.
+@derive(Copy)
+struct Value { n: u64 }
+
+/// A model under construction.
+struct Graph {
+    priv weights: Safetensors
+    priv body: std.bytes.Bytes
+    priv names: Vec<str>
+}
+
+priv fn varint(mut out: std.bytes.Bytes, value: u64) {
+    let left = value
+    while left >= 128 {
+        out.push_byte((left | 128).to_u8())
+        left >>= 7
+    }
+    out.push_byte(left.to_u8())
+}
+
+priv fn number(mut out: std.bytes.Bytes, field: u64, value: u64) {
+    varint(mut out, field << 3)
+    varint(mut out, value)
+}
+
+priv fn field(mut out: std.bytes.Bytes, field: u64, value: [u8]) {
+    varint(mut out, field << 3 | 2)
+    varint(mut out, value.len())
+    out.push_bytes(value)
+}
+
+fn read_weights(path: str, file: [u8]) -> Safetensors fails { docling.Error } {
+    if file.len() < 8 { fail .Malformed { what: "weights without a header" } }
+    let size = std.bytes.load_u64_le(file, 0)
+    if size > file.len() - 8 { fail .Malformed { what: "weights without a header" } }
+    let places = std.json.decode_bytes<std.Map<str, Place>>(file[8..8 + size]) catch { std.json.Bad { .. } => fail .Malformed { what: "weights with a damaged header" } }
+    Safetensors { path: path.clone(), places, start: 8 + size }
+}
+
+fn Graph.new(weights: Safetensors) -> Graph {
+    Graph { weights: weights.clone(), body: std.bytes.Bytes.new(), names: [] }
+}
+
+/// The weights called `name`, or as much of them as `shape` holds, from the row `first`.
+fn Graph.part(mut g: Graph, name: str, shape: [u64], first: u64) -> Value fails { docling.Error } {
+    let id = "$name.$first"
+    if g.names.find_index({ n => n == id }) is .Some(n) { return Value { n } }
+    let place = g.weights.places.get_view_str(name) ?? fail .Malformed { what: "weights without $name" }
+    let size: u64 = 4
+    for d in shape { size *= d }
+    let start = place.data_offsets[0] + first * size / shape[0]
+    if start + size > place.data_offsets[1] { fail .Malformed { what: "weights with another shape of $name" } }
+    let t = std.bytes.Bytes.new()
+    for d in shape { number(mut t, 1, d) }
+    number(mut t, 2, FLOAT.to_u64())
+    field(mut t, 8, std.bytes.of_str(id))
+    outside(mut t, g.weights.path, g.weights.start + start, size)
+    field(mut g.body, 5, t)
+    g.name(move id)
+}
+
+/// Say that the numbers of a tensor are in a file.
+priv fn outside(mut tensor: std.bytes.Bytes, path: str, start: u64, size: u64) {
+    for (key, value) in [("location", path.clone()), ("offset", "$start"), ("length", "$size")] {
+        let entry = std.bytes.Bytes.new()
+        field(mut entry, 1, std.bytes.of_str(key))
+        field(mut entry, 2, std.bytes.of_str(value))
+        field(mut tensor, 13, entry)
+    }
+    number(mut tensor, 14, 1)
+}
+
+fn Graph.weight(mut g: Graph, name: str) -> Value fails { docling.Error } {
+    let shape = (g.weights.places.get_view_str(name) ?? fail .Malformed { what: "weights without $name" }).shape.clone()
+    g.part(name, shape, 0)?
+}
+
+priv fn Graph.name(mut g: Graph, move name: str) -> Value {
+    g.names.push(move name)
+    Value { n: g.names.len() - 1 }
+}
+
+/// A value with a number for a name.
+priv fn Graph.fresh(mut g: Graph) -> Value { g.name("${g.names.len()}") }
+
+priv fn Graph.constant(mut g: Graph, kind: i32, shape: [u64], elements: [u8]) -> Value {
+    let id = g.fresh()
+    let t = std.bytes.Bytes.new()
+    for d in shape { number(mut t, 1, d) }
+    number(mut t, 2, kind.to_u64())
+    field(mut t, 8, std.bytes.of_str(g.names[id.n]))
+    field(mut t, 9, elements)
+    field(mut g.body, 5, t)
+    id
+}
+
+fn Graph.longs(mut g: Graph, values: [i64]) -> Value {
+    let raw = std.bytes.Bytes.new()
+    for v in values { raw.push_u64_le(v.to_u64()) }
+    g.constant(LONG, [values.len()], raw)
+}
+
+/// One number for all elements of another tensor.
+fn Graph.float(mut g: Graph, value: f32) -> Value {
+    let raw = std.bytes.Bytes.new()
+    raw.push_u32_le(value.to_bits())
+    g.constant(FLOAT, [], raw)
+}
+
+/// Add an operation with one result.
+fn Graph.op(mut g: Graph, kind: str, inputs: [Value], attributes: [Attr]) -> Value {
+    let id = g.fresh()
+    g.add(kind, inputs, attributes, id)
+    id
+}
+
+priv fn Graph.add(mut g: Graph, kind: str, inputs: [Value], attributes: [Attr], result: Value) {
+    let n = std.bytes.Bytes.new()
+    for i in inputs { field(mut n, 1, std.bytes.of_str(g.names[i.n])) }
+    field(mut n, 2, std.bytes.of_str(g.names[result.n]))
+    field(mut n, 4, std.bytes.of_str(kind))
+    for a in attributes {
+        let at = std.bytes.Bytes.new()
+        match a {
+            .Int(key, value) => {
+                field(mut at, 1, std.bytes.of_str(key))
+                number(mut at, 3, value.to_u64())
+                number(mut at, 20, 2)
+            },
+            .Ints(key, values) => {
+                field(mut at, 1, std.bytes.of_str(key))
+                for v in values { number(mut at, 8, v.to_u64()) }
+                number(mut at, 20, 7)
+            },
+            .Float(key, value) => {
+                field(mut at, 1, std.bytes.of_str(key))
+                varint(mut at, 2 << 3 | 5)
+                at.push_u32_le(value.to_bits())
+                number(mut at, 20, 1)
+            },
+        }
+        field(mut n, 5, at)
+    }
+    field(mut g.body, 1, n)
+}
+
+/// The type of an input or output. A side of -1 can have any length.
+priv fn Graph.declare(mut g: Graph, place: u64, name: str, kind: i32, shape: [i64]) {
+    let sides = std.bytes.Bytes.new()
+    for d in shape {
+        let side = std.bytes.Bytes.new()
+        if d >= 0 { number(mut side, 1, d.to_u64()) }
+        field(mut sides, 1, side)
+    }
+    let tensor = std.bytes.Bytes.new()
+    number(mut tensor, 1, kind.to_u64())
+    field(mut tensor, 2, sides)
+    let type_ = std.bytes.Bytes.new()
+    field(mut type_, 1, tensor)
+    let v = std.bytes.Bytes.new()
+    field(mut v, 1, std.bytes.of_str(name))
+    field(mut v, 2, type_)
+    field(mut g.body, place, v)
+}
+
+fn Graph.input(mut g: Graph, name: str, kind: i32, shape: [i64]) -> Value {
+    g.declare(11, name, kind, shape)
+    g.name(name.clone())
+}
+
+/// Give the floats in `value` to the caller as `name`.
+fn Graph.output(mut g: Graph, name: str, value: Value, shape: [i64]) {
+    let result = g.name(name.clone())
+    g.add("Identity", [value], [], result)
+    g.declare(12, name, FLOAT, shape)
+}
+
+/// The model file.
+fn Graph.finish(move g: Graph) -> std.bytes.Bytes {
+    field(mut g.body, 2, b"graph")
+    let version = std.bytes.Bytes.new()
+    number(mut version, 2, 17)
+    let out = std.bytes.Bytes.new()
+    number(mut out, 1, 8)
+    field(mut out, 8, version)
+    field(mut out, 7, g.body)
+    out
+}
+
+/// A field of a message: where it starts and ends, and where its value starts. A number is `value` itself.
+@derive(Copy)
+priv struct Part { field: u64, start: u64, from: u64, end: u64, value: u64 }
+
+priv fn part_at(d: [u8], start: u64) -> Part fails { docling.Error } {
+    let at = start
+    let key = read_varint(d, mut at)?
+    let from = at
+    let value: u64 = 0
+    match key & 7 {
+        0 => { value = read_varint(d, mut at)? },
+        1 => { at += 8 },
+        2 => {
+            let size = read_varint(d, mut at)?
+            from = at
+            if size > d.len() { fail damaged() }
+            at += size
+        },
+        5 => { at += 4 },
+        _ => fail damaged(),
+    }
+    if at > d.len() { fail damaged() }
+    Part { field: key >> 3, start, from, end: at, value }
+}
+
+priv fn read_varint(d: [u8], mut at: u64) -> u64 fails { docling.Error } {
+    let value: u64 = 0
+    for shift in 0u64..10 {
+        if at >= d.len() { break }
+        let b = d[at]
+        at += 1
+        value |= (b & 127).to_u64() << (7 * shift)
+        if b < 128 { return value }
+    }
+    fail damaged()
+}
+
+priv fn damaged() -> docling.Error { .Malformed { what: "a model that is damaged" } }
+
+/// Smaller tensors stay in the model.
+priv const LARGE: u64 = 1024
+
+/// The same model with its large tensors in the file at `path`, which holds `model`. ONNX Runtime maps that file. Of a
+/// model that comes as bytes it makes copies, which take twice the memory.
+fn mapped_model(model: [u8], path: str) -> std.bytes.Bytes fails { docling.Error } {
+    let out = std.bytes.Bytes.new()
+    let at: u64 = 0
+    while at < model.len() {
+        let m = part_at(model, at)?
+        at = m.end
+        if m.field != 7 {
+            out.push_bytes(model[m.start..m.end])
+            continue
+        }
+        let graph = std.bytes.Bytes.new()
+        let inner = m.from
+        while inner < m.end {
+            let g = part_at(model, inner)?
+            inner = g.end
+            if g.field == 5 { field(mut graph, 5, mapped_tensor(model, g, path)?) } else { graph.push_bytes(model[g.start..g.end]) }
+        }
+        field(mut out, 7, graph)
+    }
+    out
+}
+
+priv fn mapped_tensor(model: [u8], tensor: Part, path: str) -> std.bytes.Bytes fails { docling.Error } {
+    let out = std.bytes.Bytes.new()
+    let floats = false
+    let numbers: Option<Part> = .None
+    let at = tensor.from
+    while at < tensor.end {
+        let p = part_at(model, at)?
+        at = p.end
+        if p.field == 2 { floats = p.value == FLOAT.to_u64() }
+        if p.field == 9 && p.end - p.from >= LARGE { numbers = .Some(p) } else { out.push_bytes(model[p.start..p.end]) }
+    }
+    if numbers is .Some(p) {
+        if floats { outside(mut out, path, p.from, p.end - p.from) } else { out.push_bytes(model[p.start..p.end]) }
+    }
+    out
+}

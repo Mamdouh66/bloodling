@@ -1,0 +1,132 @@
+/// The model process: `bloodling --bloodling-models DIR PARENT`.
+///
+/// ONNX Runtime is C++ and takes a lot of memory, so it runs apart from the converters, which share one such process. It
+/// opens no files besides the models, and gets the pages over a pipe.
+namespace docling.models
+
+pub const SERVER: str = "--bloodling-models"
+
+/// Memory the process may use. All models together take up to 1.6 GB for the worst shapes of a page, and 2 GB for the
+/// largest page that a message can hold.
+priv const MAX_MEMORY: u64 = 2_684_354_560
+
+/// The runtime and the models that a page has needed so far. All stay until the process ends.
+priv struct Loaded {
+    dir: str
+    runtime: Option<Runtime> = .None
+    layout: Option<Session> = .None
+    tables: [Option<TableModel>; 2] = [.None, .None]
+    /// The language of the reader, and the reader.
+    reader: Option<(str, Reader)> = .None
+}
+
+priv fn Loaded.runtime(mut l: Loaded) -> Runtime needs { Native, std.Unsafe, std.sys.Fs, std.sys.Env, std.os.Libc } fails { docling.Error } {
+    if l.runtime is .Some(rt) { return rt }
+    let rt = open_runtime(library(l.dir, ONNX_RUNTIME)?, l.dir)?
+    l.runtime = .Some(rt)
+    rt
+}
+
+/// The session in `slot`, which loads `file` the first time.
+priv fn session(mut slot: Option<Session>, rt: Runtime, options: u64, dir: str, file: File) -> Session needs { Native, std.Unsafe, std.sys.Fs, std.os.Libc } fails { docling.Error } {
+    if slot is .Some(s) { return s }
+    let map = checked(dir, file)?
+    let model = try mapped_model(map.view_of(), file.path)
+    let _ = try map.close()
+    let s = rt.load(model?, options)?
+    slot = .Some(s)
+    s
+}
+
+/// TableFormer, whose sessions read the weights from their file.
+priv fn Loaded.table(mut l: Loaded, rt: Runtime, fast: bool) -> TableModel needs { Native, std.Unsafe, std.sys.Fs, std.os.Libc } fails { docling.Error } {
+    let n: u64 = if fast { 1 } else { 0 }
+    if l.tables[n] is .Some(m) { return m }
+    let map = checked(l.dir, TABLES[n])?
+    let weights = try read_weights(TABLES[n].path, map.view_of())
+    let _ = try map.close()
+    let m = load_table_model(rt, weights?)?
+    l.tables[n] = .Some(m)
+    m
+}
+
+/// Load the models that read text in this language, unless they are there.
+priv fn Loaded.prepare_reader(mut l: Loaded, rt: Runtime, language: str) needs { Native, std.Unsafe, std.sys.Fs, std.os.Libc } fails { docling.Error } {
+    if l.reader is .Some((have, _)) && have == language { return }
+    let script = script_for(language)?
+    let sessions: Vec<Session> = []
+    for f in script.files() {
+        let none: Option<Session> = .None
+        sessions.push(session(mut none, rt, if sessions.is_empty() { rt.options } else { rt.single_options }, l.dir, f)?)
+    }
+    let reader = load_reader(rt, script, sessions)?
+    l.reader = .Some((language.clone(), move reader))
+}
+
+priv fn Loaded.answer(mut l: Loaded, what: u32, move body: std.bytes.Bytes) -> std.bytes.Bytes needs { Native, std.Unsafe, std.tasks.Tasks, std.sys.Fs, std.sys.Env, std.os.Libc } fails { docling.Error } {
+    let r = std.bytes.Reader.new(body)
+    let out = std.bytes.Bytes.new()
+    match what {
+        ASK_LAYOUT => {
+            let at = r.pos()
+            let page = take_page(move body, at) ?? fail .Malformed { what: "a page image without a proper size" }
+            let rt = l.runtime()?
+            let model = session(mut l.layout, rt, rt.options, l.dir, LAYOUT)?
+            put_regions(mut out, detect_regions(rt, model, page)?)
+        },
+        ASK_TABLE => {
+            let (fast, table, words) = take_table(mut r) ?? fail .Malformed { what: "a table without its words" }
+            let at = r.pos()
+            let page = take_page(move body, at) ?? fail .Malformed { what: "a page image without a proper size" }
+            let rt = l.runtime()?
+            let model = l.table(rt, fast)?
+            put_grid(mut out, read_table(rt, model, page, table, words)?)
+        },
+        ASK_READ => {
+            let (language, areas) = take_areas(mut r) ?? fail .Malformed { what: "an area without its size" }
+            let at = r.pos()
+            let page = take_page(move body, at) ?? fail .Malformed { what: "a page image without a proper size" }
+            let rt = l.runtime()?
+            l.prepare_reader(rt, language)?
+            let (_, reader) = l.reader ?? return out
+            put_cells(mut out, read_text(rt, reader, page, areas)?)
+        },
+        _ => fail .Unsupported { what: "this question to the model process" },
+    }
+    out
+}
+
+priv fn text(s: str) -> std.bytes.Bytes { std.bytes.Bytes.from_vec(std.bytes.of_str(s)) }
+
+/// Answer questions about pages from standard input until it ends.
+pub fn serve(dir: str) -> u8 needs { Native, std.Unsafe, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.os.Libc, std.tasks.Tasks } {
+    scope {
+        let watcher = fork { docling.pdf.watch_memory(MAX_MEMORY) }
+        let status = answer_all(dir)
+        std.tasks.Task.cancel(move watcher)
+        status
+    }
+}
+
+priv fn answer_all(dir: str) -> u8 needs { Native, std.Unsafe, std.tasks.Tasks, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc } {
+    let l = Loaded { dir: dir.clone() }
+    let head = std.bytes.Bytes.new()
+    while docling.pdf.fill(mut head, 12) {
+        let size = std.bytes.load_u64_le(head, 4)
+        if size > MAX_MESSAGE { return 2 }
+        let body = std.bytes.Bytes.with_capacity(size)
+        if !docling.pdf.fill(mut body, size) { return 2 }
+        let (status, answer) = match try l.answer(std.bytes.load_u32_le(head, 0), move body) {
+            .Ok(bytes) => (OK, bytes),
+            .Err(.Malformed { what }) => (MALFORMED, text(what)),
+            .Err(.Unsupported { what }) => (UNSUPPORTED, text(what)),
+            .Err(.TooLarge { what }) => (TOO_LARGE, text(what)),
+        }
+        let sent = try {
+            std.sys.Stdio.write_out_or_broken_pipe(heading(status, answer.len()))? && std.sys.Stdio.write_out_or_broken_pipe(answer)?
+        } catch { std.sys.IoError { .. } => false }
+        if !sent { return 1 }
+        head.clear()
+    }
+    0
+}

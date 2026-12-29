@@ -306,7 +306,8 @@ priv fn Styles.resolve_label(mut s: Styles, d: docling.xml.Dom, t: Tags, nodes: 
     r.label = plain_label(id, NO)
     let colon = std.bytes.find_byte(id, 0, id.len(), ':')
     if colon < id.len() && std.bytes.find_byte(id, colon + 1, id.len(), ':') >= id.len() {
-        r.label = plain_label(id[0..colon], parse_int(id[colon + 1..]))
+        // Each level becomes a group.
+        r.label = plain_label(id[0..colon], std.num.min(parse_int(id[colon + 1..]), docling.MAX_DEPTH.to_i64()))
         r.fixed = true
     }
     for x in [id, name, base_id, base_name] {

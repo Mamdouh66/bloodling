@@ -1,0 +1,115 @@
+/// Runs one model on pictures and prints JSON, to compare it with the Python original.
+///
+/// usage: models layout BLOODLING MODELS_DIR OUT_DIR PNG...
+///        models table|table-fast BLOODLING MODELS_DIR OUT_DIR JSON...
+///        models read|read:LANGUAGE BLOODLING MODELS_DIR OUT_DIR PNG...
+/// Writes OUT_DIR/NAME.json for each file. Boxes of the layout are in pixels. `read` takes pages at 216 dpi, and its boxes
+/// are in points.
+///
+/// The question about a table is `{"image": "a.png", "page": [w, h], "box": [l, t, r, b], "cells": [{"text": "a", "box":
+/// [l, t, r, b]}]}`, with everything in points and the picture, a page at 144 dpi, next to the JSON file.
+namespace docling.tools.models
+
+priv fn raster(png: [u8]) -> Option<docling.pdf.Raster> {
+    let p = (try image.decode(png, image.Caps { max_pixels: image.MAX_RASTER_PIXELS })).ok() ?? return .None
+    let rgb = Vec.with_capacity<u8>(p.pixels.len() / 4 * 3)
+    for i in 0..p.pixels.len() { if i % 4 != 3 { rgb.push(p.pixels[i]) } }
+    .Some(docling.pdf.Raster { width: p.w, height: p.h, page_width: p.w.to_f32(), page_height: p.h.to_f32(), rgb })
+}
+
+priv fn layout(m: docling.models.Models, pace: docling.pdf.Pace, page: docling.pdf.Raster) -> std.bytes.Bytes needs { std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { docling.Error } {
+    let out = std.bytes.Bytes.new()
+    let regions = m.layout(page, pace)? ?? []
+    for k in 0..regions.len() {
+        out.push_str(if k == 0 { "[" } else { ",\n" })
+        out.push_str("{\"label\": \"${regions[k].label.name()}\", \"score\": ")
+        docling.text.push_float(mut out, regions[k].score.to_f64())
+        out.push_str(", \"box\": ")
+        docling.tools.pdf_cells.push_rect(mut out, regions[k].rect)
+        out.push_str("}")
+    }
+    out.push_str(if regions.is_empty() { "[]\n" } else { "]\n" })
+    out
+}
+
+priv fn read(m: docling.models.Models, pace: docling.pdf.Pace, move page: docling.pdf.Raster) -> std.bytes.Bytes needs { std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { docling.Error } {
+    page.page_width = page.page_width / 3.0
+    page.page_height = page.page_height / 3.0
+    let out = std.bytes.Bytes.new()
+    let cells = m.read(page, [docling.pdf.Rect { l: 0.0, t: 0.0, r: page.page_width, b: page.page_height }], pace)? ?? []
+    for k in 0..cells.len() {
+        out.push_str(if k == 0 { "[" } else { ",\n" })
+        out.push_str("{\"text\": ")
+        out.push_str(std.json.encode(cells[k].text))
+        out.push_str(", \"score\": ")
+        docling.text.push_float(mut out, cells[k].confidence.to_f64())
+        out.push_str(", \"box\": ")
+        docling.tools.pdf_cells.push_rect(mut out, cells[k].rect)
+        out.push_str("}")
+    }
+    out.push_str(if cells.is_empty() { "[]\n" } else { "]\n" })
+    out
+}
+
+@derive(std.Json)
+priv struct Word { text: str, box: Vec<f64> }
+
+@derive(std.Json)
+priv struct Question { image: str, page: Vec<f64>, box: Vec<f64>, cells: Vec<Word> }
+
+priv fn table(m: docling.models.Models, pace: docling.pdf.Pace, q: Question, page: docling.pdf.Raster) -> std.bytes.Bytes needs { std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { docling.Error } {
+    let g = m.table(page, docling.tools.pdf_replay.rect(q.box), q.cells.clone().map { c => docling.pdf.TextCell { rect: docling.tools.pdf_replay.rect(c.box), text: c.text.clone() } }, pace)? ?? return std.bytes.Bytes.new()
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"rows\": ${g.rows}, \"cols\": ${g.cols}, \"cells\": [")
+    for i in 0..g.cells.len() {
+        let c = g.cells[i]
+        out.push_str(if i == 0 { "\n" } else { ",\n" })
+        out.push_str("{\"row\": ${c.row}, \"col\": ${c.col}, \"row_span\": ${c.row_span}, \"col_span\": ${c.col_span}, ")
+        out.push_str("\"column_header\": ${c.column_header}, \"row_header\": ${c.row_header}, \"row_section\": ${c.row_section}, \"box\": ")
+        docling.tools.pdf_cells.push_rect(mut out, c.rect)
+        out.push_str("}")
+    }
+    out.push_str("]}\n")
+    out
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let args = std.os.args()
+        let kind = if args.len() < 5 { "" } else { args[0].clone() }
+        let reads = kind == "read" || kind.starts_with("read:")
+        if kind != "layout" && kind != "table" && kind != "table-fast" && !reads {
+            std.sys.Stdio.eprintln("usage: models layout|table|table-fast|read|read:LANGUAGE BLOODLING MODELS_DIR OUT_DIR FILE...")
+            return 2
+        }
+        let m = docling.models.open(args[1], args[2], docling.models.Options { fast_tables: kind == "table-fast", language: if kind.len() > 5 && reads { kind[5..].clone() } else { "" } })
+        defer (move m).close()
+        let pace = docling.pdf.Pace.new()
+        defer (move pace).close()
+        try {
+            for i in 4..args.len() {
+                let data = std.sys.Fs.read(args[i])?
+                let out = if kind == "layout" {
+                    layout(m, pace, raster(data) ?? fail docling.Error.Malformed { what: "${args[i]} is not a picture" })?
+                } else if reads {
+                    read(m, pace, move raster(data) ?? fail docling.Error.Malformed { what: "${args[i]} is not a picture" })?
+                } else {
+                    let q = std.json.decode_bytes<Question>(data) catch { std.json.Bad { .. } => fail docling.Error.Malformed { what: "${args[i]} is not a question" } }
+                    let page = raster(std.sys.Fs.read(std.path.join(std.path.parent(args[i]) ?? ".", q.image))?) ?? fail docling.Error.Malformed { what: "${q.image} is not a picture" }
+                    page.page_width = q.page[0].to_f32()
+                    page.page_height = q.page[1].to_f32()
+                    table(m, pace, q, page)?
+                }
+                let name = docling.file_name(args[i])
+                std.sys.Fs.write("${args[3]}/${name[..name.len() - docling.extension(args[i]).len()]}json", out.view_of().to_vec())?
+            }
+        } catch {
+            std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("cannot read or write $path"); return 1 }
+            docling.Error.Malformed { what } | docling.Error.Unsupported { what } | docling.Error.TooLarge { what } => {
+                std.sys.Stdio.eprintln(what)
+                return 1
+            }
+        }
+        0
+    }
+}

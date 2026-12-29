@@ -5,7 +5,7 @@ namespace docling.chunk
 priv fn fixture() -> std.bytes.Bytes {
     let data = std.bytes.Bytes.new()
     data.push_str("""
-        {"model":{"type":"BPE","vocab":{
+        {"model":{"type":"BPE","continuing_subword_prefix":"","end_of_word_suffix":"","vocab":{
         """)
     let extra: u32 = 256
     for i in 0..256 {
@@ -22,6 +22,7 @@ priv fn fixture() -> std.bytes.Bytes {
     data.push_str("""
         "aa":256,"aaa":257,"aaaa":258,"Ġa":259,"ĊĊ":260},
         "merges":[["a","a"],"aa a",["aa","aa"],["Ġ","a"],["Ċ","Ċ"]]},
+        "added_tokens":[{"id":261,"content":"<|endoftext|>","normalized":true,"special":true,"single_word":false,"lstrip":false,"rstrip":false}],
         "normalizer":null,"pre_tokenizer":{"type":"ByteLevel","use_regex":true,"add_prefix_space":false},
         "post_processor":{"type":"ByteLevel"}}
         """)

@@ -1,0 +1,74 @@
+/// How the converter talks to its helper processes: the reader of a PDF file, and the one with the models. Both see what
+/// strangers put into files, so nothing that comes back is trusted, and nobody waits for them without end.
+namespace docling.pdf
+
+/// A time on the clock of `std.sys.Clock.now` that does not come.
+const NEVER: u64 = 0xFFFF_FFFF_FFFF_FFFF
+
+/// How often to look again at once whether a helper has read what is in the pipe. It needs some 10 microseconds for that,
+/// and the shortest sleep takes longer.
+priv const LOOKS: u64 = 20
+/// Nanoseconds to sleep after that: at first, and at most.
+priv const SHORT_PAUSE: u64 = 20_000
+priv const LONG_PAUSE: u64 = 1_000_000
+
+/// Send all bytes before `until`. This does not use `write_all`, which keeps whatever comes back, without a limit.
+fn send(mut child: std.sys.IoChild, bytes: [u8], until: u64) needs { std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
+    let early = std.bytes.Bytes.new()
+    let from: u64 = 0
+    let looks: u64 = 0
+    let pause = SHORT_PAUSE
+    while from < bytes.len() {
+        let sent = child.write_some(bytes[from..]) catch { e => if e.kind is .WouldBlock { 0 } else { fail e } }
+        from += sent
+        if sent > 0 { looks = 0; pause = SHORT_PAUSE; continue }
+        if std.sys.Clock.now() >= until { fail std.sys.IoError { kind: .TimedOut, path: "" } }
+        // No helper answers before it has the whole question. This also sees the end of the process.
+        match try child.read_stdout_within(mut early, 0) {
+            .Ok(_) => fail std.sys.IoError { kind: .Invalid, path: "" },
+            .Err(e) => if !(e.kind is .TimedOut) { fail e },
+        }
+        looks += 1
+        if looks < LOOKS { continue }
+        let _ = try std.tasks.sleep(std.time.nanos(pause))
+        pause = std.num.min(pause * 2, LONG_PAUSE)
+    }
+}
+
+/// Take one answer before `until`: a number that says how it went, the length of the rest, and the rest.
+fn receive(mut child: std.sys.IoChild, longest: u64, until: u64) -> (u32, std.bytes.Bytes) needs { std.sys.Clock } fails { std.sys.IoError } {
+    let bytes = std.bytes.Bytes.new()
+    let want: u64 = 12
+    while bytes.len() < want {
+        let now = std.sys.Clock.now()
+        if now >= until { fail std.sys.IoError { kind: .TimedOut, path: "" } }
+        if child.read_stdout_within(mut bytes, until - now)? == 0 { fail std.sys.IoError { kind: .UnexpectedEof, path: "" } }
+        if want == 12 && bytes.len() >= 12 {
+            let rest = std.bytes.load_u64_le(bytes, 4)
+            if rest > longest { fail std.sys.IoError { kind: .Invalid, path: "" } }
+            want += rest
+            bytes.reserve(want - std.num.min(want, bytes.len()))
+        }
+    }
+    // One question has one answer.
+    if bytes.len() > want { fail std.sys.IoError { kind: .Invalid, path: "" } }
+    let status = std.bytes.load_u32_le(bytes, 0)
+    bytes.consume(12)
+    (status, bytes)
+}
+
+/// Signal 4 on macOS and Linux. Only a library can be the reason: this program needs nothing beyond the oldest processors.
+priv const ILLEGAL_INSTRUCTION: u8 = 4
+
+/// Whether a process that gave no answer ended because a library needs a newer processor.
+fn needs_newer_processor(mut child: std.sys.IoChild) -> bool {
+    (try child.wait_within(1_000_000_000)).ok() == .Some(.Some(.Signal { number: ILLEGAL_INSTRUCTION }))
+}
+
+/// Read from standard input until the buffer has this many bytes.
+fn fill(mut buffer: std.bytes.Bytes, count: u64) -> bool needs { std.sys.Stdio } {
+    while buffer.len() < count {
+        if (std.sys.Stdio.read_in_max(mut buffer, count - buffer.len()) ?? 0) == 0 { return false }
+    }
+    true
+}

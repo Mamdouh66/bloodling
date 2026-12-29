@@ -1,0 +1,232 @@
+/// The languages that RapidOCR reads and the models for them, as Docling 2.159.2 chooses them. One model reads Chinese,
+/// Japanese, English and most other languages with Latin letters. The others have a small model for each script.
+namespace docling.models
+
+/// A model of RapidOCR 3.10.0.
+struct OcrModel {
+    path: str
+    size: u64
+    sha256: str
+    /// The name of its result.
+    out: str = "fetch_name_0"
+}
+
+/// Tells which way up a line is, for all languages.
+const DIRECTION: OcrModel = OcrModel {
+    path: "PP-OCRv4/cls/ch_ppocr_mobile_v2.0_cls_mobile.onnx", size: 585_532
+    sha256: "e47acedf663230f8863ff1ab0e64dd2d82b838fceb5957146dab185a89d6215c"
+    out: "save_infer_model/scale_0.tmp_1"
+}
+
+/// The models that find the lines. A model that reads works with the one of its own generation.
+priv const LINE_MODELS: [OcrModel; 3] = [
+    OcrModel {
+        path: "PP-OCRv6/det/PP-OCRv6_det_small.onnx", size: 9_929_594
+        sha256: "090f04abcd9d9a7498bc4ebf677e4cb9bdce1fe4197ddb7e529f1ef44e1ff94f"
+    },
+    OcrModel {
+        path: "PP-OCRv5/det/ch_PP-OCRv5_det_mobile.onnx", size: 4_819_576
+        sha256: "4d97c44a20d30a81aad087d6a396b08f786c4635742afc391f6621f5c6ae78ae"
+    },
+    OcrModel {
+        path: "PP-OCRv4/det/ch_PP-OCRv4_det_mobile.onnx", size: 4_745_517
+        sha256: "d2a7720d45a54257208b1e13e36a8479894cb74155a5efe29462512d42f49da9"
+        out: "sigmoid_0.tmp_0"
+    },
+]
+
+/// What reads some languages.
+struct Script {
+    /// Docling's name for it.
+    name: str
+    /// The two-letter codes of the languages.
+    languages: str
+    /// Its place in `LINE_MODELS`.
+    lines: u64
+    model: OcrModel
+}
+
+/// The first one is for everybody who asks for no language.
+priv const SCRIPTS: [Script; 12] = [
+    Script { name: "ch", lines: 0, languages: "zh ja ch af az bs ca cs cy da de en es et eu fi fr ga gl hr hu id is it ku la lb lt lv mi ms mt nl no oc pl pt qu rm ro sh sk sl sq sv sw tl tr uz vi fil", model: OcrModel {
+        path: "PP-OCRv6/rec/PP-OCRv6_rec_small.onnx", size: 21_234_383
+        sha256: "6f327246b50388f3c176ae304bd95767ea6dc0c9ae92153ef8cbe210b3c14884"
+    } },
+    Script { name: "arabic", lines: 1, languages: "ar fa ks ps sd ug ur aeb apc apd arb arq ars ary arz avl bal bcc bej bft bgn bqi brh cja ckb dcc dgl fia fub gbz gjk gju glk gwc gwt haz hnd hno kby khw kvx kxp lah lki lrc luz mde mfa mki mvy mzn oru ota pbu pes phl pnb prd rmt scl sdh shu skr swb trw wni zdj", model: OcrModel {
+        path: "PP-OCRv5/rec/arabic_PP-OCRv5_rec_mobile.onnx", size: 8_023_828
+        sha256: "c1192e632d0baa9146ae5b756a0e635e3dc63c1733737ebfd1629e87144e9295"
+    } },
+    Script { name: "cyrillic", lines: 1, languages: "ab av ba bg ce cu cv kk kv ky mk mn os sr tg tt abq ady alt bua bxr chm crh dar inh kaa kbd khk koi kpv krc kum lbe lez mdf mhr mrj myv rue sah tyv udm", model: OcrModel {
+        path: "PP-OCRv5/rec/cyrillic_PP-OCRv5_rec_mobile.onnx", size: 8_074_092
+        sha256: "90f761b4bfcce0c8c561c0cb5c887b0971d3ec01c32164bdf7374a35b0982711"
+    } },
+    Script { name: "devanagari", lines: 1, languages: "bh hi mr ne sa awa bap bfy bgc bhb bhi bho bjj bra brx btv dgo dhd doi dty gbm gom gvr him hne hoc hoj jml kfr kfy khn knn kok kru lif mag mai mgp mrd mtr mup mwr new noe npi raj rjs sck srx swv taj tdg tdh thl thq thr tkt wbr wtm xnr xsr", model: OcrModel {
+        path: "PP-OCRv5/rec/devanagari_PP-OCRv5_rec_mobile.onnx", size: 7_940_361
+        sha256: "d6f0a906580e3fa6b324a318718f1f31f268b6ea8ef985f91c2012a37f52c91e"
+    } },
+    Script { name: "el", lines: 1, languages: "el", model: OcrModel {
+        path: "PP-OCRv5/rec/el_PP-OCRv5_rec_mobile.onnx", size: 7_832_350
+        sha256: "b4368bccd557123c702b7549fee6cd1e94b581337d1c9b65310f109131542b7f"
+    } },
+    Script { name: "eslav", lines: 1, languages: "be ru uk", model: OcrModel {
+        path: "PP-OCRv5/rec/eslav_PP-OCRv5_rec_mobile.onnx", size: 7_911_802
+        sha256: "08705d6721849b1347d26187f15a5e362c431963a2a62bfff4feac578c489aab"
+    } },
+    Script { name: "korean", lines: 1, languages: "ko", model: OcrModel {
+        path: "PP-OCRv5/rec/korean_PP-OCRv5_rec_mobile.onnx", size: 13_488_748
+        sha256: "cd6e2ea50f6943ca7271eb8c56a877a5a90720b7047fe9c41a2e541a25773c9b"
+    } },
+    Script { name: "latin", lines: 1, languages: "aa ak an ay bi bm br co ee eo ff fj fo fy gd gn gv ha ho ht hz ia ie ig ik io jv jw kg ki kj kl kr kw lg li ln lu mg mh na nb nd ng nn nr nv ny oj om pi rn rw sc se sg sm sn so ss st su tk tn to ts tw ty ve vo wa wo xh yo za zu", model: OcrModel {
+        path: "PP-OCRv5/rec/latin_PP-OCRv5_rec_mobile.onnx", size: 7_904_513
+        sha256: "b20bd37c168a570f583afbc8cd7925603890efbcdc000a59e22c269d160b5f5a"
+    } },
+    Script { name: "ta", lines: 1, languages: "ta", model: OcrModel {
+        path: "PP-OCRv5/rec/ta_PP-OCRv5_rec_mobile.onnx", size: 7_909_926
+        sha256: "a42448808b7dea87597336f12438935f40353f1949e8360acd9e06b4da21bfe1"
+    } },
+    Script { name: "te", lines: 1, languages: "te", model: OcrModel {
+        path: "PP-OCRv5/rec/te_PP-OCRv5_rec_mobile.onnx", size: 7_923_102
+        sha256: "a3690451b50028a09a3316a1274f7c05728151ea3f8fd392696397a7fefcbd92"
+    } },
+    Script { name: "th", lines: 1, languages: "th", model: OcrModel {
+        path: "PP-OCRv5/rec/th_PP-OCRv5_rec_mobile.onnx", size: 7_915_294
+        sha256: "de541dd83161c241ff426f7ecfd602a0ba77d686cf3ab9a6c255ea82fd08006e"
+    } },
+    Script { name: "ka", lines: 2, languages: "kn", model: OcrModel {
+        path: "PP-OCRv4/rec/ka_PP-OCRv4_rec_mobile.onnx", size: 7_681_381
+        sha256: "9c1e186ea1d13cf6c853e57b42d382c3961fdd6acc2409e0d0dc44defc9f152b"
+        out: "softmax_2.tmp_0"
+    } },
+]
+
+/// Other names that Docling takes for the first one.
+priv const COMMON_NAMES: str = "chinese chinese_cht english french german japan rs_latin"
+
+/// The writing of the scripts that are not just for one language, by their codes in ISO 15924.
+priv const WRITINGS: [(str, str); 6] = [("ch", "latn"), ("latin", "latn"), ("cyrillic", "cyrl"), ("eslav", "cyrl"), ("arabic", "arab"), ("devanagari", "deva")]
+
+/// The usual writing of other languages.
+priv const OWN_WRITINGS: str = "zh:hans ja:jpan ko:kore el:grek ta:taml te:telu th:thai kn:knda"
+
+/// Codes with another code for the same language. BCP 47 wants the shorter one.
+priv const SAME: str = "in:id mo:ro aar:aa abk:ab adp:dz afr:af aka:ak alb:sq amh:am ara:ar arg:an arm:hy asm:as ava:av ave:ae aym:ay aze:az bak:ba bam:bm baq:eu bel:be ben:bn bih:bh bis:bi bod:bo bos:bs bre:br bul:bg bur:my cat:ca ces:cs cha:ch che:ce chi:zh chu:cu chv:cv cnr:sh cor:kw cos:co cre:cr cym:cy cze:cs dan:da deu:de div:dv drh:mn drw:fa dut:nl dzo:dz ell:el eng:en epo:eo est:et eus:eu ewe:ee fao:fo fas:fa fij:fj fin:fi fra:fr fre:fr fry:fy ful:ff geo:ka ger:de ggn:gvr ggo:esg gla:gd gle:ga glg:gl glv:gv gre:el grn:gn guj:gu hat:ht hau:ha hbs:sh heb:he her:hz hin:hi hmo:ho hrv:hr hun:hu hye:hy ibo:ig ice:is ido:io iii:ii iku:iu ile:ie ina:ia ind:id ipk:ik isl:is ita:it jav:jv jpn:ja kal:kl kan:kn kas:ks kat:ka kau:kr kaz:kk khm:km kik:ki kin:rw kir:ky kom:kv kon:kg kor:ko kua:kj kur:ku kxl:kru kzh:dgl lao:lo lat:la lav:lv lim:li lin:ln lit:lt ltz:lb lub:lu lug:lg mac:mk mah:mh mal:ml mao:mi mar:mr may:ms mkd:mk mlg:mg mlt:mt mol:ro mon:mn mri:mi msa:ms mya:my nau:na nav:nv nbl:nr nde:nd ndo:ng nep:ne nld:nl nno:nn nob:nb nor:no nya:ny oci:oc oji:oj ori:or orm:om oss:os pan:pa per:fa pli:pi pol:pl por:pt ppa:bfy prs:fa pus:ps que:qu roh:rm ron:ro rum:ro run:rn rus:ru sag:sg san:sa scc:sr scr:hr sin:si slk:sk slo:sk slv:sl sme:se smo:sm sna:sn snd:sd som:so sot:st spa:es sqi:sq srd:sc srp:sr ssw:ss sun:su swa:sw swc:sw swe:sv tah:ty tam:ta tat:tt tel:te tgk:tg tgl:fil tha:th tib:bo tir:ti tl:fil tnf:fa ton:to tsf:taj tsn:tn tso:ts tuk:tk tur:tr twi:tw uig:ug ukr:uk urd:ur uzb:uz ven:ve vie:vi vol:vo wel:cy wln:wa wol:wo xho:xh yid:yi yor:yo zha:za zho:zh zul:zu"
+
+/// Countries that write a language in another way than most do.
+priv const COUNTRIES: str = "az-iq:arab az-ir:arab az-ru:cyrl az-su:cyrl ha-cm:arab ha-sd:arab kk-af:arab kk-cn:arab kk-ir:arab kk-mn:arab ku-lb:arab ky-cn:arab ky-tr:latn mn-cn:mong ms-cc:arab pa-pk:arab sr-me:latn sr-ro:latn sr-ru:latn sr-su:latn sr-tr:latn tg-pk:arab ug-kz:cyrl ug-mn:cyrl uz-af:arab uz-cn:cyrl"
+
+/// Codes with three letters of languages in writings that no model knows. All other registered ones have Latin letters.
+priv const UNREADABLE: str = "aho akk arc ase bax bcq bfq bgx bji blt bpy bsq bst byn ccp chr cjm cld cmg cmn cop crj crk crl crm csw ctd cwd dmf drs egy eky esg ett gan gez gmv gno gof gon got grc grt hak hdy hlu hmd hnj hsn ike kdt khb kht kjg kqy ktb kxc kxm lab lad lcp lep lis lmn lwl lzh mdx mni mnw mro mww mym myz nan nnp nod non nqo nsk nst ory osa otk oui pal peo phn pka pnt pra rhg rif rkt ryu sat saz sga sgw shi shn smp sog sou srb syl syr tcy tdd tig tsd tsj tts txg txo udi uga unr unx vai wal wbq wsg wuu xco xcr xlc xld xmf xmn xmr xna xpr xsa ydd yue zgh zhx zkt"
+
+/// Registered two- and three-letter language codes, as prefixes and ranges of the last letter. `tools/gen_ocr.py` writes it.
+priv const REGISTERED: str = "a:abefkmnrsvyz b:aeg-im-ors c:aehorsuvy d:aevz e:elnos-u f:afijory g:adlnuv h:aeiortuyz i:adegiknos-uw j:aivw k:agi-orsu-wy l:abginot-v m:g-iklnor-ty n:abdeglnorvy o:cjmrs p:ailst q:u r:m-ouw s:ac-eg-ik-oq-w t:aeg-iklnor-twy u:gkrz v:eio w:ao x:h y:io z:ahu aa:a-ik-xz ab:a-z ac:abd-fhik-np-z ad:abd-jln-uw-z ae:a-ek-nq-suwyz af:abdeg-ikn-pr-uz ag:a-z ah:abg-ik-pr-t ai:a-tw-y aj:aginptuwz ak:a-mo-z al:a-z am:a-ce-z an:a-z ao:a-nr-uxz ap:a-z aq:acdgk-nprtz ar:a-eg-z as:a-z at:a-eg-z au:a-uw-z av:abdeik-os-v aw:a-eg-ikm-or-y ax:begk-mx ay:a-eg-ik-ux-z az:a-egjm-otz ba:a-z bb:a-z bc:a-wyz bd:a-z be:a-z bf:a-uw-z bg:a-gi-z bh:a-z bi:a-hj-z bj:a-z bk:a-df-z bl:a-tv-z bm:a-z bn:a-gi-z bo:abd-z bp:abdeg-z bq:a-df-z br:a-z bs:a-ce-y bt:a-z bu:a-z bv:a-rt-z bw:a-uw-z bx:a-su-xz by:a-tv-z bz:a-z ca:a-z cb:a-eg-lnoq-wy cc:ac-eghjl-s cd:ac-jm-orsyz ce:abgklnsty cf:adgm cg:acgk ch:a-rt-z ci:a-ehkmnprwy cj:aehikm-prsvy ck:abhl-oq-vx-z cl:ac-eh-motuwy cm:acegik-or-t cn:a-cg-iklopr-uwx co:a-hj-z cp:a-ce-gin-psuxy cq:du cr:a-tv-z cs:a-z ct:ac-eghl-ps-uyz cu:a-cg-mo-y cv:gn cw:abdegt cy:abmo cz:ehknot da:ac-su-z db:abd-gijl-rt-wy dc:cr dd:adegijnorsw de:c-ik-np-suvz dg:a-eg-iklnor-uwxz dh:adgil-orsu-x di:a-df-z dj:a-fi-oruw dk:agklrsx dl:gkmn dm:a-gk-orsu-y dn:adegi-knort-wy do:a-cefhikln-tv-z dp:p dr:a-eg-ilnoq-uwy ds:behilnoq dt:abdhikm-pr-uy du:a-z dv:a dw:aklrsuwyz dy:abdgim-ouy dz:adeglno ea:a eb:cgkoru ec:rsy ee:e ef:aei eg:aloxy eh:su ei:ptv ej:a ek:acegik-mopry el:ehik-mopux em:abegikm-qsuw-z en:a-df-hl-oqru-x eo:t ep:io er:ag-ikor-tw es:eg-ik-oqs-uxy et:bchnor-uxz eu:qs ev:ehn ew:eo ex:t ey:ao ez:ae fa:abdf-pr-ux-z fb:l fc:s fe:r ff:im fg:r fi:aefjlnprtuw fk:kv fl:ahilnry fm:pu fn:bgi fo:dimnrsx fp:e fq:s fr:ac-ekmo-ty fs:els fu:b-fh-jl-nqrt-vy fv:r fw:ae ga:a-z gb:a-su-z gc:c-flnrt gd:a-oq-ux ge:a-df-moq-sv-z gf:ktx gg:abdegklnortuw gh:acehklnor-t gi:a-eg-il-uw-z gj:ikmnru gk:aden-pu gl:a-eg-loru-wy gm:abdeghl-nqru-z gn:a-eg-oqrtuwz go:a-uw-z gp:aen gq:ainru gr:a-eg-km-oq-z gs:egl-psw gt:aiu gu:a-xz gv:acefjl-prsy gw:a-gijmnrtuwx gx:x gy:abd-gil-oryz gz:ain ha:a-z hb:abnosu hc:ah hd:nsy he:abdg-imr hg:mw hh:iry hi:abdf-ortwx hj:i hk:aehkns hl:abdetu hm:a-z hn:adeg-jnosu ho:a-eh-mopr-tvwyz hp:os hr:acekmoprt-xz hs:bhlns ht:iosux hu:b-z hv:ceknv hw:aco hy:aewx ia:inpr ib:abdeg-il-oruy ic:aehlr id:a-eior-u if:abefkmuy ig:begl-osw ih:bipw ii:inr ij:cejnos ik:eiklopr-xz il:abegik-mopsu-w im:aeilnorsy in:a-eghjl-pstz io:ruw ip:iko iq:uw ir:aehiknoruxy is:ac-eg-ik-ortu it:a-eik-mor-tv-z iu:m iv:bv iw:kmos ix:cl iy:aox iz:hirz ja:a-fhj-oq-vx-z jb:ei-km-ortuw jc:st jd:agt je:beg-iklnrtu jg:beko jh:is ji:a-eg-ilmoqt-vy jj:er jk:amoprsu jl:es jm:a-dilnrswx jn:adgijls jo:bdgrsw jp:anrx jq:r jr:abrtu js:l ju:a-dhik-pr-uwy jv:dn jw:i jy:aey ka:a-z kb:a-z kc:a-z kd:ac-rt-z ke:a-z kf:a-z kg:a-y kh:a-z ki:a-z kj:a-vx-z kk:a-z kl:a-z km:a-z kn:a-gi-z ko:ac-z kp:a-z kq:a-z kr:a-fh-pr-z ks:a-z kt:a-z ku:a-z kv:a-z kw:a-z kx:a-fh-z ky:a-z kz:a-z la:a-z lb:a-ce-gi-oq-z lc:c-fhlmpqs ld:abdg-q le:a-z lf:an lg:abg-ik-nqrtuz lh:ahil-nps-u li:a-z lj:aeilpwx lk:a-eh-jl-or-uy ll:a-qsux lm:a-ru-z ln:abdg-jl-osuwz lo:a-ce-z lp:aenox lr:acegik-ortvz ls:abdeg-il-pr-tvy lt:cg-inosuz lu:a-gi-wyz lv:aiksu lw:aeghlmos-uw lx:m ly:agn lz:hlnz ma:a-z mb:a-fh-z mc:a-z md:a-np-z me:a-wyz mf:a-z mg:a-z mh:a-uw-z mi:a-uw-z mj:a-eg-z mk:a-z ml:a-xz mm:a-rt-z mn:a-z mo:ac-z mp:a-eg-z mq:a-ce-z mr:a-z ms:a-z mt:a-y mu:a-eg-km-vx-z mv:abd-ik-z mw:a-z mx:a-z my:a-z mz:a-eg-z na:a-z nb:a-y nc:a-uxz nd:a-z ne:a-km-z nf:adlru ng:a-z nh:a-ikm-rt-z ni:a-oq-z nj:abdh-jl-or-ux-z nk:a-km-xz nl:ac-egi-oqru-z nm:a-z nn:a-z no:a-wyz np:abg-ilnosuxy nq:gk-oqty nr:a-ce-gik-nprtuxz ns:a-ik-z nt:degi-kmoprsuw-z nu:a-z nv:hmo nw:a-cegimorxy nx:adegik-oqrux ny:a-y nz:abdikmsuyz oa:acrv ob:ik-mortu oc:ahimou od:aktu of:osu og:bcegou oh:tu oi:an oj:bcgipsvw ok:a-eg-orsuvxz ol:adekmortu om:a-cegikln-rt-y on:abegi-kn-pr-uwx oo:dgnrs op:akmoty or:aceg-im-or-z os:acin-ps-ux ot:abdeik-oq-uw-z ou:abeimn ov:d ow:il oy:bdmy oz:m pa:a-ik-z pb:bce-il-pr-vyz pc:a-nprw pd:acinotu pe:abd-mo-svx-z pf:ael pg:adgiklnsuyz ph:adg-ik-oqrt-w pi:a-jl-pr-z pj:t pk:a-cghn-pr-u pl:a-ln-wyz pm:a-fh-oq-uw-z pn:a-eg-z po:c-ik-tv-z pp:aeik-u pq:aemw pr:a-ik-uw-z ps:ac-eg-il-uwy pt:ahin-rt-wy pu:a-gi-kmo-uw-z pw:abgim-orw px:m py:emnsuxy pz:n qa:a-z qb:a-z qc:a-z qd:a-z qe:a-z qf:a-z qg:a-z qh:a-z qi:a-z qj:a-z qk:a-z ql:a-z qm:a-z qn:a-z qo:a-z qp:a-z qq:a-z qr:a-z qs:a-z qt:a-z qu:a-ik-np-sv-z qv:aceh-jl-pswyz qw:acehmst qx:achln-uw qy:ap ra:a-df-z rb:bklp rc:f rd:b re:abegijl-nr-ty rg:aeknrsu rh:gp ri:aefl-nrtu rj:gis rk:abhimtw rm:a-ik-z rn:adglnprw ro:a-hl-pruw rp:nt rr:iot rs:bilm rt:chmsw ru:bce-ikm-qs-uyz rw:ak-mor rx:dw ry:nsu rz:h sa:a-z sb:a-z sc:a-ce-ikln-x sd:a-ce-hj-vxz se:a-wyz sf:bemsw sg:a-eg-pr-uw-z sh:a-eg-z si:abd-z sj:abdegk-pr-uw sk:a-km-z sl:ac-z sm:a-z sn:a-su-z so:a-eg-z sp:a-egik-vxy sq:ah-km-oq-ux sr:a-ik-z ss:a-z st:abd-wy su:a-cegi-oq-tv-z sv:a-cekmrsx sw:a-ce-y sx:bcegk-orsuw sy:a-dik-orsw-y sz:a-eglnpsvwy ta:a-z tb:a-z tc:a-ik-qs-uw-z td:a-oq-vxy te:a-ik-z tf:inort tg:a-ln-z th:ac-fhik-np-z ti:a-z tj:agijl-psuw tk:abd-gk-np-xz tl:a-df-y tm:a-wyz tn:a-ik-z to:b-jl-su-z tp:ace-gi-rt-z tq:bl-rtuw tr:a-z ts:a-z tt:a-wyz tu:a-z tv:adek-os-uw-y tw:a-il-rtuw-y tx:a-ceg-jm-oq-uxy ty:aeh-jlnpr-vx-z tz:ahjl-ox ua:mnr ub:ailruy ud:aegijlmu ue:s uf:i ug:abenoy uh:an ui:gsv uj:i uk:ag-iklp-su-wy ul:a-cefik-nuw um:a-dgim-prsu un:aegikmnpruxz uo:k up:iv ur:a-prt-z us:ahikpsu ut:aehpru uu:mnru uv:ehl uw:a uy:a uz:bns va:ae-jl-prsuvy vb:bk ve:cdl-pr vg:rt vi:c-glnstv vk:ai-ptuz vl:ps vm:a-mp-su-z vn:kmp vo:lrt vr:aost vs:ilv vt:o vu:mnt vw:a wa:a-z wb:abefh-mp-tvw wc:ai wd:dgjkuy we:acdg-il-pr-uw wf:g wg:abgiouwy wh:agku wi:bce-nrt-wy wj:ai wk:abdlruwy wl:aceg-ik-orsu-y wm:a-eg-im-ostwx wn:b-egikm-puwy wo:a-gik-orswy wp:c wr:abdg-ik-prsu-z ws:agikrsuv wt:fhikmw wu:abdhl-nrt-vxy ww:aborw wx:aw wy:abimry xa:a-egi-wy xb:a-egijm-prw-y xc:bceghl-ort-wy xd:ackmoy xe:bdglmpr-u xf:a xg:abdfgil-nruw xh:ac-eort-v xi:abilnprsvy xj:bt xk:a-ln-z xl:a-egin-psuy xm:a-hj-z xn:abdg-km-oq-uyz xo:cdgikm-prw xp:a-z xq:at xr:abdegimnqrtuw xs:a-eh-jl-suvy xt:a-eg-jl-wyz xu:abdgjl-prtu xv:einos xw:ac-egj-lortw xx:bkmrt xy:abj-lty xz:hmp ya:a-z yb:abdeh-oxy yc:hlnp yd:adegks ye:aceijlnr-vy yg:ailmprsuw yh:adls yi:adf-np-vx-z yk:agik-ortuy yl:abegil-oruy ym:a-eg-ik-txz yn:adeghklnoqsu yo:bgik-nr-txy yp:abghkm-pz yr:abeik-oswy ys:cdgl-prsy yt:alpwy yu:a-gi-np-rtuw-z yv:at yw:aglnqrtuw yx:aglmuy yy:ruz yz:gk za:a-mo-z zb:aceltuw zc:ah zd:j ze:aghn zg:abhmnr zh:abdinowx zi:abk-nrwz zk:abdghkn-prt-vz zl:aejmnqsw zm:a-z zn:adegks zo:chmoq-s zp:a-z zq:e zr:agn-ps zs:ak-mru zt:egl-npqs-uxy zu:ahl-ny zw:a zy:bgjnp zz:aj"
+
+priv fn has_word(list: str, word: str) -> bool {
+    for w in list.split(" ") { if w == word { return true } }
+    false
+}
+
+/// What follows `key` and a colon in a list, or nothing.
+priv fn value_of(list: str, key: str) -> str {
+    for w in list.split(" ") { if w.starts_with("$key:") { return w[key.len() + 1..].clone() } }
+    ""
+}
+
+priv fn is_letters(s: str) -> bool {
+    let bytes: [u8] = s
+    for b in bytes { if !std.text.is_ascii_lower(b) { return false } }
+    true
+}
+
+priv fn is_registered(code: str) -> bool {
+    let b: [u8] = code
+    if (b.len() != 2 && b.len() != 3) || !is_letters(code) { return false }
+    let ranges: [u8] = value_of(REGISTERED, code[..b.len() - 1])
+    let last = b[b.len() - 1]
+    let i: u64 = 0
+    while i < ranges.len() {
+        if i + 2 < ranges.len() && ranges[i + 1] == '-' {
+            if last >= ranges[i] && last <= ranges[i + 2] { return true }
+            i += 3
+        } else {
+            if last == ranges[i] { return true }
+            i += 1
+        }
+    }
+    false
+}
+
+priv fn named(name: str) -> Option<Script> {
+    for s in SCRIPTS { if s.name == name { return .Some(s.clone()) } }
+    .None
+}
+
+/// A language by its shortest code, and its writing if it is not the usual one.
+priv struct Language { code: str, writing: str }
+
+/// Read a code like `ru` or `rus`, or a tag like `sr-Latn` or `zh-TW`. Docling wants `iso:` before them.
+priv fn language_of(tag: str) -> Language {
+    let lower = tag.trim().lower()
+    let raw = if lower.starts_with("iso:") { lower[4..].trim().clone() } else { lower }
+    let parts: Vec<str> = []
+    for p in raw.replace("_", "-").split("-") { parts.push(p.clone()) }
+    if !is_registered(parts[0]) { return Language { code: "", writing: "" } }
+    let same = value_of(SAME, parts[0])
+    let code = if same.is_empty() { parts[0].clone() } else { same }
+    let writing = ""
+    for p in parts.view_of()[1..] {
+        if p == "x" { break }
+        if p.len() == 4 && is_letters(p) && writing.is_empty() { writing = p.clone() }
+        if p.len() == 2 && is_letters(p) && writing.is_empty() { writing = value_of(COUNTRIES, "$code-$p") }
+    }
+    Language { writing: if writing == usual_writing(code) { "" } else { writing }, code }
+}
+
+/// The name of the script whose model reads a language in its usual writing.
+priv fn usual_script(code: str) -> str {
+    for s in SCRIPTS { if has_word(s.languages, code) { return s.name.clone() } }
+    if code.len() == 3 && !has_word(UNREADABLE, code) { "latin" } else { "" }
+}
+
+priv fn usual_writing(code: str) -> str {
+    let own = value_of(OWN_WRITINGS, code)
+    if !own.is_empty() { return own }
+    let script = usual_script(code)
+    for (name, writing) in WRITINGS { if name == script { return writing.clone() } }
+    ""
+}
+
+/// The script for a language: one of Docling's names like `korean` or `eslav`, or a code. No language is the first script.
+fn script_for(language: str) -> Script fails { docling.Error } {
+    if language.is_empty() { return SCRIPTS[0].clone() }
+    let name = language.trim().lower()
+    if named(name) is .Some(s) { return s }
+    if has_word(COMMON_NAMES, name) { return SCRIPTS[0].clone() }
+    let l = language_of(language)
+    let script = if l.writing.is_empty() { usual_script(l.code) } else { "" }
+    if (l.code == "zh" && l.writing == "hant") || (l.code == "sr" && l.writing == "latn") { script = "ch" }
+    // Another writing has the model for all its languages, which are the ones after the first in the list.
+    for (name, writing) in WRITINGS { if script.is_empty() && writing == l.writing && name != "ch" { script = name.clone() } }
+    named(script) ?? fail .Unsupported { what: "text recognition for the language $language" }
+}
+
+fn Script.line_model(s: Script) -> OcrModel { LINE_MODELS[s.lines].clone() }
+
+fn OcrModel.file(m: OcrModel, what: str, option: str) -> File {
+    File {
+        what: what.clone()
+        path: "rapidocr-3.10.0/${docling.file_name(m.path)}"
+        sha256: m.sha256.clone()
+        source: Source { url: "https://www.modelscope.cn/models/RapidAI/RapidOCR/resolve/v3.10.0/onnx/${m.path}", size: m.size, sha256: m.sha256.clone(), member: "" }
+        option: option.clone()
+    }
+}
+
+/// The files that find lines, turn them and read them.
+fn Script.files(s: Script) -> [File; 3] {
+    let option = if s.lines == 0 { "" } else { " --ocr-lang ${s.name}" }
+    [
+        s.line_model().file("the model for lines of text", option),
+        DIRECTION.file("the model for the direction of text", ""),
+        s.model.file(if s.lines == 0 { "the model that reads text" } else { "the model that reads ${s.name} text" }, option),
+    ]
+}

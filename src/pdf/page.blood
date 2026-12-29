@@ -1,0 +1,558 @@
+/// What the reader process takes from a page of a PDF file.
+namespace docling.pdf
+
+/// A link and the place where it is active.
+pub struct Link { pub rect: Rect, pub uri: str }
+
+pub struct Page {
+    /// The first page is 1.
+    pub no: u32
+    pub width: f32
+    pub height: f32
+    /// Lines of text in the order of the file, and how each one looks.
+    pub lines: Vec<TextCell>
+    pub styles: Vec<Style>
+    pub words: Vec<TextCell>
+    pub fonts: Vec<Font>
+    /// Where bitmaps can be seen.
+    pub bitmaps: Vec<Rect>
+    /// Drawn horizontal and vertical lines, and boxes around connected drawings that can be seen.
+    pub rules: Vec<Rect>
+    pub shapes: Vec<Rect>
+    pub links: Vec<Link>
+}
+
+/// Text and objects per page that are read at most. Real pages stay far below. The time limit of the reader ends pages
+/// that are slow for other reasons.
+priv const MAX_CHARS: i32 = 2_000_000
+priv const MAX_OBJECTS: u64 = 1_000_000
+/// Docling does not use the rules of a page with more than 5000 of them.
+priv const MAX_RULES: u64 = 20_000
+priv const MAX_FORM_DEPTH: u32 = 12
+/// Points of clip paths. Each object has its own copy of them, so a small file can have very many.
+priv const MAX_CLIP_POINTS: u64 = 5_000_000
+
+/// PDFium gives positions in the page's own space: before its rotation, with the origin at the bottom left. The visible
+/// box can start anywhere.
+@derive(Copy)
+priv struct Frame {
+    rotation: i32
+    width: f32
+    height: f32
+    x: f32
+    y: f32
+}
+
+priv fn Frame.place(f: Frame, l: f32, b: f32, r: f32, t: f32) -> Rect {
+    let x0 = std.f32.min(l, r) - f.x
+    let x1 = std.f32.max(l, r) - f.x
+    let y0 = std.f32.min(b, t) - f.y
+    let y1 = std.f32.max(b, t) - f.y
+    match f.rotation {
+        1 => Rect { l: y0, t: x0, r: y1, b: x1 },
+        2 => Rect { l: f.width - x1, t: y0, r: f.width - x0, b: y1 },
+        3 => Rect { l: f.width - y1, t: f.height - x1, r: f.width - y0, b: f.height - x0 },
+        _ => Rect { l: x0, t: f.height - y1, r: x1, b: f.height - y0 },
+    }
+}
+
+/// `[a b c d e f]` maps x, y to a*x + c*y + e, b*x + d*y + f.
+priv const IDENTITY: [f32; 6] = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]
+
+priv fn multiply(m: [f32; 6], n: [f32; 6]) -> [f32; 6] {
+    [m[0] * n[0] + m[1] * n[2], m[0] * n[1] + m[1] * n[3], m[2] * n[0] + m[3] * n[2], m[2] * n[1] + m[3] * n[3],
+        m[4] * n[0] + m[5] * n[2] + n[4], m[4] * n[1] + m[5] * n[3] + n[5]]
+}
+
+priv fn apply(m: [f32; 6], x: f32, y: f32) -> (f32, f32) { (m[0] * x + m[2] * y + m[4], m[1] * x + m[3] * y + m[5]) }
+
+/// The number of the page's font with this handle.
+priv fn font_of(c: Calls, object: u64, mut fonts: Fonts) -> u32 needs { Native } {
+    let font = Native.handle(c.text_font, object)
+    for i in 0..fonts.handles.len() { if fonts.handles[i] == font { return i.to_u32() } }
+    let name = ""
+    let flags: i32 = 0
+    let weight: i32 = 0
+    if font != 0 {
+        let buffer: [u8; 256] = [0; 256]
+        let n = std.num.min(Native.text(c.font_name, font, mut buffer, 256), 256)
+        if n > 1 { name = std.text.from_utf8_lossy(buffer[0..n - 1]) }
+        flags = Native.int(c.font_flags, font)
+        weight = Native.int(c.font_weight, font)
+    }
+    let lower = std.text.ascii_lower_str(name)
+    // Bits of the font descriptor: 1 fixed pitch, 7 italic, 19 bold.
+    let bold = (flags & 0x40000) != 0 || weight >= 600
+    // `cmbx` and `sfbx` are the bold fonts of TeX, `medi` that of Nimbus Roman.
+    for part in ["bold", "black", "heavy", "demi", "cmbx", "sfbx", "-medi"] { if lower.contains(part) { bold = true } }
+    let italic = (flags & 0x40) != 0 || lower.contains("italic") || lower.contains("oblique")
+    fonts.heights.push(fonts.described.get_cloned(name) ?? standard_heights(name))
+    fonts.known.push(Font { name, bold, italic, fixed: (flags & 1) != 0 })
+    fonts.handles.push(font)
+    (fonts.handles.len() - 1).to_u32()
+}
+
+/// The code point to use for one from PDFium. It gives a hyphen at the end of a line as U+0002 or U+FFFE. A control
+/// character is a glyph that the file gives no meaning. Dashes and quotes become plain ones, as docling-parse does it.
+priv fn plain_code(code: u32) -> u32 {
+    match code {
+        2 | 0xFFFE | 0x2013 | 0x2014 | 0x2212 => '-',
+        9 => ' ',
+        0x2018 | 0x2019 => '\'',
+        0x201C | 0x201D => '"',
+        _ => if code < 0x20 || (code >= 0xD800 && code < 0xE000) || code > 0x10FFFF { 0xFFFD } else { code },
+    }
+}
+
+/// The fonts of a page while its text is read.
+priv struct Fonts {
+    /// What the file says about its fonts, by their names.
+    described: view std.BTreeMap<str, Heights>
+    known: Vec<Font>
+    handles: Vec<u64>
+    heights: Vec<Heights>
+    /// Widths of characters at size 1, by the number of the font and the code point. PDFium searches for them.
+    widths: std.BTreeMap<u64, f32>
+}
+
+priv fn Fonts.width(mut fonts: Fonts, c: Calls, font: u32, code: u32) -> f32 needs { Native } {
+    let key = (font.to_u64() << 32) | code.to_u64()
+    if fonts.widths.get_cloned(key) is .Some(known) { return known }
+    let width: [f32; 1] = [0.0]
+    let handle = fonts.handles[font.to_u64()]
+    if handle == 0 || Native.width_of(c.font_width, handle, code, 1.0, mut width) == 0 { width[0] = -1.0 }
+    fonts.widths.insert(key, width[0])
+    width[0]
+}
+
+/// A character as PDFium gives it.
+@derive(Copy)
+priv struct Char {
+    code: u32
+    font: u32
+    /// The size of the font up and along the baseline.
+    size: f32
+    wide: f32
+    turn: u8
+    flipped: bool
+}
+
+/// The box of a character, and where its baseline is.
+@derive(Copy)
+priv struct Place {
+    /// As long as the character moves the next one.
+    long: Rect
+    /// As long as PDFium says. That is longer if ink sticks out of it, like the hook of an `f`.
+    whole: Rect
+    base: f32
+}
+
+/// Give the box from PDFium the height by the font, and the length from the origin of the character to that of the next
+/// one.
+priv fn place_of(c: Calls, text: u64, i: i32, f: Frame, ch: Char, rect: Rect, mut fonts: Fonts) -> Place needs { Native } {
+    let x: [f64; 1] = [0.0]
+    let y: [f64; 1] = [0.0]
+    let whole = extent(rect, ch.turn)
+    let given = Place { long: rect, whole: rect, base: whole.low }
+    if Native.place_at(c.char_origin, text, i, mut x, mut y) == 0 { return given }
+    let origin = extent(f.place(x[0].to_f32(), y[0].to_f32(), x[0].to_f32(), y[0].to_f32()), ch.turn)
+    let start = origin.start
+    // Upright letters below each other have their origin elsewhere.
+    if !(start > whole.start - 0.01 && start < whole.end + 0.01) { return given }
+    let end = std.f32.max(start, whole.end)
+    let l: [f64; 1] = [0.0]
+    let r: [f64; 1] = [0.0]
+    let b: [f64; 1] = [0.0]
+    let t: [f64; 1] = [0.0]
+    let ink = Extent { start, end: start, high: origin.low, low: origin.low }
+    if Native.sides_at(c.char_ink, text, i, mut l, mut r, mut b, mut t) != 0 {
+        ink = extent(f.place(l[0].to_f32(), b[0].to_f32(), r[0].to_f32(), t[0].to_f32()), ch.turn)
+    }
+    if (ink.end - end).abs() < 0.01 {
+        let known = fonts.width(c, ch.font, ch.code) * ch.wide
+        let kind = docling.unicode.direction(ch.code)
+        // It goes by the code point. That can lead to another shape of the letter, always so in Arabic.
+        let over = end - start - known
+        let right = if kind == docling.unicode.BIDI_MARK { known == 0.0 }
+            else { kind != docling.unicode.BIDI_RIGHT && known > 0.0 && over < 0.3 * ch.wide }
+        if right && over > 0.0 { end = start + known }
+    }
+    let (high, low) = match fonts.heights[ch.font.to_u64()] {
+        .Font(up, down) => if ch.flipped { (origin.low - down * ch.size, origin.low + up * ch.size) } else { (origin.low - up * ch.size, origin.low + down * ch.size) },
+        .Shape => (ink.high, ink.low),
+        .Unknown => (whole.high, whole.low),
+    }
+    Place { long: Extent { start, end, high, low }.rect(ch.turn), whole: Extent { high, low, ..whole }.rect(ch.turn), base: origin.low }
+}
+
+/// The characters of a page in the order of the file, with their text in `pool`. `texts` is the order of its text objects.
+priv fn read_glyphs(c: Calls, text: u64, f: Frame, texts: Map<u64, u32>, mut pool: std.bytes.Bytes, mut fonts: Fonts) -> Vec<Glyph> needs { Native } {
+    let glyphs: Vec<Glyph> = []
+    // The box of the last one from PDFium.
+    let whole = Rect { l: 0.0, t: 0.0, r: 0.0, b: 0.0 }
+    // Where the object of each one is in the file.
+    let places: Vec<u32> = []
+    let object: u64 = 0
+    let place: u32 = 0
+    let font: u32 = 0
+    let hidden = false
+    let math = false
+    let high: u32 = 0
+    let leftward = false
+    // Letters that belong in front of the text of the last glyph, the last one first.
+    let ahead: Vec<u32> = []
+    for i in 0..std.num.min(Native.int(c.char_count, text), MAX_CHARS) {
+        // Spaces and line breaks that PDFium adds.
+        if Native.int_at(c.char_generated, text, i) == 1 { continue }
+        let code = Native.int_at(c.char_code, text, i).to_u32()
+        if code >= 0xD800 && code < 0xDC00 && high == 0 { high = code; continue }
+        if high != 0 && code >= 0xDC00 && code < 0xE000 { code = 0x10000 + ((high - 0xD800) << 10) + (code - 0xDC00) }
+        high = 0
+        if code == 10 || code == 13 { continue }
+        let box: [f32; 4] = [0.0; 4]
+        if Native.floats_at(c.char_box, text, i, mut box) == 0 { continue }
+        let rect = f.place(box[0], box[3], box[2], box[1])
+        // Text far outside the page cannot be seen.
+        if !(rect.is_possible() && rect.r > rect.l && rect.b > rect.t && rect.r > 0.0 && rect.b > 0.0 && rect.l < f.width && rect.t < f.height) { continue }
+        let at = Native.handle_at(c.char_object, text, i)
+        if at != object || glyphs.len() == 0 {
+            object = at
+            place = texts.get_cloned(at) ?? place
+            font = font_of(c, at, mut fonts)
+            let mode = if at == 0 { 0 } else { Native.int(c.text_mode, at) }
+            hidden = mode == 3 || mode == 7
+            math = is_math_font(fonts.known[font.to_u64()].name)
+        }
+        let raw = Native.double_at(c.char_size, text, i).to_f32()
+        let size = raw.abs()
+        let angle = Native.float_at(c.char_angle, text, i)
+        // Clockwise, in radians. PDFium leaves the sign of the font size out of the angle.
+        let turns = (if angle.is_finite() { angle / std.f32.HALF_PI } else { 0.0 }) + if raw < 0.0 { 2.0 } else { 0.0 }
+        // Many files have the font size 1 and scale the text with its matrix.
+        let m = IDENTITY
+        let _ = Native.floats_at(c.char_matrix, text, i, mut m)
+        let up = size * (m[2] * m[2] + m[3] * m[3]).sqrt()
+        let ch = Char {
+            code, font
+            size: if up < FAR { up } else { 0.0 }
+            wide: size * (m[0] * m[0] + m[1] * m[1]).sqrt()
+            turn: ((8 - turns.round().to_i64() - f.rotation.to_i64()) % 4).to_u8()
+            flipped: m[0] * m[3] - m[1] * m[2] < 0.0
+        }
+        let straight = (turns - turns.round()).abs() < 0.05
+        let spot = if straight { place_of(c, text, i, f, ch, rect, mut fonts) } else { Place { long: rect, whole: rect, base: extent(rect, ch.turn).low } }
+        if !(spot.long.is_possible() && spot.whole.is_possible() && spot.base.abs() < FAR) { continue }
+        code = plain_code(code)
+        let kind = docling.unicode.direction(code)
+        let right = kind == docling.unicode.BIDI_RIGHT
+        leftward = leftward || right
+        // The letters of a ligature come one by one, all with its box. Those of a script that runs to the left come in the
+        // order on the page, which is the wrong one.
+        let n = glyphs.len()
+        if n > 0 && same_box(whole, rect) {
+            if right { ahead.push(code) } else { let _ = pool.push_scalar(code) }
+            glyphs[n - 1].rect = spot.whole
+            glyphs[n - 1].to = pool.len().to_u32()
+            glyphs[n - 1].count += 1
+            continue
+        }
+        put_ahead(mut pool, mut glyphs, mut ahead)
+        let from = pool.len().to_u32()
+        let _ = pool.push_scalar(code)
+        whole = rect
+        places.push(place)
+        glyphs.push(Glyph {
+            from, to: pool.len().to_u32(), count: 1, rect: spot.long, font, hidden, turn: ch.turn, size: ch.size, right, base: spot.base
+            neutral: kind == docling.unicode.BIDI_NEUTRAL
+            space: docling.text.is_space(code)
+            cjk: is_east_asian(code)
+            math: math || is_math_sign(code)
+        })
+    }
+    put_ahead(mut pool, mut glyphs, mut ahead)
+    // PDFium sorts the texts of a line by their position, and brings those that run to the left into reading order.
+    if leftward { return glyphs }
+    let order: Vec<u64> = []
+    for i in 0..glyphs.len() { order.push(i) }
+    order.sort_by_key { i => places[i] }
+    order.map { i => glyphs[i] }
+}
+
+/// Put letters in front of the text of the last glyph, which ends the pool.
+priv fn put_ahead(mut pool: std.bytes.Bytes, mut glyphs: Vec<Glyph>, mut ahead: Vec<u32>) {
+    if ahead.is_empty() { return }
+    let last = glyphs.len() - 1
+    let start = glyphs[last].from.to_u64()
+    let text = pool.view_range(start, pool.len()).to_vec()
+    pool.truncate(start)
+    for i in 0..ahead.len() { let _ = pool.push_scalar(ahead[ahead.len() - 1 - i]) }
+    pool.push_bytes(text)
+    glyphs[last].to = pool.len().to_u32()
+    ahead.clear()
+}
+
+/// Whether a font is made for formulas. The first ones are from TeX.
+priv fn is_math_font(name: str) -> bool {
+    let lower = std.text.ascii_lower_str(name)
+    for part in ["cmmi", "cmsy", "cmex", "cmr", "cmbx", "msam", "msbm", "math", "symbol", "mtextra"] {
+        if lower.contains(part) { return true }
+    }
+    false
+}
+
+/// Sums, roots, relations and the pieces of large brackets.
+priv fn is_math_sign(code: u32) -> bool {
+    match code {
+        0x2208 | 0x2209 | 0x220F | 0x2211 | 0x221A | 0x221E | 0x2229 | 0x222A | 0x222B | 0x2260 | 0x2264 | 0x2265 => true,
+        0x2282 | 0x2283 | 0x2286 | 0x2287 | 0x22A5 => true,
+        _ => code >= 0x239B && code <= 0x23A6,
+    }
+}
+
+priv fn is_east_asian(code: u32) -> bool {
+    code >= 0x2E80 && ((code <= 0x9FFF) || (code >= 0xAC00 && code <= 0xD7AF) || (code >= 0xF900 && code <= 0xFAFF)
+        || (code >= 0xFF00 && code <= 0xFFEF) || (code >= 0x20000 && code <= 0x2FFFF))
+}
+
+priv fn same_box(a: Rect, b: Rect) -> bool { a.l == b.l && a.r == b.r && a.t == b.t && a.b == b.b }
+
+/// Bitmaps, straight lines and drawings, collected over the objects of a page.
+priv struct Drawings {
+    /// The number of each text object, in the order of the file.
+    texts: Map<u64, u32>
+    bitmaps: Vec<Rect>
+    rules: Vec<Rect>
+    shapes: Vec<Rect>
+    /// How long all lines and edges are together, in points.
+    drawn: f32
+    /// Objects and points of clip paths that may still be read.
+    left: u64
+    clip_points: u64
+}
+
+priv fn read_objects(c: Calls, page: u64, f: Frame) -> Drawings needs { Native } {
+    let d = Drawings { texts: Map.new(), bitmaps: [], rules: [], shapes: [], drawn: 0.0, left: MAX_OBJECTS, clip_points: MAX_CLIP_POINTS }
+    for i in 0..Native.int(c.object_count, page) {
+        if d.left == 0 { break }
+        read_object(c, Native.handle_at(c.object, page, i), IDENTITY, f, EVERYWHERE, mut d, 0)
+    }
+    d
+}
+
+priv fn matrix_of(c: Calls, object: u64) -> [f32; 6] needs { Native } {
+    let m = IDENTITY
+    if Native.floats(c.object_matrix, object, mut m) == 0 { return IDENTITY }
+    m
+}
+
+priv const EVERYWHERE: Rect = Rect { l: -FAR, t: -FAR, r: FAR, b: FAR }
+priv const CLIPPED: Rect = Rect { l: -FAR, t: -FAR, r: -FAR, b: -FAR }
+
+/// The part of `outer` that the clip paths of an object leave, as a box. `None` if nothing is left.
+priv fn clip_box(c: Calls, object: u64, m: [f32; 6], f: Frame, outer: Rect, mut d: Drawings) -> Option<Rect> needs { Native } {
+    let left = outer
+    let clip = Native.handle(c.clip, object)
+    if clip == 0 { return .Some(left) }
+    for i in 0..Native.int(c.clip_paths, clip) {
+        let box: Option<Rect> = .None
+        for k in 0..Native.int_at(c.clip_count, clip, i) {
+            if d.clip_points == 0 { return .Some(left) }
+            d.clip_points -= 1
+            let segment = Native.clip_segment(c.clip_segment, clip, i, k)
+            let px: [f32; 1] = [0.0]
+            let py: [f32; 1] = [0.0]
+            if segment == 0 || Native.point(c.segment_point, segment, mut px, mut py) == 0 { continue }
+            let (x, y) = apply(m, px[0], py[0])
+            let dot = f.place(x, y, x, y)
+            box = .Some(if box is .Some(all) { all.union(dot) } else { dot })
+        }
+        if box is .Some(all) {
+            if !left.shares_area(all) { return .None }
+            left = left.common(all)
+        }
+    }
+    .Some(left)
+}
+
+/// Read one object, and the objects inside it if it is a form. `m` maps its positions to the page, and nothing outside of
+/// `outer` can be seen.
+priv fn read_object(c: Calls, object: u64, m: [f32; 6], f: Frame, outer: Rect, mut d: Drawings, depth: u32) needs { Native } {
+    if object == 0 || d.left == 0 { return }
+    d.left -= 1
+    match Native.int(c.object_kind, object) {
+        1 => d.texts.insert(object, d.texts.len().to_u32()),
+        2 => {
+            let clip = clip_box(c, object, m, f, outer, mut d) ?? return
+            read_path(c, object, multiply(matrix_of(c, object), m), f, clip, mut d)
+        }
+        3 => {
+            let l: [f32; 1] = [0.0]
+            let b: [f32; 1] = [0.0]
+            let r: [f32; 1] = [0.0]
+            let t: [f32; 1] = [0.0]
+            if Native.bounds(c.object_bounds, object, mut l, mut b, mut r, mut t) == 0 { return }
+            let (x0, y0) = apply(m, l[0], b[0])
+            let (x1, y1) = apply(m, r[0], t[0])
+            let rect = f.place(x0, y0, x1, y1)
+            let clip = clip_box(c, object, m, f, outer, mut d) ?? return
+            if rect.is_possible() && rect.r > rect.l && rect.b > rect.t && rect.shares_area(clip) { d.bitmaps.push(rect.common(clip)) }
+        },
+        5 => {
+            if depth >= MAX_FORM_DEPTH { return }
+            let inner = multiply(matrix_of(c, object), m)
+            // The order of its texts counts even if nothing of it can be seen.
+            let clip = clip_box(c, object, m, f, outer, mut d) ?? CLIPPED
+            for i in 0..Native.int(c.form_count, object) {
+                if d.left == 0 { return }
+                read_object(c, Native.part_at(c.form_object, object, i.to_u64()), inner, f, clip, mut d, depth + 1)
+            }
+        },
+        _ => {},
+    }
+}
+
+/// How far the ends of a straight line may differ across it.
+priv const STRAIGHT: f32 = 0.001
+
+/// Whether an object has a color that can be seen. PDFium gives none for patterns.
+priv fn shows(call: u64, object: u64) -> bool needs { Native } {
+    let red: [u32; 1] = [0]
+    let green: [u32; 1] = [0]
+    let blue: [u32; 1] = [0]
+    let alpha: [u32; 1] = [255]
+    Native.color(call, object, mut red, mut green, mut blue, mut alpha) == 0 || alpha[0] > 0
+}
+
+priv fn read_path(c: Calls, path: u64, m: [f32; 6], f: Frame, clip: Rect, mut d: Drawings) needs { Native } {
+    let fill: [i32; 1] = [0]
+    let stroke: [i32; 1] = [0]
+    if Native.paint(c.path_paint, path, mut fill, mut stroke) == 0 || (fill[0] == 0 && stroke[0] == 0) { return }
+    let box: Option<Rect> = .None
+    // None is a place far away from the page.
+    let start: Option<(f32, f32)> = .None
+    let last: Option<(f32, f32)> = .None
+    for i in 0..Native.int(c.path_count, path) {
+        if d.left == 0 { return }
+        d.left -= 1
+        let segment = Native.handle_at(c.path_segment, path, i)
+        let px: [f32; 1] = [0.0]
+        let py: [f32; 1] = [0.0]
+        if segment == 0 || Native.point(c.segment_point, segment, mut px, mut py) == 0 { continue }
+        let (x, y) = apply(m, px[0], py[0])
+        let dot = f.place(x, y, x, y)
+        let here: Option<(f32, f32)> = if dot.is_possible() { .Some((x, y)) } else { .None }
+        if here.is_some() { box = .Some(if box is .Some(all) { all.union(dot) } else { dot }) }
+        // 0 is a line, 1 a curve, 2 a move.
+        let kind = Native.int(c.segment_kind, segment)
+        if kind == 2 { start = here }
+        else if last is .Some(from) && here is .Some(to) { d.drawn += std.f32.min((to.0 - from.0).abs(), f.width) + std.f32.min((to.1 - from.1).abs(), f.height) }
+        if kind == 0 && stroke[0] != 0 { add_rule(mut d, f, last, here) }
+        last = here
+        if Native.int(c.segment_close, segment) != 0 {
+            if stroke[0] != 0 { add_rule(mut d, f, last, start) }
+            last = start
+        }
+    }
+    let all = box ?? return
+    if d.shapes.len() >= MAX_RULES || !((fill[0] != 0 && shows(c.fill_color, path)) || (stroke[0] != 0 && shows(c.line_color, path))) { return }
+    let width: [f32; 1] = [0.0]
+    let half = if stroke[0] != 0 && Native.floats(c.line_width, path, mut width) != 0 {
+        width[0] * (m[0] * m[3] - m[1] * m[2]).abs().sqrt() / 2.0
+    } else { 0.0 }
+    let shape = Rect { l: all.l - half, t: all.t - half, r: all.r + half, b: all.b + half }
+    if half >= 0.0 && shape.is_possible() && shape.shares_area(clip) { d.shapes.push(shape.common(clip)) }
+}
+
+/// One box around each group of drawings whose boxes touch.
+fn connected(boxes: [Rect]) -> Vec<Rect> {
+    let order: Vec<u64> = []
+    let group: Vec<u64> = []
+    for i in 0..boxes.len() { order.push(i); group.push(i) }
+    order.sort_by { a, b => compare(boxes[a].l, boxes[b].l) }
+    // Boxes to the left that can still reach the next one.
+    let open: Vec<u64> = []
+    for i in order {
+        open.retain { k => boxes[k].r >= boxes[i].l }
+        for k in open {
+            if !boxes[k].touches(boxes[i]) { continue }
+            let x = root(mut group, i)
+            let y = root(mut group, k)
+            if x < y { group[y] = x } else { group[x] = y }
+        }
+        open.push(i)
+    }
+    let all = boxes.to_vec()
+    for i in 0..boxes.len() {
+        let first = root(mut group, i)
+        all[first] = all[first].union(boxes[i])
+    }
+    let result: Vec<Rect> = []
+    for i in 0..boxes.len() { if group[i] == i { result.push(all[i]) } }
+    result
+}
+
+priv fn add_rule(mut d: Drawings, f: Frame, from: Option<(f32, f32)>, to: Option<(f32, f32)>) {
+    let (a, b) = (from ?? return, to ?? return)
+    let r = f.place(a.0, a.1, b.0, b.1)
+    let flat = r.b - r.t <= STRAIGHT
+    let upright = r.r - r.l <= STRAIGHT
+    if flat != upright && d.rules.len() < MAX_RULES { d.rules.push(r) }
+}
+
+priv fn read_links(c: Calls, document: u64, page: u64, f: Frame) -> Vec<Link> needs { Native } {
+    let links: Vec<Link> = []
+    let at: [i32; 1] = [0]
+    let link: [u64; 1] = [0]
+    while links.len() < 10_000 && Native.next_link(c.next_link, page, mut at, mut link) != 0 {
+        let box: [f32; 4] = [0.0; 4]
+        if link[0] == 0 || Native.floats(c.link_box, link[0], mut box) == 0 { continue }
+        let action = Native.handle(c.link_action, link[0])
+        if action == 0 { continue }
+        let rect = f.place(box[0], box[3], box[2], box[1])
+        if !rect.is_possible() { continue }
+        let uri: [u8; 4096] = [0; 4096]
+        let n = Native.uri(c.action_uri, document, action, mut uri, 4096)
+        if n < 2 || n > 4096 { continue }
+        links.push(Link { rect, uri: std.text.from_utf8_lossy(uri[0..n - 1]) })
+    }
+    links
+}
+
+/// Whether numbers from a file can be the sides of a page.
+fn is_page_size(width: f32, height: f32) -> bool { width > 0.0 && height > 0.0 && width < 1e6 && height < 1e6 }
+
+/// The length of the lines and edges of a page, in points, that PDFium draws at twice the size in about two seconds. No
+/// page of Docling's test files has a tenth of it.
+priv const MAX_DRAWN: f32 = 20_000_000.0
+
+/// Read a page, and add its number to `slow` if PDFium takes long to draw it.
+priv fn read_page(c: Calls, document: u64, no: u32, described: std.BTreeMap<str, Heights>, mut slow: Vec<u32>) -> Option<Page> needs { Native } {
+    let page = Native.handle_at(c.load_page, document, no.to_i32() - 1)
+    if page == 0 { return .None }
+    defer Native.drop(c.close_page, page)
+    let box: [f32; 4] = [0.0; 4]
+    let _ = Native.floats(c.page_box, page, mut box)
+    let f = Frame {
+        rotation: Native.int(c.page_rotation, page)
+        width: Native.float(c.page_width, page)
+        height: Native.float(c.page_height, page)
+        x: std.f32.min(box[0], box[2])
+        y: std.f32.min(box[1], box[3])
+    }
+    if !is_page_size(f.width, f.height) { return .None }
+    let d = read_objects(c, page, f)
+    if d.drawn > MAX_DRAWN { slow.push(no) }
+    let pool = std.bytes.Bytes.new()
+    let fonts = Fonts { described, known: [], handles: [], heights: [], widths: std.BTreeMap.new() }
+    let glyphs: Vec<Glyph> = []
+    let text = Native.handle(c.load_text, page)
+    if text != 0 {
+        glyphs = read_glyphs(c, text, f, d.texts, mut pool, mut fonts)
+        Native.drop(c.close_text, text)
+    }
+    let t = page_text(pool, mut glyphs)
+    .Some(Page {
+        no, width: f.width, height: f.height, lines: t.lines, styles: t.styles, words: t.words, fonts: fonts.known
+        bitmaps: d.bitmaps, rules: d.rules, shapes: connected(d.shapes), links: read_links(c, document, page, f)
+    })
+}

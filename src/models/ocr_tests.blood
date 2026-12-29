@@ -1,0 +1,321 @@
+namespace docling.models
+
+/// What RapidOCR, OpenCV, Docling and python-bidi make of made-up input. `tools/gen_ocr.py` writes it.
+@derive(std.Json)
+priv struct Steps {
+    maps: Vec<Map>
+    quads: Vec<Outline>
+    orders: Vec<Order>
+    crops: Vec<Crop>
+    resizes: Vec<Crop>
+    sizes: Vec<Sizes>
+    lines: Vec<Letters>
+    arabic: Vec<Vec<str>>
+    /// A script, and codes for it.
+    languages: Vec<Vec<str>>
+}
+
+/// A map of probabilities, made of rectangles and ellipses that repeat in a grid, and the boxes of the lines in it.
+@derive(std.Json)
+priv struct Map {
+    size: Vec<u64>
+    picture: Vec<u64>
+    grid: Vec<u64>
+    areas: Vec<Vec<f64>>
+    count: u64
+    /// The first ones.
+    boxes: Vec<Vec<i64>>
+}
+
+/// The corners of a box, the mean of a picture inside of it, and the points of its outline after it grew.
+@derive(std.Json)
+priv struct Outline { corners: Vec<f64>, mean: f64, grown: Vec<i64> }
+
+@derive(std.Json)
+priv struct Order { places: Vec<Vec<i64>>, sorted: Vec<Vec<i64>> }
+
+@derive(std.Json)
+priv struct Crop {
+    corners: Vec<f64> = []
+    size: Vec<u64>
+    values: Vec<u8>
+}
+
+@derive(std.Json)
+priv struct Sizes { size: Vec<u64>, steps: Vec<u64> }
+
+@derive(std.Json)
+priv struct Letters { places: Vec<u64>, scores: Vec<f64>, text: str, score: f64 }
+
+priv fn steps_of_python() -> Steps needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad } { std.json.decode_bytes<Steps>(std.sys.Fs.read("tests/models/ocr.json")?)? }
+
+priv fn probabilities(m: Map) -> Vec<f32> {
+    let (width, height) = (m.size[0], m.size[1])
+    let out = Vec.filled(width * height, 0.0f32)
+    for j in 0..m.grid[1] {
+        for i in 0..m.grid[0] {
+            for a in m.areas {
+                for y in 0..height {
+                    for x in 0..width {
+                        let (dx, dy) = (x.to_f64() - a[1] - (i * m.grid[2]).to_f64(), y.to_f64() - a[2] - (j * m.grid[3]).to_f64())
+                        let (u, v) = (dx * a[5] + dy * a[6], dy * a[5] - dx * a[6])
+                        let inside = if a[0] == 1.0 { u * u / (a[3] * a[3]) + v * v / (a[4] * a[4]) <= 1.0 } else { u.abs() <= a[3] && v.abs() <= a[4] }
+                        if inside { out[y * width + x] = a[7].to_f32() }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn corners_of(v: [f64]) -> [Corner; 4] {
+    let p: Vec<f32> = v.to_vec().map { x => x.to_f32() }
+    [Corner { x: p[0], y: p[1] }, Corner { x: p[2], y: p[3] }, Corner { x: p[4], y: p[5] }, Corner { x: p[6], y: p[7] }]
+}
+
+/// A picture without two equal neighbors.
+priv fn pattern(width: u64, height: u64) -> Picture {
+    let rgb: Vec<u8> = []
+    for y in 0..height { for x in 0..width { for c in 0..3 { rgb.push(((x * x * 3 + x * y * 7 + y * 11 + c * 85) % 256).to_u8()) } } }
+    Picture { width, height, rgb }
+}
+
+test "maps of probabilities give the boxes of RapidOCR" {
+    provide { std.sys.Host } {
+        let wrong: Vec<u64> = []
+        let maps = steps_of_python()?.maps
+        for n in 0..maps.len() {
+            let m = maps[n]
+            let boxes = find_boxes(probabilities(m), m.size[0], m.size[1], m.picture[0], m.picture[1])
+            let same = boxes.len() == m.count
+            for i in 0..if same { m.boxes.len() } else { 0 } {
+                let ours: Vec<i64> = []
+                for c in boxes[i].corners { ours.push(c.x.to_i64()); ours.push(c.y.to_i64()) }
+                if ours != m.boxes[i] { same = false }
+            }
+            if !same { wrong.push(n) }
+        }
+        assert wrong == []
+    }
+}
+
+test "boxes grow as by Clipper and have the mean of OpenCV" {
+    provide { std.sys.Host } {
+        let red: Vec<f32> = []
+        let picture = pattern(60, 30)
+        for i in 0..60 * 30 { red.push(picture.rgb[i * 3].to_f32() / 256.0) }
+        for q in steps_of_python()?.quads {
+            let c = corners_of(q.corners)
+            assert (mean_inside(red, 60, 30, c) - q.mean).abs() < 0.000001
+            let ours: Vec<i64> = []
+            for p in grow(c, margin(c)) { ours.push(p.x); ours.push(p.y) }
+            assert ours == q.grown
+        }
+    }
+}
+
+test "boxes come line by line" {
+    provide { std.sys.Host } {
+        for o in steps_of_python()?.orders {
+            let corners = o.places.clone().map { p => Corner { x: p[0].to_f32(), y: p[1].to_f32() } }
+            let ours: Vec<Vec<i64>> = []
+            for i in in_reading_order(corners) { ours.push(o.places[i].clone()) }
+            assert ours == o.sorted
+        }
+    }
+}
+
+test "pictures get the sizes that RapidOCR gives them" {
+    provide { std.sys.Host } {
+        for s in steps_of_python()?.sizes {
+            let (width, height) = (s.size[0], s.size[1])
+            let ours: Vec<u64> = []
+            let pixels = detection_pixels(width, height)
+            if pixels > 0 {
+                let inner = within_bounds(Vec.filled(width * height * 3, 0u8), width, height)
+                let lines = padding(inner.width, inner.height)
+                let seen = for_detection(padded(inner, 0, lines))
+                ours = [inner.width, inner.height, lines, seen.width, seen.height]
+                assert seen.width * seen.height == pixels
+            }
+            assert "${s.size}: $ours" == "${s.size}: ${s.steps}"
+        }
+    }
+}
+
+test "pictures up to 8 times as long as wide go through in one piece" {
+    for side in 1..2000u64 {
+        for (width, height) in [(side, side * 8), (side * 8, side), (side, side)] {
+            let pixels = detection_pixels(width, height)
+            assert is_whole(width, height) && pixels > 0 && pixels <= MAX_DETECTION
+        }
+    }
+    // This one would be too large for the model, the next would vanish, and the text of the others would be too small.
+    for (width, height) in [(100u64, 2500u64), (3000, 20), (20_000, 400), (400, 20_000)] { assert !is_whole(width, height) }
+    assert is_whole(3000, 200)
+}
+
+test "a strip is cut where it is empty" {
+    // Bars of 40 pixels with 30 empty ones between them.
+    let (width, height) = (20u64, 9000u64)
+    let tall: Vec<u8> = []
+    let wide: Vec<u8> = Vec.filled(width * height * 3, 0u8)
+    for y in 0..height {
+        for x in 0..width {
+            let ink: u8 = if y % 70 < 40 && x % 3 == 0 { 0 } else { 255 }
+            for c in 0..3 {
+                tall.push(ink)
+                wide[(x * height + y) * 3 + c] = ink
+            }
+        }
+    }
+    let parts = parts_of(tall, width, height)
+    assert parts == parts_of(wide, height, width)
+    let end: u64 = 0
+    for (from, to) in parts {
+        assert from == end && to - from <= 2000 && to - from >= 250
+        assert to == height || (to % 70 >= 48 && to % 70 <= 62)
+        end = to
+    }
+    assert end == height
+    let (from, to) = parts[1]
+    let (a, left, _) = cut_part(tall, width, height, from, to)
+    let (b, _, top) = cut_part(wide, height, width, from, to)
+    assert a.width == 400 && left == 190 && b.height == 400 && top == 190 && a.height == to - from && b.width == to - from
+    for y in 0..to - from { for x in 0..width { assert a.rgb[(y * 400 + left + x) * 3] == b.rgb[((top + x) * b.width + y) * 3] && a.rgb[(y * 400 + left + x) * 3] == tall[((from + y) * width + x) * 3] } }
+}
+
+test "lines are cut out as by OpenCV" {
+    provide { std.sys.Host } {
+        let picture = pattern(60, 30)
+        for c in steps_of_python()?.crops {
+            let crop = cut_out(picture, Quad { corners: corners_of(c.corners) })
+            assert crop.width == c.size[0] && crop.height == c.size[1]
+            let (off, most) = (0u64, 0i64)
+            for i in 0..c.values.len() {
+                let far = (crop.rgb[i].to_i64() - c.values[i].to_i64()).abs()
+                if far > 0 { off += 1 }
+                most = std.num.max(most, far)
+            }
+            // Some processors multiply and add in one step.
+            assert most <= 1 && off <= c.values.len() / 100
+        }
+    }
+}
+
+test "pictures change their size as by OpenCV" {
+    provide { std.sys.Host } {
+        for r in steps_of_python()?.resizes {
+            let p = pattern(r.size[0], r.size[1])
+            assert resize_linear(p.rgb, p.width, p.height, r.size[2], r.size[3]) == r.values
+        }
+    }
+}
+
+test "lines get the widths of the six in RapidOCR that belong together" {
+    // From its `ch_ppocr_rec/main.py`.
+    let sizes = [(100u64, 20u64), (900, 30), (48, 48), (301, 17), (640, 48), (2000, 40), (333, 31), (50, 60), (1000, 48), (77, 11), (1200, 47), (410, 23), (5, 48), (1999, 39)]
+    let crops: Vec<Picture> = []
+    for (width, height) in sizes { crops.push(Picture { width, height, rgb: [] }) }
+    assert widths(crops) == [515, 1440, 515, 1440, 1440, 2460, 515, 515, 1440, 515, 1440, 1440, 515, 2460]
+    assert widths([Picture { width: 9, height: 9, rgb: [] }]) == [320] && widths([]).is_empty()
+}
+
+test "the first of the largest numbers wins" {
+    for count in 1..40u64 {
+        for at in 0..count {
+            let row: Vec<f32> = Vec.filled(count, -2.0f32)
+            for k in at..count { row[k] = if (k - at) % 3 == 0 { -0.5 } else { -1.5 } }
+            assert largest(row) == (at, -0.5)
+        }
+    }
+}
+
+test "scores for letters give the text of RapidOCR" {
+    provide { std.sys.Host } {
+        for l in steps_of_python()?.lines {
+            let places: Vec<(u64, f32)> = []
+            for i in 0..l.places.len() { places.push((l.places[i], l.scores[i].to_f32())) }
+            let (text, score) = spell(["a", "b", "ä", "字", ".", " "], places)
+            assert text == l.text
+            assert (score - l.score).abs() < 0.000001
+        }
+    }
+}
+
+test "lines of Arabic come in the reading order of python-bidi" {
+    provide { std.sys.Host } {
+        for a in steps_of_python()?.arabic { assert reading_order(a[0]) == a[1] }
+    }
+}
+
+test "a language has the model that Docling gives it" {
+    provide { std.sys.Host } {
+        let wrong: Vec<str> = []
+        for l in steps_of_python()?.languages {
+            for tag in l[1].split(" ") {
+                for t in [tag.clone(), "iso:$tag"] {
+                    // Without a prefix, `ka` is the name of a script.
+                    if named(t).is_some() { continue }
+                    let ours = (try script_for(t)).ok()
+                    let name = match ours { .Some(s) => s.name.clone(), .None => "" }
+                    if name != l[0] { wrong.push("$t: $name, not ${l[0]}") }
+                }
+            }
+        }
+        assert wrong == []
+    }
+    assert script_for("")?.name == "ch"
+    assert script_for("Korean")?.name == "korean"
+    assert script_for("english")?.name == "ch"
+    // More of Docling's names, and codes that mean the same language.
+    for name in ["chinese", "japan", "french", "ch", "zh", "deu", "ger", "Eng"] { assert script_for(name)?.name == "ch" }
+    for (name, script) in [
+        ("arabic", "arabic"), ("ru", "eslav"), ("rus", "eslav"), ("Cyrillic", "cyrillic"), ("bul", "cyrillic"),
+        ("hin", "devanagari"), ("ell", "el"), ("kan", "ka"), ("zul", "latin"),
+        ("de-1996", "ch"), ("de-CH-1996", "ch"), ("de-Latn-1996", "ch"), ("az-IR-1996", "arabic"),
+        ("en-US-x-priv", "ch"), ("en-x-cyrl", "ch"), ("en_US", "ch"), ("zh_TW", "ch"), ("sr_Latn", "ch"),
+    ] { assert script_for(name)?.name == script }
+    for bad in ["esp", "jap", "foo", "und", "und-Latn", "mul", "zxx", "klingon", "klingon-Latn", "123", "中", "€", " ", "iso:", "iso:ka", "de-Latf"] {
+        assert (try script_for(bad)).is_err()
+    }
+}
+
+test "an area ends at the edges of the page, and one beside the page is empty" {
+    // A page of 100 points.
+    let places: Vec<(f32, f32, Option<(u64, u64)>)> = [
+        (10.0, 20.0, .Some((30, 60))), (-10.0, 20.0, .Some((0, 60))), (90.0, 120.0, .Some((270, 300))), (-50.0, 900.0, .Some((0, 300))),
+        (-90.0, -10.0, .None), (100.0, 120.0, .None), (30.0, 30.0, .None), (40.0, 30.0, .None),
+    ]
+    for (from, to, wanted) in places {
+        let page = docling.pdf.Raster { width: 300, height: 300, page_width: 100.0, page_height: 100.0, rgb: [] }
+        let found = areas_on(page, [docling.pdf.Rect { l: from, t: from, r: to, b: to }])?
+        assert found.len() == if wanted.is_some() { 1 } else { 0 }
+        for a in found { assert wanted == .Some((a.l, a.r)) && wanted == .Some((a.t, a.b)) && a.left == std.num.max(from, 0.0) && a.top == a.left }
+    }
+}
+
+test "questions and answers about text survive the way to the other process" {
+    let out = std.bytes.Bytes.new()
+    let area = docling.pdf.Rect { l: 1.5, t: 2.0, r: 30.25, b: 40.0 }
+    put_areas(mut out, "ru", [area, area])
+    let r = std.bytes.Reader.new(out)
+    let (language, areas) = take_areas(mut r) ?? fail broken("a question about text")
+    assert language == "ru" && areas.len() == 2 && areas[1].b == 40.0
+    let out = std.bytes.Bytes.new()
+    put_cells(mut out, [docling.pdf.TextCell { rect: area, text: "Größe", confidence: 0.75, ocr: true, turn: 3 }])
+    let cells = take_cells(out) ?? fail broken("an answer about text")
+    assert cells.len() == 1 && cells[0].text == "Größe" && cells[0].confidence == 0.75 && cells[0].rect.r == 30.25 && cells[0].ocr && cells[0].turn == 3
+    assert take_cells(out.view_of()[0..out.len() - 1]).is_none()
+    let out = std.bytes.Bytes.new()
+    put_cells(mut out, [docling.pdf.TextCell { rect: area, text: "a", turn: 4 }])
+    assert take_cells(out).is_none()
+}
+
+test "a line tells its direction by its shape and by what the model says" {
+    // RapidOCR turns a box to the left if it is at least half again as high as wide. Text that ran down is upright then.
+    for (width, height, over, turn) in [(90u64, 20u64, false, 0u8), (90, 20, true, 2), (20, 30, false, 3), (20, 30, true, 1), (20, 29, false, 0)] {
+        assert direction((width, height), over) == turn
+    }
+}

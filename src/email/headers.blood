@@ -507,7 +507,8 @@ priv fn collapse_rfc2231_params(raw_params: [Param]) -> Vec<Param> {
             for di in 0..num_slice.len() {
                 let d = num_slice[di]
                 if d < '0' || d > '9' { all_digits = false; break }
-                num = num * 10 + (d - '0').to_u64()
+                // A number beyond 2^60 only has to come last.
+                num = std.num.min(num * 10 + (d - '0').to_u64(), 1 << 60)
             }
             if !all_digits { continue }
             seg_nums.push(num)

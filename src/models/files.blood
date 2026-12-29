@@ -1,0 +1,224 @@
+/// The files that the models need: what they are, where they come from, and the check before each use.
+namespace docling.models
+
+/// One file, by its place in the folder of the models.
+struct File {
+    /// What it is, for messages.
+    what: str
+    path: str
+    sha256: str
+    source: Source
+    /// What to add to the download command to get this file.
+    option: str = ""
+}
+
+/// What to download for a file.
+struct Source {
+    url: str
+    size: u64
+    sha256: str
+    /// The file inside, if the address gives a `.tar.gz` archive.
+    member: str
+}
+
+/// A library, with what differs between macOS arm64, Linux arm64 and Linux x86-64 in that order.
+struct Library {
+    what: str
+    /// Folder, with the version in its name.
+    folder: str
+    /// File name without its ending.
+    name: str
+    /// The address without the last part.
+    url: str
+    archives: [Archive; 3]
+}
+
+struct Archive {
+    name: str
+    size: u64
+    sha256: str
+    member: str
+    member_sha256: str
+}
+
+/// Later versions than 1.28 report to Microsoft from macOS and Linux unless a variable forbids it.
+priv const ONNX_RUNTIME: Library = Library {
+    what: "ONNX Runtime"
+    folder: "onnxruntime-1.28.3"
+    name: "libonnxruntime"
+    url: "https://github.com/microsoft/onnxruntime/releases/download/v1.28.3"
+    archives: [
+        Archive {
+            name: "onnxruntime-osx-arm64-1.28.3.tgz", size: 33_057_743
+            sha256: "c436bd9f47dbce6f6311ccc21de97f829b3c862c09d24aa321958cb72f0a1d32"
+            member: "onnxruntime-osx-arm64-1.28.3/lib/libonnxruntime.1.28.3.dylib"
+            member_sha256: "0c8707e83b3389849d03a3264308e905169b94b546f84df6bf662649bd89c3bb"
+        },
+        Archive {
+            name: "onnxruntime-linux-aarch64-1.28.3.tgz", size: 8_123_797
+            sha256: "6c6b1ae96d7b0be9f555092857c6a4f2b0b5587a5298d732d9e52e8253038ce7"
+            member: "onnxruntime-linux-aarch64-1.28.3/lib/libonnxruntime.so.1.28.3"
+            member_sha256: "c17d9c3b522c69594ef2b077d7f27a92ff0635d9df0c68c8997b7cad7bf71c61"
+        },
+        Archive {
+            name: "onnxruntime-linux-x64-1.28.3.tgz", size: 9_130_098
+            sha256: "db14e4863bd37893fc59729d986ab2a0d043d10b7d44da1913c4982b7e3d009c"
+            member: "onnxruntime-linux-x64-1.28.3/lib/libonnxruntime.so.1.28.3"
+            member_sha256: "5a1ce74e56e8c4b278d5a9e9d12b7192d9f70811084dde9616da4fa1710efc5a"
+        },
+    ]
+}
+
+priv const PDFIUM: Library = Library {
+    what: "PDFium"
+    folder: "pdfium-8230"
+    name: "libpdfium"
+    url: "https://github.com/bblanchon/pdfium-binaries/releases/download/chromium/8230"
+    archives: [
+        Archive {
+            name: "pdfium-mac-arm64.tgz", size: 3_755_723
+            sha256: "ff40366e606f1e8fc60a1bc263794f386ec6ce0c891f714d87f2e7c38e324110"
+            member: "lib/libpdfium.dylib"
+            member_sha256: "ac0ad7e1b5719394147d718318a7d0023adb9b316e51dddffb8c77db09f0be2e"
+        },
+        Archive {
+            name: "pdfium-linux-arm64.tgz", size: 3_907_880
+            sha256: "2aa7b6864f8640a3d529ccbb9658c57c43a95eb311e0e6eafcf663dd44ae5842"
+            member: "lib/libpdfium.so"
+            member_sha256: "c85910b59a09720fa57cc292917fd6582901d17f62372f6a2ebc82eb09513b2e"
+        },
+        Archive {
+            name: "pdfium-linux-x64.tgz", size: 4_045_160
+            sha256: "c6574db9540041abed514ec5ab51a764a281b9c36bee764b81397ac39ead63a8"
+            member: "lib/libpdfium.so"
+            member_sha256: "340067b494c56e33cd99e952cb0f35e34b66e2bc5a92681b877ea3a54162c931"
+        },
+    ]
+}
+
+priv const LAYOUT: File = File {
+    what: "the layout model"
+    path: "layout-heron/model.onnx"
+    sha256: "59c81a3a2923042d85034ffc487f8f47e4854117e879aef89b2b9f728fb4922a"
+    source: Source {
+        url: "https://huggingface.co/docling-project/docling-layout-heron-onnx/resolve/40bde044036bb181c130ddf6c51792187268748f/model.onnx"
+        size: 171_220_471
+        sha256: "59c81a3a2923042d85034ffc487f8f47e4854117e879aef89b2b9f728fb4922a"
+        member: ""
+    }
+}
+
+priv const TABLE_SOURCE: str = "https://huggingface.co/docling-project/docling-models/resolve/fc0f2d45e2218ea24bce5045f58a389aed16dc23/model_artifacts/tableformer"
+
+/// TableFormer: the accurate variant, then the fast one.
+priv const TABLES: [File; 2] = [
+    File {
+        what: "the accurate table model"
+        path: "tableformer-2.3.0/accurate.safetensors"
+        sha256: "2a7d6c924b3cd12fb99a09280ca9c33a89c5d60b93253617d2e088c1a40374d9"
+        source: Source {
+            url: "$TABLE_SOURCE/accurate/tableformer_accurate.safetensors"
+            size: 212_758_388
+            sha256: "2a7d6c924b3cd12fb99a09280ca9c33a89c5d60b93253617d2e088c1a40374d9"
+            member: ""
+        }
+    },
+    File {
+        what: "the fast table model"
+        path: "tableformer-2.3.0/fast.safetensors"
+        sha256: "3119563aab5a7c96fda4d621119b63fd8806272b86c30936d15507616422f718"
+        source: Source {
+            url: "$TABLE_SOURCE/fast/tableformer_fast.safetensors"
+            size: 145_453_276
+            sha256: "3119563aab5a7c96fda4d621119b63fd8806272b86c30936d15507616422f718"
+            member: ""
+        }
+        option: " --fast-tables"
+    },
+]
+
+/// The place of a system in `Library.archives`.
+priv fn place_of(os: std.os.Os, arch: Option<std.os.CpuArch>) -> u64 fails { docling.Error } {
+    match (os, arch) {
+        (.MacOs, .Some(.Aarch64)) => 0,
+        (.Linux, .Some(.Aarch64)) => 1,
+        (.Linux, .Some(.X86_64)) => 2,
+        _ => fail .Unsupported { what: "this system, because there are no model libraries for it" },
+    }
+}
+
+/// The file of a library for this system.
+fn Library.file(l: Library) -> File needs { std.sys.Env } fails { docling.Error } {
+    let n = place_of(std.os.target(), std.os.host_arch())?
+    let a = l.archives[n]
+    File {
+        what: l.what.clone()
+        path: "${l.folder}/${l.name}.${if n == 0 { "dylib" } else { "so" }}"
+        sha256: a.member_sha256.clone()
+        source: Source { url: "${l.url}/${a.name}", size: a.size, sha256: a.sha256.clone(), member: a.member.clone() }
+    }
+}
+
+/// The folder of the models: `chosen`, `BLOODLING_MODELS`, or `bloodling/models` in the user's cache folder.
+pub fn folder(chosen: Option<str>) -> str needs { std.sys.Env } fails { docling.Error } {
+    if chosen is .Some(dir) { return dir.clone() }
+    let named = std.sys.Env.var("BLOODLING_MODELS") ?? ""
+    if !named.is_empty() { return named }
+    let cache = std.sys.Env.var("XDG_CACHE_HOME") ?? ""
+    if cache.starts_with("/") { return "$cache/bloodling/models" }
+    let home = std.sys.Env.var("HOME") ?? ""
+    if home.is_empty() { fail .Unsupported { what: "a user without a home folder. Set BLOODLING_MODELS to a folder for the models" } }
+    "$home/.cache/bloodling/models"
+}
+
+/// Whether `data` has this SHA-256 sum, written with 64 small hexadecimal digits.
+priv fn has_sum(data: [u8], sha256: str) -> bool {
+    let hash = std.crypto.Sha256.new()
+    hash.update(data)
+    std.enc.hex_32(hash.finish()) == sha256
+}
+
+/// Refuse a folder or a file that every user of the system may change: another one could put a library there after the check
+/// of the sum. Who owns it does not matter, and neither does its group, because containers and shared folders have others.
+priv fn refuse_open(path: str) needs { std.sys.Fs } fails { docling.Error } {
+    // What is missing has an error of its own later.
+    let s = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) ?? return
+    if s.mode & 0o002 != 0 { fail .Unsupported { what: "models that every user may change, in $path. Run: chmod o-w \"$path\"" } }
+}
+
+/// Map a file, once its sum is right.
+priv fn checked(dir: str, file: File) -> std.ReadMap needs { std.sys.Fs, std.os.Libc } fails { docling.Error } {
+    let path = std.path.join(dir, file.path)
+    for p in [dir.clone(), std.path.parent(path) ?? dir.clone(), path.clone()] { refuse_open(p)? }
+    let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path)) catch {
+        std.sys.IoError { .. } => fail .Unsupported { what: "this file without ${file.what}, which is not in $dir. Run: bloodling models download${file.option}" }
+    }
+    if has_sum(map.view_of(), file.sha256) { return map }
+    let _ = try map.close()
+    fail .Unsupported { what: "the file $path, which is damaged or of another version. Run: bloodling models download${file.option}" }
+}
+
+/// The path of a library for this system, once its sum is right.
+priv fn library(dir: str, l: Library) -> str needs { std.sys.Fs, std.sys.Env, std.os.Libc } fails { docling.Error } {
+    let file = l.file()?
+    let _ = try checked(dir, file)?.close()
+    std.path.join(dir, file.path)
+}
+
+/// The path of PDFium in the folder of the models, once its sum is right.
+pub fn pdfium(dir: str) -> str needs { std.sys.Fs, std.sys.Env, std.os.Libc } fails { docling.Error } { library(dir, PDFIUM)? }
+
+/// Whether a file is there. Its sum is checked when it is used.
+priv fn is_there(dir: str, path: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(std.path.join(dir, path)) ?? false }
+
+/// Whether PDFium is in the folder of the models.
+pub fn has_pdfium(dir: str) -> bool needs { std.sys.Fs, std.sys.Env } {
+    let file = PDFIUM.file() ?? return false
+    is_there(dir, file.path)
+}
+
+/// Whether the layout model and what runs it are there.
+pub fn has_layout(dir: str) -> bool needs { std.sys.Fs, std.sys.Env } {
+    let file = ONNX_RUNTIME.file() ?? return false
+    is_there(dir, file.path) && is_there(dir, LAYOUT.path)
+}

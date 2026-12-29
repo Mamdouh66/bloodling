@@ -1,0 +1,35 @@
+/// `bloodling models download`.
+namespace docling.cli
+
+/// Download the models and libraries for PDF files, scans and images.
+@derive(cli.Command)
+@cli.Command(
+    name: "bloodling models download"
+    after_help: "Files that are already there and have the right checksum stay. This is the only command that uses the network."
+)
+priv struct Download {
+    @cli.Command(short: "o", long: "output-dir", value_name: "DIR", help: "Folder for the files [default: BLOODLING_MODELS, or bloodling/models in ~/.cache]")
+    dir: Option<str>,
+    @cli.Command(long: "ocr-lang", value_name: "LANG", help: "Also get the models that read text in this language, such as ru, ar or korean. Chinese, Japanese and most languages with Latin letters are always there")
+    languages: Vec<str>,
+    @cli.Command(long: "fast-tables", help: "Also get the smaller table model")
+    fast_tables: bool,
+}
+
+priv fn download(a: Download) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.os.Libc } {
+    for l in a.languages {
+        if (try docling.models.script_for(l)) is .Err(e) {
+            say("error: ${message(e)}")
+            return 2
+        }
+    }
+    try {
+        let dir = docling.models.folder(a.dir)?
+        docling.models.download(dir, a.languages, a.fast_tables)?
+        say("The models are in $dir")
+        0
+    } catch {
+        docling.models.DownloadError { what } => { say("error: $what"); 1 }
+        e => { say("error: ${message(e)}"); 1 }
+    }
+}

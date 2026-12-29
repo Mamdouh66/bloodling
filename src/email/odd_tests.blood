@@ -119,3 +119,8 @@ test "odd mail: text in a delivery status" {
     let out = shown(b"Content-Type: multipart/report; boundary=b\r\n\r\n--b\r\nContent-Type: message/delivery-status;\r\n\r\nNot delivered to these:\r\n\r\n\r\n<u@x.org> is full\r\n--b\r\nContent-Type: message/delivery-status\r\n\r\nReporting-MTA: dns; x.org\r\n\r\nAction: failed\r\n--b--\r\n")?
     assert out.view_of() == b"text|Not delivered to these:\ntext|<u@x.org> is full"
 }
+
+test "odd mail: a parameter section that no integer holds" {
+    let out = shown(b"Subject: Hi\r\nContent-Type: text/plain; name*99999999999999999999999=x\r\n\r\nBody")?
+    assert out.view_of() == b"title|Hi"
+}

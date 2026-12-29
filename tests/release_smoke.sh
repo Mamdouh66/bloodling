@@ -36,12 +36,12 @@ HELPER
 chmod +x renderer
 for target in macos-arm64 linux-arm64 linux-x86_64; do
     mkdir "$target"
-    tar -xzf "$release/bloodling-0.1.0-beta.2-$target.tar.gz" -C "$target"
+    tar -xzf "$release/bloodling-0.1.0-beta.3-$target.tar.gz" -C "$target"
     exe="./$target/bloodling"
     args=(inputs --to md --to json --to html --to text --output "$target/out")
     if [[ $target == macos-arm64 ]]; then
         sw_vers
-        test "$("$exe" --version)" = "bloodling 0.1.0-beta.2"
+        test "$("$exe" --version)" = "bloodling 0.1.0-beta.3"
         DOCLING_PDF_RENDERER="$PWD/renderer" "$exe" "${args[@]}"
         grep -q 'data:image/png;base64,' "$target/out/paper.md"
         test "$(find "$target/out" -type f | wc -l)" -eq 24
@@ -52,7 +52,7 @@ for target in macos-arm64 linux-arm64 linux-x86_64; do
             --label blood-rewrite=bloodling -v "$PWD:/work" -w /work \
             -e DOCLING_PDF_RENDERER=/work/renderer "$image" sh -ec '
                 getconf GNU_LIBC_VERSION
-                test "$("$1" --version)" = "bloodling 0.1.0-beta.2"
+                test "$("$1" --version)" = "bloodling 0.1.0-beta.3"
                 exec "$@"
             ' sh "$exe" "${args[@]}"
         diff -qr macos-arm64/out "$target/out"

@@ -23,6 +23,8 @@ def main():
 
     with workspace() as tmp:
         os.chdir(tmp)
+        os.environ["BLOODLING_MODELS"] = str(Path(tmp) / "no-models")
+        os.environ.pop("BLOODLING_PDFIUM", None)
 
         def files(folder, **names):
             Path(folder).mkdir(parents=True)
@@ -92,6 +94,15 @@ def main():
         assert "kept/a.html: the output would replace the input file kept/a.md" in err and "converted 2 of 3 files, 1 failed" in err, err
         assert Path("kept/a.md").read_text() == "original" and Path("kept/b.md").exists() and Path("kept/page.md").exists()
 
+        # A PDF file with another name is one, too, and it is left out like the others when nothing can read it.
+        files("disguised", real_pdf="%PDF-1.4", fake_txt="%PDF-1.4")
+        out, err = run("disguised", "--from", "pdf", "--output", "disguised-out")
+        assert err == "converted 0 of 0 files; left out 2 files of other types (1 PDF, 0 images)\n", err
+
+        # Several files go through another process, which gets every argument as it is.
+        out, err = run("two/a.md", "two/b.md", "--output", "--pdf-password=x")
+        assert Path("--pdf-password=x/a.md").read_text() == "one" and not Path("--pdf-password=").exists(), err
+
         # Links: to a folder as an input, to nothing, and to the output folder inside the input folder.
         Path("shortcut").symlink_to("two")
         assert run("shortcut", "--output", "-")[0] == "one\ntwo\n"
@@ -108,6 +119,12 @@ def main():
         Path("bad\ufffd.md").write_text("another file")
         out, err = run(b"bad\xff.md", "--output", "-", code=2)
         assert not out and err.startswith("error: an argument is not valid UTF-8"), err
+
+        # --help shows one default for --num-threads, and models download refuses unknown --ocr-lang with exit code 2.
+        help_out, _ = run("--help")
+        assert "[default: one for each core]" in help_out and "[default: 0]" not in help_out, help_out
+        out, err = run("models", "download", "--ocr-lang", "klingon", code=2)
+        assert not out and "klingon" in err, err
         os.chdir(ROOT)
     print("The command keeps its inputs, names its outputs apart and separates them on standard output.")
 

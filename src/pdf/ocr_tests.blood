@@ -1,0 +1,172 @@
+/// Expected boxes come from Docling's own function for the same input, or are worked out by hand from its rules.
+namespace docling.pdf
+
+priv fn box(l: f32, t: f32, r: f32, b: f32) -> Rect { Rect { l, t, r, b } }
+
+priv fn shown(boxes: Vec<Rect>) -> str { std.text.join(boxes.map { r => "${r.l.to_i64()},${r.t.to_i64()},${r.r.to_i64()},${r.b.to_i64()}" }, " ") }
+
+test "areas for OCR grow, and those that meet become one" {
+    let one = box(40.0, 50.0, 60.0, 60.0)
+    assert shown(join_areas([box(40.4, 50.6, 60.5, 70.4)], 200.0, 300.0)) == "31,42,70,80"
+    // The page ends them.
+    assert shown(join_areas([box(180.0, 280.0, 199.6, 299.6), box(2.0, 3.0, 30.0, 20.0)], 200.0, 300.0)) == "0,0,40,30 171,271,199,299"
+    assert shown(join_areas([one, box(81.0, 50.0, 100.0, 60.0)], 200.0, 300.0)) == "31,41,70,70 72,41,110,70"
+    assert shown(join_areas([one, box(80.0, 50.0, 100.0, 60.0)], 200.0, 300.0)) == "31,41,110,70"
+    // Two that meet only at a corner stay apart.
+    assert shown(join_areas([one, box(80.0, 80.0, 100.0, 90.0)], 200.0, 300.0)) == "31,41,70,70 71,71,110,100"
+    assert shown(join_areas([one, box(80.0, 79.0, 100.0, 90.0)], 200.0, 300.0)) == "31,41,110,100"
+    // The last one is inside the box around the other three, which is read as a whole.
+    let frame = [box(50.0, 50.0, 350.0, 60.0), box(50.0, 50.0, 60.0, 350.0), box(50.0, 340.0, 350.0, 350.0), box(180.0, 180.0, 220.0, 220.0)]
+    assert shown(join_areas(frame, 400.0, 400.0)) == "41,41,360,360"
+}
+
+/// Whether a region of 200 by 100 points goes through OCR, on a page with these lines, drawings and bitmaps.
+priv fn is_read(lines: Vec<Rect>, move shapes: Vec<Rect>, move bitmaps: Vec<Rect>) -> bool {
+    let page = page_of(lines.map { r => TextCell { rect: r, text: "text" } })
+    page.words = lines.map { r => TextCell { rect: r, text: "text" } }
+    page.shapes = shapes
+    page.bitmaps = bitmaps
+    !areas_to_read(page, [Region { label: .Text, rect: box(100.0, 100.0, 300.0, 200.0), score: 0.9 }]).is_empty()
+}
+
+test "a region goes through OCR if the file has no text for what is drawn" {
+    let text = box(110.0, 110.0, 290.0, 120.0)
+    assert !is_read([text], [], [])
+    assert is_read([], [], [])
+    assert is_read([box(110.0, 80.0, 290.0, 100.0)], [], [])
+    assert is_read([text], [], [box(290.0, 190.0, 400.0, 400.0)])
+    assert !is_read([text], [], [box(300.0, 100.0, 400.0, 200.0)])
+    // A drawn letter, and an underline: 12 times as long as it is thick.
+    assert is_read([text], [box(200.0, 150.0, 210.0, 162.0)], [])
+    assert !is_read([text], [box(110.0, 150.0, 206.0, 158.0)], [])
+    // Only its part in the region counts, which is a line here.
+    assert !is_read([text], [box(90.0, 190.0, 310.0, 400.0), box(110.0, 105.0, 290.0, 125.0)], [])
+}
+
+test "a drawing behind text is no reason for OCR" {
+    // 10 points of text on 20 are a band. On 90 points the text has to cover a tenth.
+    assert !is_read([box(110.0, 110.0, 120.0, 120.0)], [box(105.0, 105.0, 295.0, 125.0)], [])
+    assert is_read([box(110.0, 110.0, 280.0, 120.0)], [box(105.0, 105.0, 295.0, 195.0)], [])
+    assert !is_read([box(110.0, 110.0, 283.0, 120.0)], [box(105.0, 105.0, 295.0, 195.0)], [])
+    // The letter is a part of the frame around it.
+    assert !is_read([box(110.0, 110.0, 290.0, 125.0)], [box(150.0, 150.0, 160.0, 160.0), box(105.0, 105.0, 295.0, 195.0)], [])
+}
+
+test "a line that two areas have in common counts once" {
+    let texts = without_repeats([
+        line("cut o", 100.0, 100.0, 200.0, 112.0), line("next line", 100.0, 114.0, 200.0, 126.0),
+        line("cut off", 100.0, 100.5, 260.0, 112.0), line("next line", 100.5, 114.0, 200.0, 126.5), line("beside", 262.0, 100.0, 300.0, 112.0)
+    ]).map { c => c.text.clone() }
+    assert std.text.join(texts, "|") == "cut off|next line|beside"
+}
+
+test "text that cannot be seen does not keep a region from OCR, and no gap in a line does" {
+    let page = page_of([line("a scan", 110.0, 110.0, 290.0, 120.0)])
+    page.words = [line("a", 110.0, 110.0, 150.0, 120.0), line("scan", 200.0, 110.0, 290.0, 120.0)]
+    let gap = Region { label: .Picture, rect: box(160.0, 105.0, 190.0, 125.0), score: 0.6 }
+    let all = Region { label: .Text, rect: box(105.0, 105.0, 295.0, 125.0), score: 0.9 }
+    assert areas_to_read(page, [all]).is_empty()
+    assert shown(areas_to_read(page, [all, gap])) == "151,96,200,135"
+    // A word that cannot be seen lies in the gap.
+    page.lines.push(line("of", 165.0, 110.0, 185.0, 120.0))
+    page.styles.push(Style { font: 0, size: 10.0, uniform: true, hidden: true, turn: 0 })
+    page.words.push(line("of", 165.0, 110.0, 185.0, 120.0))
+    assert shown(areas_to_read(page, [all, gap])) == "151,96,200,135"
+    page.styles[1].hidden = false
+    assert areas_to_read(page, [all, gap]).is_empty()
+    page.styles[0].hidden = true
+    page.styles[1].hidden = true
+    assert areas_to_read(page, [all]).len() == 1
+}
+
+test "the text in the picture that fills a photo is in the exports, but not in the JSON as text of the page" {
+    // Two columns of a bill, as OCR reads them, with a heading that the layout model found outside of the picture.
+    let page = page_of([line("Invoice", 40.0, 20.0, 200.0, 32.0), line("Garden work", 40.0, 100.0, 140.0, 110.0), line("120.00", 400.0, 100.0, 440.0, 110.0)
+        line("Disposal of cuttings", 40.0, 120.0, 180.0, 130.0), line("307.35", 400.0, 120.0, 440.0, 130.0)])
+    let regions = [named(.SectionHeader, 38.0, 18.0, 202.0, 34.0, 0.9), named(.Picture, 10.0, 60.0, 590.0, 790.0, 0.9)]
+    // In a PDF file with text it is the title of a figure.
+    assert markdown(page, arrange(page, regions))? == "## Invoice\n\n<!-- image -->"
+    page.bitmaps = [box(0.0, 0.0, 600.0, 800.0)]
+    assert markdown(page, arrange(page, regions))? == "## Invoice\n\n<!-- image -->\n\nGarden work\n\n120.00\n\nDisposal of cuttings\n\n307.35"
+    // With a caption the picture is a figure, also in a scan.
+    let captioned = [named(.Caption, 38.0, 18.0, 202.0, 34.0, 0.9), named(.Picture, 10.0, 60.0, 590.0, 790.0, 0.9)]
+    assert markdown(page, arrange(page, captioned))? == "Invoice\n\n<!-- image -->"
+}
+
+/// Whether a page with these lines in a picture, and this text beside it, has the lines in the exports.
+priv fn is_legible(inside: str, label: docling.doc.Label, outside: str) -> bool {
+    let picture = part(.Picture, 100.0, 700.0)
+    for text in std.text.split(inside, "|") { picture.children.push(Child { label: .Text, rect: box(10.0, 110.0, 90.0, 120.0), text: text.clone() }) }
+    let other = part(label, 710.0, 720.0)
+    other.text = outside.clone()
+    reads_pictures([picture, other], false)
+}
+
+test "the text in pictures counts if most letters of the page are there" {
+    assert is_legible("Twenty letters, no fewer", .Text, "Nineteen letters here 1234567890")
+    assert !is_legible("Twenty letters, no fewer", .Text, "Twenty letters, no fewer")
+    assert is_legible("Twenty letters, no fewer", .PageFooter, "Twenty letters, no fewer")
+    assert !is_legible("Twenty letters, no fewer", .Caption, "Figure 1")
+    assert !is_legible("Nineteen letters here 1234567890", .PageFooter, "")
+    // Numbers of an axis.
+    assert is_legible("Twenty letters, no fewer|10|20|Age (years)", .PageFooter, "")
+    assert !is_legible("Twenty letters, no fewer|10|20|30|Age (years)", .PageFooter, "")
+    assert !is_legible("Twenty letters, no fewer|Figure 3-6. Men and women", .PageFooter, "")
+    // A caption or (outside a scan) a heading inside a picture also marks it as a figure.
+    let captioned = part(.Picture, 100.0, 700.0)
+    captioned.children = [
+        Child { label: .Text, rect: box(10.0, 110.0, 90.0, 120.0), text: "Twenty letters, no fewer" },
+        Child { label: .Caption, rect: box(10.0, 130.0, 90.0, 140.0), text: "A label without number" },
+    ]
+    let with_caption = [captioned]
+    assert !reads_pictures(with_caption, false) && !reads_pictures(with_caption, true)
+    let headed = part(.Picture, 100.0, 700.0)
+    headed.children = [
+        Child { label: .SectionHeader, rect: box(10.0, 110.0, 90.0, 120.0), text: "Invoice" },
+        Child { label: .Text, rect: box(10.0, 130.0, 90.0, 140.0), text: "Twenty letters, no fewer" },
+    ]
+    let with_heading = [headed]
+    assert !reads_pictures(with_heading, false) && reads_pictures(with_heading, true)
+}
+
+test "lines inside a picture export as plain paragraphs in Markdown, HTML, text and chunks" {
+    let page = page_of([
+        line("Invoice heading", 40.0, 100.0, 200.0, 112.0)
+        line("1. First item", 40.0, 120.0, 200.0, 132.0)
+        line("x = a + b", 40.0, 140.0, 200.0, 152.0)
+        line("code_line", 40.0, 160.0, 200.0, 172.0)
+        line("Plain trailing line", 40.0, 720.0, 200.0, 732.0)
+    ])
+    page.bitmaps = [box(0.0, 0.0, 600.0, 800.0)]
+    let regions = [
+        named(.Picture, 10.0, 60.0, 590.0, 700.0, 0.9)
+        named(.SectionHeader, 38.0, 98.0, 202.0, 114.0, 0.9)
+        named(.ListItem, 38.0, 118.0, 202.0, 134.0, 0.9)
+        named(.Formula, 38.0, 138.0, 202.0, 154.0, 0.9)
+        named(.Code, 38.0, 158.0, 202.0, 174.0, 0.9)
+        named(.Text, 38.0, 718.0, 202.0, 734.0, 0.9)
+    ]
+    let layout = arrange(page, regions)
+    let draft = Draft.new()
+    let tables: Vec<Option<Filled>> = []
+    let images: Vec<Vec<u8>> = []
+    for _ in layout.top { tables.push(.None); images.push([]) }
+    draft.add_page(page, layout, tables, images)
+    draft.merge()
+    let doc = draft.build(docling.Info { filename: "bill.pdf", dir: "" }, "application/pdf")
+    let md = docling.markdown.write(doc, docling.markdown.Options {})?
+    assert std.bytes.eq(md, "<!-- image -->\n\nInvoice heading\n\n1. First item\n\nx = a + b\n\ncode\\_line\n\nPlain trailing line")
+    let txt = docling.markdown.write(doc, docling.markdown.Options { plain: true })?
+    assert std.bytes.eq(txt, "Invoice heading\n\n1. First item\n\nx = a + b\n\ncode_line\n\nPlain trailing line")
+    let html = std.text.from_utf8_slice(docling.webpage.write(doc, docling.webpage.Options {})?) ?? ""
+    assert html.contains("<p>Invoice heading</p>\n<p>1. First item</p>\n<p>x = a + b</p>\n<p>code_line</p>\n<p>Plain trailing line</p>")
+    assert !html.contains("<li") && !html.contains("<h2") && !html.contains("<math") && !html.contains("<pre")
+    let chunks = docling.chunk.split(doc)?
+    assert chunks.list.len() == 5
+    for i in 0..chunks.list.len() { assert chunks.list[i].headings == 0 }
+    assert std.bytes.eq(chunks.get(chunks.list[0].text), "Invoice heading")
+    assert std.bytes.eq(chunks.get(chunks.list[1].text), "1. First item")
+    assert std.bytes.eq(chunks.get(chunks.list[2].text), "x = a + b")
+    assert std.bytes.eq(chunks.get(chunks.list[3].text), "code_line")
+    assert std.bytes.eq(chunks.get(chunks.list[4].text), "Plain trailing line")
+}

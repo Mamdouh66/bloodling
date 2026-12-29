@@ -1,0 +1,410 @@
+namespace docling.models
+
+priv fn picture(width: u32, height: u32) -> docling.pdf.Raster {
+    let rgb: Vec<u8> = []
+    for y in 0..height { for x in 0..width { for c in 0u32..3 { rgb.push((x * 37 + y * 91 + c * 53 + x * y * 7).to_u8()) } } }
+    docling.pdf.Raster { width, height, page_width: width.to_f32(), page_height: height.to_f32(), rgb }
+}
+
+test "resizing for the layout model gives the bytes of torchvision" {
+    // torchvision 0.29.2: resize(t, [6, 4], BILINEAR, antialias=True) of `picture(9, 4)`, and [3, 5] of `picture(3, 11)`.
+    let wide: Vec<u8> = [
+        31, 106, 172, 61, 79, 130, 120, 106, 135, 143, 85, 140, 165, 101, 153, 98, 119, 133, 146, 132, 65, 176, 122, 177,
+        84, 159, 156, 62, 132, 130, 135, 133, 169, 105, 121, 185, 127, 121, 147, 108, 117, 149, 137, 112, 118, 173, 119, 135,
+        137, 205, 103, 115, 160, 145, 135, 138, 164, 99, 156, 158, 92, 157, 112, 145, 123, 146, 124, 110, 171, 120, 147, 78,
+    ]
+    assert resize_planar(picture(9, 4), 4, 6) == wide
+    let high: Vec<u8> = [
+        85, 104, 134, 123, 116, 118, 114, 109, 126, 137, 123, 135, 152, 153, 153, 138, 131, 121, 137, 147, 158, 142, 118,
+        131, 140, 110, 110, 110, 124, 133, 125, 136, 152, 137, 127, 130, 127, 121, 134, 143, 163, 134, 90, 134, 164,
+    ]
+    assert resize_planar(picture(3, 11), 5, 3) == high
+    // The lines of `picture(5, 3)` 7 times, once and 12 times, which go in as one each: [6, 4].
+    let lines: Vec<u8> = []
+    for (y, times) in [(0u64, 7u64), (1, 1), (2, 12)] { for _ in 0..times { lines.push_bytes(picture(5, 3).rgb.slice(y * 15, y * 15 + 15)) } }
+    let blank: Vec<u8> = [
+        9, 52, 96, 139, 16, 60, 104, 133, 141, 132, 98, 109, 195, 148, 58, 117, 195, 148, 58, 117, 195, 148, 58, 117,
+        62, 105, 149, 192, 69, 113, 146, 181, 156, 95, 117, 148, 184, 51, 111, 170, 184, 51, 111, 170, 184, 51, 111, 170,
+        115, 158, 202, 245, 122, 158, 191, 234, 94, 125, 146, 201, 45, 104, 164, 223, 45, 104, 164, 223, 45, 104, 164, 223,
+    ]
+    assert resize_planar(docling.pdf.Raster { width: 5, height: 20, page_width: 5.0, page_height: 20.0, rgb: lines }, 4, 6) == blank
+}
+
+test "a page shrinks, grows and stays as in OpenCV" {
+    // cv2 5.1.0: resize(`picture`, size, interpolation=INTER_AREA), some columns and rows. The cases are uneven, a half, a
+    // third, and larger; each one has its own code there.
+    let uneven: Vec<u8> = [142, 146, 163, 155, 172, 103, 156, 112, 128, 107, 112, 128, 134, 150, 81, 148, 104, 120, 143, 160, 115, 77, 118, 146, 132, 136, 116]
+    assert resize_area(picture(7, 9), 5, 6, [1, 2, 3], [2, 3, 4]) == uneven
+    let half: Vec<u8> = [147, 136, 125, 100, 153, 142, 117, 106, 159, 108, 161, 150, 153, 142, 131, 134, 123, 112]
+    assert resize_area(picture(8, 6), 4, 3, [1, 2, 3], [0, 1]) == half
+    let third: Vec<u8> = [107, 131, 127, 125, 149, 145, 115, 111, 135, 116, 141, 137, 140, 137, 104, 136, 132, 129]
+    assert resize_area(picture(9, 6), 3, 2, [0, 1, 2], [0, 1]) == third
+    let larger: Vec<u8> = [
+        70, 122, 176, 89, 142, 153, 109, 162, 129, 138, 127, 159, 135, 188, 241, 157, 210, 135, 179, 232, 29, 212, 73, 62,
+        200, 82, 136, 139, 107, 117, 78, 131, 99, 115, 104, 135,
+    ]
+    assert resize_area(picture(4, 3), 7, 5, [2, 3, 4, 5], [1, 2, 3]) == larger
+    let page = picture(4, 3)
+    assert resize_area(page, 4, 3, [1, 2, 3], [1]) == page.rgb.slice(15, 24)
+}
+
+test "the table model sees the numbers that upstream shows it" {
+    // `_prepare_image` of docling_ibm_models 4.0.6 with 4 pixels for each side, at some places of the result.
+    let places: [u64; 11] = [0, 1, 2, 3, 7, 13, 20, 26, 33, 39, 47]
+    let wide: [f32; 11] = [-5.160759, -3.9035182, -2.3948295, -1.1375887, -1.8436961, -3.571675, -2.983176, -2.9691727, -1.5833375, -3.0250173, -0.23665354]
+    let high: [f32; 11] = [-4.7639155, -1.7752749, -4.391704, -1.4030633, -2.0694864, -0.6969558, -3.386199, -2.2468054, -3.6564996, -3.2505467, -3.1480334]
+    // And parts of pages that cv2 resized before: 200 by 2 pixels as 102,400 by 1,024, and 40 by 5,000 as 8 by 1,024.
+    let low: [f32; 11] = [-2.174855, -2.174855, -0.20432274, -0.20432274, -0.29190195, -3.751281, 0.057938647, -4.8165884, 0.14332938, -3.574489, -2.7871864]
+    let long: [f32; 11] = [-2.6975935, -2.586751, -2.451277, -2.1529603, -2.37054, -2.4718034, -2.4230425, -2.2399747, -2.71201, -2.5124505, -2.5056162]
+    let cases: Vec<(docling.pdf.Raster, u64, u64, Window, [f32; 11])> = [
+        (picture(5, 3), 5, 3, Window { l: 0, t: 0, r: 5, b: 3 }, wide), (picture(2, 6), 2, 6, Window { l: 0, t: 0, r: 2, b: 6 }, high),
+        (picture(200, 2), 102_400, 1024, Window { l: 30_000, t: 100, r: 90_000, b: 1000 }, low),
+        (picture(40, 5000), 8, 1024, Window { l: 1, t: 10, r: 7, b: 1000 }, long),
+    ]
+    for (page, width, height, window, theirs) in cases {
+        let ours = table_picture(page, width, height, window, 4, PICTURE_MEAN, PICTURE_SPREAD)
+        for i in 0..11 { assert ours[places[i]] == theirs[i] }
+    }
+}
+
+test "pages of odd shapes need little memory" {
+    let before = std.perf.heap_bytes()
+    let page = picture(1, 200_000)
+    let own = std.perf.heap_bytes() - before
+    assert resize_planar(page, 64, 64).len() == 64 * 64 * 3
+    assert std.perf.heap_bytes() - before < own + 5_000_000
+    // Without its equal lines as one, this takes minutes.
+    let page = docling.pdf.Raster { width: 1, height: 20_000_000, page_width: 1.0, page_height: 20_000_000.0, rgb: Vec.filled(60_000_000, 255u8) }
+    assert resize_planar(page, 640, 640) == Vec.filled(640 * 640 * 3, 255u8)
+    let page = picture(2000, 2)
+    let before = std.perf.heap_bytes()
+    let ours = table_picture(page, 1_024_000, 1024, Window { l: 0, t: 0, r: 1_024_000, b: 1024 }, 448, PICTURE_MEAN, PICTURE_SPREAD)
+    assert ours.len() == 448 * 448 * 3
+    assert std.perf.heap_bytes() - before < 20_000_000
+}
+
+test "regions go from pixels to points as in Docling, and end at the edges of the page" {
+    // From `_predictions_to_clusters` of Docling 2.159.2. A page of 595.276 points has 596 pixels.
+    let page = docling.pdf.Raster { width: 596, height: 794, page_width: 595.276, page_height: 793.701, rgb: [] }
+    let whole = on_page(page, [-3.5f32, -0.25, 597.0, 795.5])
+    assert whole.l == 0.0 && whole.t == 0.0 && whole.r == 595.276 && whole.b == 793.701
+    let part = on_page(page, [100.5f32, 200.25, 596.0, 700.75])
+    assert part.r == 595.276
+    // Python has the size of the page as a 64-bit float.
+    for (ours, docling) in [(part.l, 100.37791610738255f64), (part.t, 200.17459099496222), (part.b, 700.4861155541562)] {
+        assert (ours.to_f64() - docling).abs() < 0.0001
+    }
+}
+
+test "a page whose pixels do not fit its size never reaches a model" {
+    let good = std.bytes.Bytes.new()
+    put_page(mut good, picture(3, 2))
+    let page = take_page(move good, 0) ?? fail broken("a page")
+    assert page.width == 3 && page.rgb == picture(3, 2).rgb
+    for (width, height, page_width, left) in [(3u32, 2u32, 3.0f32, 17u64), (4, 2, 3.0, 18), (0, 0, 3.0, 0), (3, 2, 0.0, 18), (0xffffffff, 0xffffffff, 3.0, 18)] {
+        let page = docling.pdf.Raster { width, height, page_width, page_height: 2.0, rgb: Vec.filled(left, 0u8) }
+        let bytes = std.bytes.Bytes.new()
+        put_page(mut bytes, page)
+        assert take_page(move bytes, 0) is .None
+    }
+}
+
+test "a file with the wrong sum is refused, and a missing one names the command that gets it" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("models")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let source = Source { url: "", size: 3, sha256: "", member: "" }
+        let file = File { what: "the test model", path: "m.onnx", source, sha256: "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad" }
+        let path = dir.path()
+        match try checked(path, file) {
+            .Err(.Unsupported { what }) => { assert what == "this file without the test model, which is not in $path. Run: bloodling models download" },
+            .Ok(map) => { let _ = try map.close(); assert false },
+            .Err(_) => { assert false },
+        }
+        std.sys.Fs.write("$path/m.onnx", std.bytes.of_str("abc"))?
+        let map = checked(path, file)?
+        assert std.bytes.eq(map.view_of(), "abc")
+        let _ = try map.close()
+        std.sys.Fs.write("$path/m.onnx", std.bytes.of_str("abd"))?
+        match try checked(path, file) {
+            .Err(.Unsupported { what }) => { assert what.contains("damaged") },
+            .Ok(m) => { let _ = try m.close(); assert false },
+            .Err(_) => { assert false },
+        }
+    }
+}
+
+test "a library that does not open says why" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, Native } {
+            let dir = std.r#test.TempDir.with_prefix("models")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let path = "${dir.path()}/lib.so"
+            std.sys.Fs.write(path, std.bytes.of_str("no library"))?
+            match try open_runtime(path, dir.path()) {
+                // The words are those of the system.
+                .Err(.Unsupported { what }) => { assert what.contains(path) && !what.contains("cannot open"); assert what.contains("glibc 2.27") == (std.os.target() == .Linux) },
+                _ => { assert false },
+            }
+        }
+    }
+}
+
+/// A tar archive with one file.
+priv fn tar(name: str, data: str) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled(1536, 0u8)
+    for i in 0..name.len() { out[i] = name.byte(i) }
+    let size = "0000000000${data.len()}"
+    for i in 0..size.len() { out[124 + i] = size.byte(i) }
+    for i in 0..data.len() { out[512 + i] = data.byte(i) }
+    out
+}
+
+test "a file comes out of an archive, and a cut or odd archive gives nothing" {
+    let good = tar("lib/a.so", "abc")
+    let out = unpack(std.compress.gzip.compress(good), "lib/a.so") ?? []
+    assert std.bytes.eq(out, "abc")
+    assert unpack(std.compress.gzip.compress(good), "lib/b.so") is .None
+    assert unpack(good, "lib/a.so") is .None
+    assert unpack(std.compress.gzip.compress(good.view_of()[..512]), "lib/a.so") is .None
+    good[124] = '9'
+    assert unpack(std.compress.gzip.compress(good), "lib/a.so") is .None
+}
+
+test "a model process that dies says why" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("models")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let program = "${dir.path()}/server"
+        for (signal, why) in [("ILL", OLD_PROCESSOR), ("KILL", CRASHED)] {
+            let script = "#!/bin/sh\nkill -$signal $$$$\n"
+            std.sys.Fs.write(program, std.bytes.Bytes.from_vec(std.bytes.of_str(script)).view_of().to_vec())?
+            let command = std.sys.command("chmod")
+            command.args = ["755", program.clone()]
+            let _ = std.sys.Process.run_status(command)?
+            let m = open(program, dir.path(), Options {})
+            defer (move m).close()
+            let pace = docling.pdf.Pace.new()
+            defer (move pace).close()
+            match try m.layout(picture(3, 2), pace) {
+                .Err(.Unsupported { what }) => { assert what == why },
+                _ => { assert false },
+            }
+        }
+    }
+}
+
+/// A message inside a message, with the length in two bytes.
+priv fn part(field: u8, value: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.from_vec([field << 3 | 2, (value.len() & 127).to_u8() | 128, (value.len() >> 7).to_u8()])
+    out.push_bytes(value)
+    out
+}
+
+/// A tensor `w` in fields 1, 2, 8 and 9: its 256 elements, their type, its name and its 1024 bytes.
+priv fn tensor(kind: u8) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.from_vec([0x08, 0x80, 0x02, 0x10, kind, 0x42, 0x01, 'w'])
+    out.push_bytes(part(9, Vec.filled(1024, 7u8)))
+    out
+}
+
+test "large weights stay in the file of the model, and everything else stays in the model" {
+    let graph = part(5, tensor(1))
+    graph.push_bytes(part(5, tensor(7)))
+    let model = std.bytes.Bytes.from_vec([0x08, 0x08])
+    model.push_bytes(part(7, graph))
+    // The numbers start after 2 bytes for the version, 3 each for the starts of the graph and the tensor, 8 for the
+    // first fields of the tensor and 3 more.
+    let outside = std.bytes.Bytes.from_vec([0x08, 0x80, 0x02, 0x10, 1, 0x42, 0x01, 'w'])
+    outside.push_bytes(b"\x6A\x0F\x0A\x08location\x12\x03m/x")
+    outside.push_bytes(b"\x6A\x0C\x0A\x06offset\x12\x0219")
+    outside.push_bytes(b"\x6A\x0E\x0A\x06length\x12\x041024\x70\x01")
+    let small = std.bytes.Bytes.from_vec([0x2A, outside.len().to_u8()])
+    small.push_bytes(outside)
+    small.push_bytes(part(5, tensor(7)))
+    let expected = std.bytes.Bytes.from_vec([0x08, 0x08])
+    expected.push_bytes(part(7, small))
+    assert mapped_model(model, "m/x")?.view_of() == expected.view_of()
+    for n in 3..model.len() { assert (try mapped_model(model.view_range(0, n), "m/x")) is .Err(_) }
+}
+
+test "an answer with a wrong number is no answer" {
+    let (nan, inf) = (std.f32.NAN, std.f32.INFINITY)
+    let good = docling.pdf.Rect { l: 1.0, t: 2.0, r: 3.0, b: 2.0 }
+    let boxes: Vec<(docling.pdf.Rect, bool, bool)> = [
+        // The box, and whether it is good for text, and for a cell.
+        (good, true, true), (docling.pdf.Rect { l: 4.0, ..good }, false, true), (docling.pdf.Rect { b: 1.0, ..good }, false, true)
+        (docling.pdf.Rect { l: nan, ..good }, false, false), (docling.pdf.Rect { t: -inf, ..good }, false, false)
+        (docling.pdf.Rect { r: inf, ..good }, false, false), (docling.pdf.Rect { b: nan, ..good }, false, false)
+        // Numbers that no page has.
+        (docling.pdf.Rect { r: 9e6, ..good }, true, true), (docling.pdf.Rect { r: 1e7, ..good }, false, false), (docling.pdf.Rect { t: -1e7, ..good }, false, false)
+    ]
+    for (rect, for_text, for_cell) in boxes {
+        assert regions_back([docling.pdf.Region { label: .Text, rect, score: 0.5 }]) == for_text
+        assert text_back([docling.pdf.TextCell { rect, text: "a" }]) == for_text
+        assert grid_back(docling.pdf.Grid { rows: 1, cols: 1, cells: [docling.pdf.GridCell { rect, row: 0, col: 0 }] }) == for_cell
+    }
+    for score in [nan, inf] {
+        assert !regions_back([docling.pdf.Region { label: .Text, rect: good, score }])
+        assert !text_back([docling.pdf.TextCell { rect: good, text: "a", confidence: score }])
+    }
+    // A label that the layout model does not have, and more regions than it gives.
+    assert !regions_back([docling.pdf.Region { label: .Paragraph, rect: good, score: 0.5 }])
+    let region_of = docling.pdf.Region { label: .Text, rect: good, score: 0.5 }
+    assert regions_back(Vec.filled(300, region_of)) && !regions_back(Vec.filled(301, region_of))
+    // A thousand lines for each of them.
+    let line = docling.pdf.TextCell { rect: good, text: "" }
+    assert text_back(Vec.filled(300_000, line.clone())) && !text_back(Vec.filled(300_001, line))
+}
+
+test "a grid whose cells do not fit is no answer" {
+    let most = 0xffffffffu32
+    let grids: Vec<(u32, u32, u32, u32, u32, u32, bool)> = [
+        // Rows, columns, and the row, the column and the spans of a cell.
+        (2, 3, 0, 0, 1, 1, true), (2, 3, 1, 1, 1, 2, true), (2, 3, 0, 0, 2, 3, true), (512, 512, 511, 0, 1, 512, true)
+        (2, 3, 2, 0, 1, 1, false), (2, 3, 0, 3, 1, 1, false), (2, 3, 1, 0, 2, 1, false), (2, 3, 0, 2, 1, 2, false)
+        (2, 3, 0, 0, 0, 1, false), (2, 3, 0, 0, 1, 0, false), (2, 3, 1, 0, most, 1, false), (2, 3, 0, 1, 1, most, false)
+        (2, 3, most, 0, 1, 1, false), (512, 513, 0, 0, 1, 1, false), (most, most, 0, 0, 1, 1, false), (0, 0, 0, 0, 1, 1, false)
+    ]
+    for (rows, cols, row, col, row_span, col_span, fits) in grids {
+        let cell = docling.pdf.GridCell { rect: docling.pdf.Rect { l: 0.0, t: 0.0, r: 1.0, b: 1.0 }, row, col, row_span, col_span }
+        assert grid_back(docling.pdf.Grid { rows, cols, cells: [cell] }) == fits
+    }
+    for (rows, cols, fits) in [(0u32, 0u32, true), (most, 0, false), (0, most, false)] { assert grid_back(docling.pdf.Grid { rows, cols, cells: [] }) == fits }
+    let cell = docling.pdf.GridCell { rect: docling.pdf.Rect { l: 0.0, t: 0.0, r: 1.0, b: 1.0 }, row: 0, col: 0 }
+    assert !grid_back(docling.pdf.Grid { rows: 1, cols: 1, cells: [cell, cell] })
+}
+
+/// Whether an answer comes back at all, and nothing with one more byte or one less.
+priv fn regions_back(regions: [docling.pdf.Region]) -> bool {
+    let out = std.bytes.Bytes.new()
+    put_regions(mut out, regions)
+    let back = take_regions(out).is_some()
+    out.push_byte(0)
+    assert take_regions(out).is_none() && take_regions(out.view_of()[..out.len() - 2]).is_none()
+    back
+}
+
+priv fn text_back(cells: [docling.pdf.TextCell]) -> bool {
+    let out = std.bytes.Bytes.new()
+    put_cells(mut out, cells)
+    let back = take_cells(out).is_some()
+    out.push_byte(0)
+    assert take_cells(out).is_none() && take_cells(out.view_of()[..out.len() - 2]).is_none()
+    back
+}
+
+priv fn grid_back(grid: docling.pdf.Grid) -> bool {
+    let out = std.bytes.Bytes.new()
+    put_grid(mut out, grid)
+    let back = take_grid(out).is_some()
+    out.push_byte(0)
+    assert take_grid(out).is_none() && take_grid(out.view_of()[..out.len() - 2]).is_none()
+    back
+}
+
+test "models that every user may change are refused, and what a group may change is not" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("models")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let source = Source { url: "", size: 3, sha256: "", member: "" }
+        let file = File { what: "the test model", path: "heron/m.onnx", source, sha256: "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad" }
+        let models = "${dir.path()}/models"
+        make_folders("$models/heron")?
+        for made in [models.clone(), "$models/heron"] { assert std.sys.Fs.stat(made)?.mode & 0o777 == 0o755 }
+        std.sys.Fs.write("$models/heron/m.onnx", std.bytes.of_str("abc"))?
+        std.sys.Fs.symlink(models, "${dir.path()}/link")?
+        for from in [models.clone(), "${dir.path()}/link"] {
+            for name in ["", "/heron", "/heron/m.onnx"] {
+                let place = "$from$name"
+                for (mode, good) in [("775", true), ("777", false), ("757", false), ("755", true)] {
+                    set_mode(place, mode)?
+                    match try checked(from, file) {
+                        .Ok(map) => { let _ = try map.close(); assert good },
+                        .Err(.Unsupported { what }) => { assert !good && what == "models that every user may change, in $place. Run: chmod o-w \"$place\"" },
+                        .Err(_) => { assert false },
+                    }
+                }
+            }
+        }
+        // Nothing starts to load into such a folder.
+        set_mode(models, "777")?
+        let why = try { download(models, [], false)?; "" } catch { docling.Error.Unsupported { what } => what, _ => "another error" }
+        assert why.contains("every user")
+    }
+}
+
+priv fn set_mode(path: str, mode: str) needs { std.sys.Process } fails { std.sys.IoError } {
+    let command = std.sys.command("chmod")
+    command.args = [mode.clone(), path.clone()]
+    assert std.sys.Process.run_status(command)?.status == (.Code { code: 0 })
+}
+
+test "an archive with a wrong file in it does not stay" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("models")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let archive = std.compress.gzip.compress(tar("lib/a.so", "abc"))
+        let sum = std.crypto.Sha256.new()
+        sum.update(archive)
+        let whole = std.enc.hex_32(sum.finish())
+        for (member, why) in [("lib/a.so", "wrong SHA-256 sum"), ("lib/b.so", "has no lib/b.so")] {
+            // The download is complete, so that nothing asks the network.
+            std.sys.Fs.write("${dir.path()}/a.so.part", archive.clone())?
+            let source = Source { url: "", size: archive.len(), sha256: whole.clone(), member: member.clone() }
+            let file = File { what: "the library", path: "a.so", sha256: whole.clone(), source }
+            let found = try { fetch(dir.path(), file)?; "" } catch { DownloadError { what } => what, std.sys.IoError { path, .. } => path }
+            assert found.contains(why)
+            assert std.sys.Fs.list(dir.path())?.is_empty()
+        }
+    }
+}
+
+test "a download that every user could write to starts again" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("models")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let sum = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        // Nothing listens there, so that only the file that is there can do.
+        let file = File { what: "the model", path: "m.onnx", sha256: sum.clone(), source: Source { url: "https://127.0.0.1:1/m.onnx", size: 3, sha256: sum.clone(), member: "" } }
+        for (mode, good) in [("666", false), ("664", true)] {
+            std.sys.Fs.write("${dir.path()}/m.onnx.part", std.bytes.of_str("abc"))?
+            set_mode("${dir.path()}/m.onnx.part", mode)?
+            assert (try { fetch(dir.path(), file)?; true } catch { _ => false }) == good
+            assert (std.sys.Fs.exists("${dir.path()}/m.onnx")?) == good
+            assert std.sys.Fs.stat("${dir.path()}/m.onnx${if good { "" } else { ".part" }}")?.mode & 0o002 == 0
+        }
+    }
+}
+
+test "only systems with libraries have a place" {
+    assert place_of(.MacOs, .Some(.Aarch64))? == 0 && place_of(.Linux, .Some(.Aarch64))? == 1 && place_of(.Linux, .Some(.X86_64))? == 2
+    for (os, arch) in [(std.os.Os.Linux, Option<std.os.CpuArch>.None), (.MacOs, .Some(.X86_64)), (.Windows, .Some(.X86_64))] { assert (try place_of(os, arch)).is_err() }
+}
+
+test "a runtime that does not start gives everything back, and odd tensors are refused" {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, Native, std.mem.Arena } {
+            let dir = std.r#test.TempDir.with_prefix("models")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let path = "${dir.path()}/fake.so"
+            let compile = std.sys.command("cc")
+            compile.args = ["-shared", "-fPIC", "-o", path.clone(), "tests/models/fake_runtime.c"]
+            assert std.sys.Process.run_status(compile)?.status == (.Code { code: 0 })
+            let library = Native.open(std.ffi.CStr.from_str(path)?, 2)
+            let (arrange, count) = (Native.symbol(library, c"arrange"), Native.symbol(library, c"count_held"))
+            for failing in [CREATE_ENV, DESCRIBE_MEMORY, REGISTER_ALLOCATOR, CREATE_OPTIONS, SET_THREADS, SET_CONFIG, COPY_OPTIONS, DEFAULT_ALLOCATOR] {
+                let _ = Native.set_number(arrange, failing, 0)
+                assert (try open_runtime(path, "dir")).is_err() && Native.base(count) == 0
+            }
+            let _ = Native.set_number(arrange, 1, 0)
+            assert (try open_runtime(path, "dir")).is_err()
+            for (rank, good) in [(2i32, true), (8, true), (9, false), (-1, false)] {
+                let _ = Native.set_number(arrange, 0, rank)
+                let rt = open_runtime(path, "dir")?
+                // The environment and three sets of options, but not the description of the memory or of the tensor.
+                assert (try rt.read_floats(Tensor { raw: 1 })).is_ok() == good && Native.base(count) == 4
+            }
+        }
+    }
+}

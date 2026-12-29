@@ -1,0 +1,54 @@
+/// The reader process for images: the same questions as for PDF files, without PDFium.
+namespace docling.pdf
+
+/// Answer questions about an image until the input ends.
+priv fn show(document: [u8]) -> bool needs { std.sys.Stdio } {
+    let count = std.bytes.Bytes.new()
+    let places = docling.image.scan_places(document)
+    if places.is_empty() { return refuse(.Malformed { what: "it is no complete picture" }) }
+    count.push_u32_le(places.len().to_u32())
+    if !answer(OK, count) { return false }
+    // The converter goes from page to page and asks for several sizes of each.
+    let no: u32 = 0
+    let scan: Option<docling.image.Scan> = .None
+    let ask = std.bytes.Bytes.new()
+    while fill(mut ask, 12) {
+        let wanted = std.bytes.load_u32_le(ask, 4)
+        if scan.is_none() || wanted != no {
+            scan = .None
+            match try docling.image.read_scan(document, places[wanted.to_u64() - 1]) {
+                .Ok(s) => { scan = .Some(move s) },
+                .Err(e) => {
+                    // The converter may still need another page.
+                    if !refuse(e) { return false }
+                    ask.clear()
+                    continue
+                },
+            }
+            no = wanted
+        }
+        let s = scan ?? return false
+        let body = match std.bytes.load_u32_le(ask, 0) {
+            ASK_PAGE => encode_page(scan_page(s, no)),
+            _ => encode_raster(scan_raster(s, f32.from_bits(std.bytes.load_u32_le(ask, 8)))),
+        }
+        if !answer(OK, body) { return false }
+        ask.clear()
+    }
+    true
+}
+
+/// A page that is one bitmap.
+priv fn scan_page(s: docling.image.Scan, no: u32) -> Page {
+    let whole = Rect { l: 0.0, t: 0.0, r: s.page_width, b: s.page_height }
+    Page { no, width: s.page_width, height: s.page_height, lines: [], styles: [], words: [], fonts: [], bitmaps: [whole], rules: [], shapes: [], links: [] }
+}
+
+/// The page with `scale` pixels for each point, or fewer if that is too large.
+priv fn scan_raster(s: docling.image.Scan, scale: f32) -> Raster {
+    let fitting = scale
+    while (s.page_width * fitting) * (s.page_height * fitting) > MAX_PIXELS { fitting *= 0.95 }
+    let width = std.f32.max((s.page_width * fitting).round_ties_even(), 1.0).to_u32()
+    let height = std.f32.max((s.page_height * fitting).round_ties_even(), 1.0).to_u32()
+    Raster { width, height, page_width: s.page_width, page_height: s.page_height, rgb: s.resized(width, height) }
+}

@@ -1,0 +1,40 @@
+namespace docling.pdf
+
+/// When the time of a file is up. The clock stands still while the file waits for other files, which is when none of its
+/// pages is being worked on.
+pub struct Pace { priv state: std.sync.Mutex<Hours> }
+
+priv struct Hours {
+    until: u64
+    /// How many pages are being worked on, and since when there is none.
+    working: u64
+    since: u64
+}
+
+/// `until` is a time on the clock of `std.sys.Clock.now`. One piece of work has started.
+pub fn Pace.new(until: u64 = NEVER) -> Pace { Pace { state: std.sync.Mutex.new(Hours { until, working: 1, since: 0 }) } }
+
+/// The work on a page ends, or has to wait for other files.
+fn Pace.rest(p: Pace) needs { std.sys.Clock } {
+    p.state.with { mut h =>
+        h.working -= 1
+        h.since = std.sys.Clock.now()
+    }
+}
+
+/// The work on a page starts, or goes on.
+fn Pace.work(p: Pace) needs { std.sys.Clock } {
+    p.state.with { mut h =>
+        if h.working == 0 && h.until != NEVER { h.until += std.sys.Clock.now() - h.since }
+        h.working += 1
+    }
+}
+
+fn Pace.until(p: Pace) -> u64 { p.state.with { mut h => h.until } }
+
+fn Pace.is_over(p: Pace) -> bool needs { std.sys.Clock } { std.sys.Clock.now() >= p.until() }
+
+pub fn Pace.close(move p: Pace) {
+    let Pace { state } = move p
+    let _ = std.sync.Mutex.into_inner(move state)
+}

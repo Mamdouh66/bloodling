@@ -1,0 +1,160 @@
+/// How far the characters of a font reach up and down from the baseline, by the rule of docling-parse: `/Ascent` and
+/// `/Descent` from the descriptor of the font, both times the share that `/CapHeight` has of the ascent. The boxes from
+/// PDFium have the height of the font size instead, and PDFium does not tell the cap height. So this looks for the
+/// descriptors in the file.
+namespace docling.pdf
+
+@derive(Copy)
+enum Heights {
+    /// Up and down, for a font size of 1.
+    Font(f32, f32),
+    /// The file has no usable numbers. The shape of each character counts.
+    Shape,
+    /// Nothing was found. PDFium's box counts.
+    Unknown,
+}
+
+/// Object streams can be packed a thousand times smaller. All of them together get this many bytes.
+priv const MAX_UNPACKED: u64 = 32 << 20
+
+/// Object streams that cannot be unpacked. Each can take as long as `MAX_UNPACKED` allows.
+priv const MAX_BROKEN: u64 = 8
+
+/// The names of fonts that are looked at. The same one can come again and again.
+priv const MAX_FONTS: u64 = 100_000
+
+/// A descriptor is not longer than this on either side of the name in it.
+priv const MAX_DICT: u64 = 2048
+
+/// What docling-parse takes for a number that makes sense, in thousandths of the font size.
+priv const MAX_HEIGHT: f32 = 8000.0
+
+/// The heights of all fonts by their names. In an encrypted file only those outside of object streams are found.
+fn font_heights(data: [u8]) -> std.BTreeMap<str, Heights> {
+    let found: std.BTreeMap<str, Heights> = std.BTreeMap.new()
+    let names = MAX_FONTS
+    read_descriptors(data, mut found, mut names)
+    let left = MAX_UNPACKED
+    let broken: u64 = 0
+    let at: u64 = 0
+    while names > 0 && broken < MAX_BROKEN {
+        at = std.bytes.find(data, at, data.len(), "/ObjStm")
+        at = std.bytes.find(data, at, data.len(), "stream") + 6
+        // A line end and the two bytes before the packed data.
+        if at + 4 > data.len() { return found }
+        if data[at] == '\r' { at += 1 }
+        if data[at] == '\n' { at += 1 }
+        let plain: Vec<u8> = []
+        // Damaged, encrypted, packed in another way, or too large.
+        left -= std.compress.deflate.inflate_into(data[at + 2..], std.compress.deflate.Options { max_out: left }, mut plain) catch {
+            _ => {
+                broken += 1
+                continue
+            }
+        }
+        read_descriptors(plain, mut found, mut names)
+    }
+    found
+}
+
+priv fn read_descriptors(d: [u8], mut found: std.BTreeMap<str, Heights>, mut names: u64) {
+    let at: u64 = 0
+    while names > 0 {
+        at = std.bytes.find(d, at, d.len(), "/FontName") + 9
+        if at >= d.len() { return }
+        names -= 1
+        let dict = dict_around(d, at)
+        if dict.is_empty() { continue }
+        let from = at
+        while from < d.len() && (is_blank_byte(d[from]) || d[from] == '/') { from += 1 }
+        let to = from
+        while to < d.len() && to - from < 256 && !ends_name(d[to]) { to += 1 }
+        let heights = heights_in(dict)
+        // PDFium leaves out the `ABCDEF+` of a part of a font, but not for every kind of font.
+        if to - from > 7 && d[from + 6] == '+' { found.insert(std.text.from_utf8_lossy(d[from + 7..to]), heights) }
+        found.insert(std.text.from_utf8_lossy(d[from..to]), heights)
+    }
+}
+
+priv fn is_blank_byte(b: u8) -> bool { b == 0 || b == 9 || b == 10 || b == 12 || b == 13 || b == ' ' }
+
+priv fn ends_name(b: u8) -> bool { is_blank_byte(b) || b == '/' || b == '<' || b == '>' || b == '[' || b == ']' || b == '(' || b == ')' }
+
+/// The dictionary around `at`, or nothing if its ends are too far away. It can have others inside.
+priv fn dict_around(d: [u8], at: u64) -> [u8] {
+    let first = at - std.num.min(at, MAX_DICT)
+    let from = at
+    while true {
+        let closed = std.bytes.rfind(d[first..from], ">>")
+        from = first + (std.bytes.rfind(d[first..from], "<<") ?? return [])
+        if !(closed is .Some(c) && first + c > from) { break }
+    }
+    let last = std.num.min(at + MAX_DICT, d.len())
+    let to = at
+    while true {
+        let end = std.bytes.find(d, to, last, ">>")
+        if end == last { return [] }
+        if std.bytes.find(d, to, end, "<<") == end { return d[from..end] }
+        to = end + 2
+    }
+    []
+}
+
+/// The number at a place, and where it ends.
+priv fn number_at(d: [u8], at: u64) -> Option<(f32, u64)> {
+    let from = at
+    while from < d.len() && (is_blank_byte(d[from]) || d[from] == '[') { from += 1 }
+    let to = from
+    while to < d.len() && ((d[to] >= '0' && d[to] <= '9') || d[to] == '.' || d[to] == '-' || d[to] == '+') { to += 1 }
+    // `12 0 R` stands for an object elsewhere.
+    if d[to..].starts_with(" 0 R") { return .None }
+    let text = (try std.text.from_utf8(d[from..to].to_vec())).ok() ?? return .None
+    let value = (try std.num.parse_f64(text)).ok() ?? return .None
+    .Some((value.to_f32(), to))
+}
+
+priv fn number_of(dict: [u8], key: str) -> Option<f32> {
+    let at = std.bytes.find(dict, 0, dict.len(), key)
+    if at == dict.len() { return .None }
+    number_at(dict, at + key.len()).map { move n => n.0 }
+}
+
+/// The lower and the upper side of the box around all characters of the font.
+priv fn font_box(dict: [u8]) -> (f32, f32) {
+    let at = std.bytes.find(dict, 0, dict.len(), "/FontBBox")
+    if at == dict.len() { return (0.0, 0.0) }
+    at += 9
+    let sides: [f32; 4] = [0.0; 4]
+    for i in 0..4 {
+        let (value, end) = number_at(dict, at) ?? return (0.0, 0.0)
+        sides[i] = value
+        at = end
+    }
+    (sides[1], sides[3])
+}
+
+priv fn is_height(v: f32) -> bool { v.abs() > 0.001 && v.abs() <= MAX_HEIGHT }
+
+fn heights_in(dict: [u8]) -> Heights {
+    let (lowest, highest) = font_box(dict)
+    // Without a number it is that of the box, or of Times.
+    let up = number_of(dict, "/Ascent") ?? if is_height(highest) { highest } else { 683.0 }
+    let down = number_of(dict, "/Descent") ?? if is_height(lowest) { lowest } else { -250.0 }
+    if !(up.abs() <= MAX_HEIGHT && down.abs() <= MAX_HEIGHT && down <= 0.0 && up >= 0.0 && down < up) { return .Shape }
+    let share = (number_of(dict, "/CapHeight") ?? up) / up
+    if !(share >= 0.05 && share <= 1.0) { share = 1.0 }
+    .Font(up * share / 1000.0, -down * share / 1000.0)
+}
+
+/// The fonts that every PDF program has. Files need no descriptor for them.
+fn standard_heights(name: str) -> Heights {
+    match name {
+        "Helvetica" | "Helvetica-Bold" | "Helvetica-Oblique" | "Helvetica-BoldOblique" => .Font(0.718, 0.207),
+        "Courier" | "Courier-Bold" | "Courier-Oblique" | "Courier-BoldOblique" => .Font(0.562, 0.1403),
+        "Times-Roman" => .Font(0.662, 0.2103),
+        "Times-Bold" => .Font(0.676, 0.2148),
+        "Times-Italic" => .Font(0.653, 0.2075),
+        "Times-BoldItalic" => .Font(0.669, 0.2126),
+        _ => .Unknown,
+    }
+}

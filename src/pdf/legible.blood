@@ -1,0 +1,52 @@
+/// Finds pages whose text is in their pictures. For the layout model a photo of a bill or a slide is often one large
+/// picture. Docling's exports leave out the text in it, and then nothing of the page is left.
+namespace docling.pdf
+
+/// Fewer letters than this are a logo or the label of something.
+priv const FEW_LETTERS: u64 = 20
+
+/// Whether the exports have the text in the pictures of a page, from all parts of it: if most letters are there, and the
+/// pictures are not the figures of a text. Figures have a caption, which can be in the picture. The layout model can take
+/// it for a heading, so a heading has the same effect, but not on a scan: a bill has one too. In a chart most lines are
+/// numbers.
+fn reads_pictures(parts: [Part], scan: bool) -> bool {
+    let inside: u64 = 0
+    let outside: u64 = 0
+    let lines: u64 = 0
+    let numbers: u64 = 0
+    for p in parts {
+        let letters: u64 = 0
+        for c in p.children {
+            if c.label == .PageHeader || c.label == .PageFooter { continue }
+            let n = count_letters(c.text)
+            letters += n
+            if p.label != .Picture { continue }
+            if c.label == .Caption || is_caption(c.text) { return false }
+            if !scan && (c.label == .SectionHeader || c.label == .Title) { return false }
+            lines += 1
+            if n == 0 { numbers += 1 }
+        }
+        match p.label {
+            .PageHeader | .PageFooter => {},
+            .Picture => { inside += letters },
+            .Caption => return false,
+            .SectionHeader | .Title if !scan => return false,
+            _ => {
+                outside += letters + count_letters(p.text)
+                if p.table is .Some(t) { for text in t.texts { outside += count_letters(text) } }
+            },
+        }
+    }
+    inside >= FEW_LETTERS && inside > outside && numbers * 2 <= lines
+}
+
+priv fn count_letters(text: [u8]) -> u64 {
+    let n: u64 = 0
+    let i: u64 = 0
+    while i < text.len() {
+        let c = docling.text.char_at(text, i)
+        if docling.unicode.is_alnum(c) && !docling.unicode.is_decimal(c) { n += 1 }
+        i += docling.text.char_len(text, i)
+    }
+    n
+}

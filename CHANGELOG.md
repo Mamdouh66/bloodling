@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.1.0-beta.3
+
+- Reads PDF files, scans and images: PNG, JPEG, TIFF with several pages, WebP, BMP and GIF. They go through the same
+  models as in Docling, for layout, tables and text recognition. `bloodling models download` gets the models and two
+  libraries once, about 450 MB. See [docs/pdf.md](docs/pdf.md) for what is different, and for the scores.
+- `--no-ocr`, `--force-ocr`, `--table-mode`, `--page-range`, `--pdf-password`, `--document-timeout` and
+  `--artifacts-path` work as in Docling. `--ocr-engine` knows only RapidOCR, and `--ocr-lang` takes several languages only
+  if one model reads them all.
+- Pages that were scanned on their side or upside down are turned. A page that is mostly one picture, such as a photo of a
+  bill, has its text in Markdown.
+- PDF files without the models are read in a simple mode, which needs only PDFium and has no tables.
+- Fixes a crash on mails with a huge number in the name of a header parameter.
+- Word files: lists with thousands of empty paragraphs between their items no longer take minutes, and a heading style
+  with an absurd level no longer takes gigabytes of memory. Neither does a table without columns in DoclingDocument JSON.
+- `--chunks-tokenizer` takes GPT-2's own `tokenizer.json`. Before, it refused this file.
+- The other formats give the same output as before.
+
 ## 0.1.0-beta.2
 
 - The Linux programs run on older processors. Those of beta.1 stop with "Illegal instruction" on a Raspberry Pi 4
@@ -21,4 +38,4 @@ First public version.
 - Compared with Docling on 7,225 real documents: 99.8% give the same Markdown and JSON.
 - A file that crashes the converter doesn't end a batch. The summary counts failed and left out files.
 - An output never replaces an input file. Names that differ only in case get distinct outputs.
-- PDFs and images are next.
+- PDF files and images aren't supported yet. They get an error that says to use Docling.

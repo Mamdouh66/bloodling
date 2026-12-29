@@ -1,0 +1,242 @@
+/// The structure of a table: TableFormer, as `docling_ibm_models` 4.0.6 runs it.
+namespace docling.models
+
+/// The three parts of TableFormer.
+@derive(Copy)
+struct TableModel {
+    picture: Session
+    tag: Session
+    boxes: Session
+    layers: u64
+}
+
+/// The tags of a structure. A cell goes on to the right over `LCEL`, down over `UCEL`, and both ways over `XCEL`.
+const START: i64 = 2
+const END: i64 = 3
+const ECEL: i64 = 4
+const FCEL: i64 = 5
+const LCEL: i64 = 6
+const UCEL: i64 = 7
+const XCEL: i64 = 8
+const NL: i64 = 9
+const CHED: i64 = 10
+const RHED: i64 = 11
+const SROW: i64 = 12
+
+/// From `tm_config.json`, the same for both variants.
+priv const PICTURE_SIDE: u64 = 448
+priv const PICTURE_MEAN: [f64; 3] = [0.94247851, 0.94254675, 0.94292611]
+priv const PICTURE_SPREAD: [f64; 3] = [0.17910956, 0.17940403, 0.17931663]
+
+/// Cells whose boxes the model finds at once. Upstream takes one at a time. More at once are not faster and take 6 MB each.
+priv const BOXES_AT_ONCE: u64 = 4
+
+/// What the model says about a table, before anything compares it with the words of the page.
+struct Prediction {
+    /// Without the start and the end.
+    tags: Vec<i64>
+    /// Left, top, right and bottom as parts of the table.
+    boxes: Vec<[f32; 4]>
+    /// 2 is a cell with content.
+    classes: Vec<u64>
+}
+
+/// A new tag starts a cell of its own.
+fn starts_cell(tag: i64) -> bool { tag == FCEL || tag == ECEL || tag == CHED || tag == RHED || tag == SROW }
+
+fn load_table_model(rt: Runtime, weights: Safetensors) -> TableModel needs { Native } fails { docling.Error } {
+    TableModel {
+        picture: rt.load(picture_part(weights)?, rt.small_options)?
+        tag: rt.load(tag_part(weights)?, rt.options)?
+        boxes: rt.load(box_part(weights)?, rt.options)?
+        layers: weights.layers("_tag_transformer._decoder.layers")
+    }
+}
+
+/// Pixels of the page image for each point. Upstream shows the model pages at 144 dpi.
+priv const TABLE_SCALE: f64 = 2.0
+
+/// The height to which upstream shrinks a page before it cuts out a table.
+priv const PAGE_HEIGHT: u64 = 1024
+
+priv fn page_side(x: f32) -> f64 { x.to_f64().round_ties_even() * TABLE_SCALE }
+
+/// The grid of a table on a page, from the boxes of its words. It is empty if there is nothing to put into it, or if the
+/// model lost its way.
+fn read_table(rt: Runtime, model: TableModel, page: docling.pdf.Raster, table: docling.pdf.Rect, cells: [docling.pdf.Rect]) -> docling.pdf.Grid needs { Native } fails { docling.Error } {
+    let nothing = docling.pdf.Grid { rows: 0, cols: 0, cells: [] }
+    if (page.height.to_f64() - page.page_height.to_f64() * TABLE_SCALE).abs() > 2.0 { fail .Unsupported { what: "a table on a page image of another size than 144 dpi" } }
+    if cells.is_empty() { return nothing }
+    let shrink = PAGE_HEIGHT.to_f64() / page.height.to_f64()
+    let width = (page.width.to_f64() * shrink).to_u64()
+    let sides = [page_side(table.l) * shrink, page_side(table.t) * shrink, page_side(table.r) * shrink, page_side(table.b) * shrink]
+    let window = Window {
+        l: sides[0].round_ties_even().to_u64()
+        t: sides[1].round_ties_even().to_u64()
+        r: std.num.min(sides[2].round_ties_even().to_u64(), width)
+        b: std.num.min(sides[3].round_ties_even().to_u64(), PAGE_HEIGHT)
+    }
+    if window.l >= window.r || window.t >= window.b { return nothing }
+    let p = predict_table(rt, model, table_picture(page, width, PAGE_HEIGHT, window, PICTURE_SIDE, PICTURE_MEAN, PICTURE_SPREAD))?
+    let words = cells.to_vec().map { c => Box { l: c.l.to_f64() * TABLE_SCALE, t: c.t.to_f64() * TABLE_SCALE, r: c.r.to_f64() * TABLE_SCALE, b: c.b.to_f64() * TABLE_SCALE } }
+    let place = Box { l: sides[0] / shrink, t: sides[1] / shrink, r: sides[2] / shrink, b: sides[3] / shrink }
+    grid_of(p, page, place, words)
+}
+
+/// The grid for a prediction, without the rows and columns in which no cell starts.
+fn grid_of(p: Prediction, page: docling.pdf.Raster, table: Box, words: [Box]) -> docling.pdf.Grid {
+    let grid = docling.pdf.Grid { rows: 0, cols: 0, cells: [] }
+    // A structure without the end of a row, or one that filled all places, goes in circles.
+    if !p.tags.contains(NL) || (p.tags.len() >= MAX_TAGS - 2 && p.tags[p.tags.len() - 1] != NL) { return grid }
+    let (cells, homes) = fill_grid(repair(slots(p, table), page, table, words), words)
+    grid.words = homes
+    let rows = cells.clone().map { c => c.row }
+    let cols = cells.clone().map { c => c.col }
+    rows.sort()
+    rows.dedup()
+    cols.sort()
+    cols.dedup()
+    for c in cells {
+        let (wide, high) = c.span ?? (1, 1)
+        let (row, col) = (before(rows, c.row), before(cols, c.col))
+        let (row_end, col_end) = (before(rows, c.row + high), before(cols, c.col + wide))
+        grid.rows = std.num.max(grid.rows, row_end)
+        grid.cols = std.num.max(grid.cols, col_end)
+        grid.cells.push(docling.pdf.GridCell {
+            rect: docling.pdf.Rect { l: (c.box.l / TABLE_SCALE).to_f32(), t: (c.box.t / TABLE_SCALE).to_f32(), r: (c.box.r / TABLE_SCALE).to_f32(), b: (c.box.b / TABLE_SCALE).to_f32() }
+            row, col, row_span: row_end - row, col_span: col_end - col
+            column_header: c.tag == CHED, row_header: c.tag == RHED, row_section: c.tag == SROW
+        })
+    }
+    grid
+}
+
+/// How many of the sorted numbers are below `x`.
+priv fn before(xs: [u64], x: u64) -> u32 {
+    let n: u64 = 0
+    while n < xs.len() && xs[n] < x { n += 1 }
+    n.to_u32()
+}
+
+/// Which box ends a cell that goes on to the right.
+@derive(Copy)
+priv struct Wide { first: u64, last: Option<u64> }
+
+/// Read a structure from the picture of a table, one tag after the other.
+fn predict_table(rt: Runtime, model: TableModel, picture: [f32]) -> Prediction needs { Native } fails { docling.Error } {
+    let names: Vec<std.ffi.CStr> = [c"places", c"seen", c"gate"]
+    for i in 0..model.layers {
+        names.push(PICTURE_NAMES[i].0)
+        names.push(PICTURE_NAMES[i].1)
+    }
+    let side = PICTURE_SIDE.to_i64()
+    let input = rt.floats([1, 3, side, side], picture)?
+    let seen = try rt.run(model.picture, [(c"picture", input)], names)
+    rt.free(input)
+    let seen = seen?
+    defer rt.free_each(seen)
+
+    let next: Vec<std.ffi.CStr> = [c"scores", c"state"]
+    let cache: Vec<Tensor> = []
+    defer rt.free_each(cache)
+    for i in 0..model.layers {
+        next.push(NEXT_NAMES[i].0)
+        next.push(NEXT_NAMES[i].1)
+        for _ in 0..2 { cache.push(rt.floats([HEADS, 0, HEAD], [])?) }
+    }
+
+    let tags: Vec<i64> = []
+    // One state for each box, and the boxes that belong to one cell.
+    let states: Vec<f32> = []
+    let count: u64 = 0
+    let wide: Vec<Wide> = []
+    let last = START
+    // Upstream asks for no box after the start and after these tags.
+    let skip = true
+    while tags.len() < MAX_TAGS {
+        let tag = rt.longs([1], [last])?
+        defer rt.free(tag)
+        let at = rt.longs([1], [tags.len().to_i64()])?
+        defer rt.free(at)
+        let inputs: Vec<(std.ffi.CStr, Tensor)> = [(c"tag", tag), (c"at", at)]
+        for i in 0..model.layers {
+            inputs.push((TAG_NAMES[i].0, cache[i * 2]))
+            inputs.push((TAG_NAMES[i].1, cache[i * 2 + 1]))
+            inputs.push((PICTURE_NAMES[i].0, seen[3 + i * 2]))
+            inputs.push((PICTURE_NAMES[i].1, seen[4 + i * 2]))
+        }
+        let out = rt.run(model.tag, inputs, next)?
+        rt.free_each(cache)
+        cache = out.view_of()[2..].to_vec()
+        defer rt.free_each(out.view_of()[..2])
+        let (_, scores) = rt.read_floats(out[0])?
+        let new = best(scores).to_i64()
+        // Upstream never counts its lines, so that this holds for all of them.
+        if new == XCEL { new = LCEL }
+        if last == UCEL && new == LCEL { new = FCEL }
+        tags.push(new)
+        if new == END { break }
+        if (!skip && (starts_cell(new) || new == NL || new == UCEL)) || (new == LCEL && last != LCEL) {
+            if new == LCEL {
+                wide.push(Wide { first: count, last: .None })
+            } else if last == LCEL {
+                wide[wide.len() - 1].last = .Some(count)
+            }
+            let (_, state) = rt.read_floats(out[1])?
+            states.append_copy(state)
+            count += 1
+        }
+        skip = new == NL || new == UCEL || new == XCEL
+        last = new
+    }
+    // The last tag is the end, or the one that was too much.
+    tags.truncate(tags.len() - 1)
+
+    let boxes: Vec<[f32; 4]> = []
+    let classes: Vec<u64> = []
+    for k in 0..(count + BOXES_AT_ONCE - 1) / BOXES_AT_ONCE {
+        let from = k * BOXES_AT_ONCE
+        let n = std.num.min(BOXES_AT_ONCE, count - from)
+        let some = rt.floats([n.to_i64(), WIDTH.to_i64()], states.view_of()[from * WIDTH..(from + n) * WIDTH])?
+        defer rt.free(some)
+        let out = rt.run(model.boxes, [(c"states", some), (c"places", seen[0]), (c"seen", seen[1]), (c"gate", seen[2])], [c"boxes", c"classes"])?
+        defer rt.free_each(out)
+        let (_, found) = rt.read_floats(out[0])?
+        let (_, kinds) = rt.read_floats(out[1])?
+        for i in 0..n {
+            boxes.push([found[i * 4], found[i * 4 + 1], found[i * 4 + 2], found[i * 4 + 3]])
+            classes.push(best(kinds.view_of()[i * 3..i * 3 + 3]))
+        }
+    }
+    let p = Prediction { tags, boxes: [], classes: [] }
+    let skipped: Vec<u64> = []
+    for i in 0..count {
+        let box = boxes[i]
+        if wide.find_index({ w => w.first == i }) is .Some(k) {
+            let end = wide[k].last ?? count - 1
+            // A cell without an end takes the last box, which stays a cell too.
+            if wide[k].last.is_some() { skipped.push(end) }
+            box = join_boxes(box, boxes[end])
+        } else if skipped.contains(i) { continue }
+        p.boxes.push([box[0] - 0.5 * box[2], box[1] - 0.5 * box[3], box[0] + 0.5 * box[2], box[1] + 0.5 * box[3]])
+        p.classes.push(classes[i])
+    }
+    p
+}
+
+/// The place of the largest number, the first one if there are more.
+priv fn best(xs: [f32]) -> u64 {
+    let b: u64 = 0
+    for i in 1..xs.len() { if xs[i] > xs[b] { b = i } }
+    b
+}
+
+/// One box, as center and size, around the first and the last box of a cell. Upstream takes the height from the last one's
+/// bottom even if the first one's top is lower.
+priv fn join_boxes(a: [f32; 4], b: [f32; 4]) -> [f32; 4] {
+    let w = (b[0] + b[2] / 2.0) - (a[0] - a[2] / 2.0)
+    let h = (b[1] + b[3] / 2.0) - (a[1] - a[3] / 2.0)
+    let left = a[0] - a[2] / 2.0
+    let top = std.num.min(b[1] - b[3] / 2.0, a[1] - a[3] / 2.0)
+    [left + w / 2.0, top + h / 2.0, w, h]
+}

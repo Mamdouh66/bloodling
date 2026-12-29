@@ -22,6 +22,9 @@ pub enum Format {
     Boxnote
     Ebcdic
     Mhtml
+    Pdf
+    /// PNG, JPEG, TIFF, WebP, BMP and GIF.
+    Image
     Unknown
 }
 
@@ -47,11 +50,14 @@ pub fn Format.from_name(s: str) -> Format {
         "boxnote" => .Boxnote,
         "ebcdic" | "ebc" => .Ebcdic,
         "mhtml" | "mht" => .Mhtml,
+        "pdf" => .Pdf,
+        "image" => .Image,
         _ => .Unknown,
     }
 }
 
-/// Convert a document. `path` gives the file name and the folder; the file is not read again.
+/// Convert a document. `path` gives the file name and the folder; the file is not read again. PDF files and
+/// images need helper processes and have an entry point of their own, `docling.pdf.convert`.
 pub fn convert(data: [u8], path: str, format: Format) -> docling.doc.Doc fails { Error } {
     let info = Info { filename: file_name(path).to_owned(), dir: std.path.parent(path) ?? "" }
     let d = match format {
@@ -74,7 +80,8 @@ pub fn convert(data: [u8], path: str, format: Format) -> docling.doc.Doc fails {
         .Boxnote => docling.boxnote.convert(data, info)?,
         .Ebcdic => docling.ebcdic.convert(data, info)?,
         .Mhtml => docling.mhtml.convert(data, info)?,
-        _ => fail Error.Unsupported { what: "this format" },
+        .Pdf | .Image => fail Error.Unsupported { what: "PDF files and images here. Use docling.pdf.convert" },
+        .Unknown => fail Error.Unsupported { what: "this format" },
     }
     if !(format is .Json) && d.origin is .Some(o) && o.hash == 0 { d.set_hash(hash_of(data)) }
     check_size(d)?

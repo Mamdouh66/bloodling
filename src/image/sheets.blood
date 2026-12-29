@@ -1,0 +1,330 @@
+/// The pictures of a TIFF file as pages: all of them, with the kinds that scanners write. For a picture inside a document
+/// see `tiff.blood`, which reads what the tests of upstream need there.
+namespace docling.image
+
+struct Sheet {
+    big: bool
+    w: u64 = 0
+    h: u64 = 0
+    bits: u64 = 1
+    packing: u64 = 1
+    color: u64 = 0
+    samples: u64 = 1
+    /// The size of a strip or tile.
+    wide: u64 = 0
+    high: u64 = 0
+    tiled: bool = false
+    /// Whether each sample has strips of its own.
+    planes: bool = false
+    /// Whether the bits of each byte start at the right.
+    reversed: bool = false
+    predictor: u64 = 1
+    /// What the samples behind the color are: 1 is an alpha value that is multiplied in, 2 a separate one, 0 nothing. 999
+    /// is 2 too, from Corel Draw.
+    extras: Vec<u64> = []
+    /// What the numbers are: 1 have no sign, 2 have one, and 3 have a fraction.
+    form: u64 = 1
+    mixed: bool = false
+    offsets: Vec<u64> = []
+    lengths: Vec<u64> = []
+    palette: Vec<u64> = []
+    /// What all strips of a JPEG picture share.
+    tables: Vec<u8> = []
+    /// Pixels per inch. 0 if the file does not say.
+    dots_x: f64 = 0.0
+    dots_y: f64 = 0.0
+    /// The orientation of EXIF.
+    turn: u64 = 1
+}
+
+/// Where the directories of the pages are. A damaged file can have a circle of them.
+priv fn sheet_places(s: [u8]) -> Vec<u64> {
+    let places: Vec<u64> = []
+    let seen: Map<u64, bool> = Map.new()
+    if s.len() < 8 || !is_tiff(s) { return places }
+    let big = s[0] == 'M'
+    let at = number(s, 4, 4, big)
+    while at > 0 && at + 2 <= s.len() && !seen.contains(at) {
+        seen.insert(at, true)
+        places.push(at)
+        let end = at + 2 + number(s, at, 2, big) * 12
+        if end + 4 > s.len() { break }
+        at = number(s, end, 4, big)
+    }
+    places
+}
+
+/// A number with a fraction, which is in the file as two numbers.
+priv fn ratio(s: [u8], at: u64, big: bool) -> f64 {
+    let place = number(s, at + 8, 4, big)
+    if number(s, at + 2, 2, big) != 5 || place + 8 > s.len() { return 0.0 }
+    let below = number(s, place + 4, 4, big)
+    if below == 0 { 0.0 } else { number(s, place, 4, big).to_f64() / below.to_f64() }
+}
+
+priv fn damaged() -> docling.Error { .Malformed { what: "it is no complete picture" } }
+
+/// Read a directory. It fails for kinds that are not read here.
+priv fn read_sheet(s: [u8], dir: u64) -> Sheet fails { docling.Error } {
+    let big = s[0] == 'M'
+    let count = number(s, dir, 2, big)
+    if dir + 2 + count * 12 > s.len() { fail damaged() }
+    let t = Sheet { big }
+    let unit: u64 = 2
+    let left = 2 * MAX_STRIPS + 1_000_000
+    for i in 0..count {
+        let at = dir + 2 + i * 12
+        let tag = number(s, at, 2, big)
+        if tag == 282 { t.dots_x = ratio(s, at, big); continue }
+        if tag == 283 { t.dots_y = ratio(s, at, big); continue }
+        match tag {
+            256 | 257 | 258 | 259 | 262 | 266 | 273 | 274 | 277 | 278 | 279 | 284 | 292 | 296 | 317 | 320 | 322 | 323 | 324 | 325 | 338 | 339 | 347 => {},
+            _ => continue,
+        }
+        let v = values(s, at, big, mut left)
+        if v.is_empty() { continue }
+        match tag {
+            256 => { t.w = v[0] },
+            257 => { t.h = v[0] },
+            258 => {
+                t.bits = v[0]
+                for b in v { if b != t.bits { fail .Unsupported { what: "a TIFF picture with samples of several sizes" } } }
+            },
+            259 => { t.packing = v[0] },
+            262 => { t.color = v[0] },
+            266 => { t.reversed = v[0] == 2 },
+            274 => { t.turn = v[0] },
+            277 => { t.samples = v[0] },
+            278 => { if !t.tiled { t.high = v[0] } },
+            273 => { t.offsets = move v },
+            279 => { t.lengths = move v },
+            284 => { t.planes = v[0] == 2 },
+            292 => { t.mixed = v[0] & 1 == 1 },
+            296 => { unit = v[0] },
+            317 => { t.predictor = v[0] },
+            320 => { t.palette = move v },
+            322 => { t.wide = v[0]; t.tiled = true },
+            323 => { t.high = v[0] },
+            324 => { t.offsets = move v },
+            325 => { t.lengths = move v },
+            338 => { t.extras = move v },
+            339 => {
+                t.form = v[0]
+                for f in v { if f != t.form { fail .Unsupported { what: "a TIFF picture with samples of several kinds" } } }
+            },
+            347 => { t.tables = v.map { b => b.to_u8() } },
+            _ => {},
+        }
+    }
+    let inch = match unit { 2 => 1.0, 3 => 2.54, _ => 0.0 }
+    t.dots_x *= inch
+    t.dots_y *= inch
+    if t.w == 0 || t.h == 0 { fail damaged() }
+    check_pixels(t.w, t.h)?
+    if !t.tiled {
+        t.wide = t.w
+        if t.high == 0 || t.high > t.h { t.high = t.h }
+    }
+    if t.wide == 0 || t.high == 0 { fail damaged() }
+    check_pixels(t.wide, t.high)?
+    t
+}
+
+/// How many samples of a pixel are its color.
+priv fn Sheet.colors(t: Sheet) -> u64 { match t.color { 2 | 6 => 3, 5 => 4, _ => 1 } }
+
+/// Whether the sample behind the color is an alpha value.
+priv fn Sheet.has_alpha(t: Sheet) -> bool {
+    // Four samples without a word about the last one are a color with alpha to upstream.
+    t.samples > t.colors() && (t.extras.is_empty() || t.extras[0] != 0)
+}
+
+/// Whether this program reads the kind of a picture. All of these are kinds that Pillow knows: with other samples behind
+/// the color, or other numbers, a page would come out wrong without a word.
+fn Sheet.is_known(t: Sheet) -> bool {
+    if t.samples < t.colors() { return false }
+    let behind = t.samples - t.colors()
+    let most: u64 = match (t.color, t.bits) {
+        (0 | 1 | 3, 1 | 2 | 4) | (0, 8) | (1, 16) | (5, 16) | (6, 8) => 0,
+        (1 | 3, 8) | (2, 16) => 1,
+        (5, 8) => 2,
+        (2, 8) => 3,
+        (0, 16) => if t.big { return false } else { 0 },
+        _ => return false,
+    }
+    let nothing = !t.extras.is_empty() && !t.extras.any({ kind => kind != 0 })
+    let told = if t.extras.is_empty() { behind == 0 || (t.color == 2 && behind == 1) } else {
+        t.extras.len() == behind && (nothing && (t.planes || behind <= most) || (behind <= most && !t.extras[1..].any({ kind => kind != 0 }) && match t.extras[0] {
+            1 => t.color == 2,
+            2 => t.color != 5,
+            999 => t.color == 2 && t.bits == 8 && behind == 1,
+            _ => false,
+        }))
+    }
+    let packed = match t.packing {
+        1 | 32773 => t.color != 6,
+        5 | 8 | 32946 => t.color != 6 && (t.predictor == 1 || (t.predictor == 2 && t.bits >= 8)),
+        2 | 3 | 4 => t.bits == 1 && t.samples == 1,
+        7 => t.bits == 8 && !t.planes && t.color != 3 && t.color != 5 && behind == 0,
+        _ => false,
+    }
+    let ordered = !t.reversed || (t.color <= 3 && (behind == 0 || (t.planes && nothing)) && (t.bits <= 8 || (t.color == 1 && !t.big)))
+    let plain = t.form == 1 || (t.form == 2 && t.color == 1 && t.bits == 8 && behind == 0)
+    told && packed && ordered && plain && (t.color != 3 || t.palette.len() == 3 << t.bits)
+}
+
+/// One strip or tile without its packing: `want` bytes.
+priv fn Sheet.unpacked(t: Sheet, packed: [u8], want: u64, rows: u64) -> Vec<u8> fails { docling.Error } {
+    let source: Vec<u8> = []
+    if t.reversed {
+        source = packed.to_vec()
+        for i in 0..source.len() { source[i] = source[i].reverse_bits() }
+    }
+    let input = if t.reversed { source.view_of() } else { packed }
+    let data: Vec<u8> = []
+    match t.packing {
+        1 => { data = input[..std.num.min(want, input.len())].to_vec() },
+        2 => unpack_fax(input, t.wide, rows, .Plain, mut data),
+        3 => unpack_fax(input, t.wide, rows, .Three { mixed: t.mixed }, mut data),
+        4 => unpack_fax(input, t.wide, rows, .Four, mut data),
+        5 => unpack_lzw(input, want, mut data),
+        32773 => unpack_bits(input, want, mut data),
+        _ => { data = try { std.compress.deflate.inflate_zlib(input, std.compress.deflate.Options { max_out: want })? } catch { _ => fail damaged() } },
+    }
+    if data.len() < want { fail damaged() }
+    data
+}
+
+/// Append the JPEG segments after SOI without APP0..APP15 markers before SOS.
+priv fn push_jpeg_body(mut file: Vec<u8>, bytes: [u8]) {
+    let i: u64 = 2
+    while i + 4 <= bytes.len() && bytes[i] == 255 {
+        while i + 1 < bytes.len() && bytes[i + 1] == 255 { i += 1 }
+        if i + 4 > bytes.len() || bytes[i + 1] == 0xda { break }
+        let len = std.bytes.load_u16_be(bytes, i + 2).to_u64()
+        let end = i + 2 + len
+        if len < 2 || end > bytes.len() { break }
+        if bytes[i + 1] & 0xf0 != 0xe0 { file.push_bytes(bytes[i..end]) }
+        i = end
+    }
+    if i < bytes.len() { file.push_bytes(bytes[i..]) }
+}
+
+/// The JPEG file that a strip or tile stands for: the shared tables in front of its own data.
+fn Sheet.jpeg(t: Sheet, packed: [u8]) -> Vec<u8> {
+    // Whether three samples are brightness and two colors. The strip and shared tables can say something else.
+    let file: Vec<u8> = b"\xff\xd8\xff\xee\x00\x0eAdobe\x00\x64\x00\x00\x00\x00".to_vec()
+    file.push(if t.color == 6 { 1 } else { 0 })
+    if t.tables.len() > 4 { push_jpeg_body(mut file, t.tables.view_of()[..t.tables.len() - 2]) }
+    push_jpeg_body(mut file, packed)
+    file
+}
+
+/// Add the sample to the left, for all lines of a strip.
+priv fn Sheet.add_left(t: Sheet, mut data: Vec<u8>, line: u64, step: u64) {
+    if t.bits == 8 {
+        for i in 0..data.len() { if i % line >= step { data[i] = (data[i].to_u32() + data[i - step].to_u32()).to_u8() } }
+        return
+    }
+    let i: u64 = 0
+    while i + 1 < data.len() {
+        if i % line >= step * 2 {
+            let sum = number(data, i, 2, t.big) + number(data, i - step * 2, 2, t.big)
+            data[i] = (if t.big { sum >> 8 } else { sum }).to_u8()
+            data[i + 1] = (if t.big { sum } else { sum >> 8 }).to_u8()
+        }
+        i += 2
+    }
+}
+
+/// The pixels of a page: RGB over white.
+priv fn sheet_pixels(s: [u8], t: Sheet) -> Vec<u8> fails { docling.Error } {
+    if !t.is_known() { fail .Unsupported { what: "this kind of TIFF picture (compression ${t.packing}, color ${t.color}, ${t.samples} samples of ${t.bits} bits)" } }
+    let used = t.colors() + if t.has_alpha() { 1 } else { 0 }
+    // Samples with 8 bits each. A strip has all of them for a pixel, or a single one.
+    let samples: Vec<u8> = Vec.filled(t.w * t.h * used, 0u8)
+    let across = (t.w + t.wide - 1) / t.wide
+    let down = (t.h + t.high - 1) / t.high
+    let step = if t.planes { 1 } else { t.samples }
+    let line = (t.wide * step * t.bits + 7) / 8
+    let planes = if t.planes { used } else { 1 }
+    let chunks = across * down * planes
+    if t.offsets.len() < chunks || t.lengths.len() < chunks { fail damaged() }
+    for n in 0..chunks {
+        let (from, size) = (t.offsets[n], t.lengths[n])
+        if from > s.len() || size > s.len() - from { fail damaged() }
+        let left = n % across * t.wide
+        let top = n / across % down * t.high
+        let rows = if t.tiled { t.high } else { std.num.min(t.high, t.h - top) }
+        let plane = n / (across * down)
+        let columns = std.num.min(t.wide, t.w - left)
+        if t.packing == 7 {
+            let part = try { image.decode(t.jpeg(s[from..from + size]), caps())? } catch { _ => fail damaged() }
+            if part.w.to_u64() < columns || part.h.to_u64() < std.num.min(rows, t.h - top) { fail damaged() }
+            for y in 0..std.num.min(rows, t.h - top) {
+                for x in 0..columns {
+                    let to = ((top + y) * t.w + left + x) * used
+                    let at = (y * part.w.to_u64() + x) * 4
+                    for k in 0..t.colors() { samples[to + k] = part.pixels[at + k] }
+                }
+            }
+            continue
+        }
+        let data = t.unpacked(s[from..from + size], line * rows, rows)?
+        // The other packings know no predictor, whatever the file says.
+        if t.predictor == 2 && (t.packing == 5 || t.packing == 8 || t.packing == 32946) { t.add_left(mut data, line, step) }
+        for y in 0..std.num.min(rows, t.h - top) {
+            for x in 0..columns {
+                let to = ((top + y) * t.w + left + x) * used + plane
+                for k in 0..if t.planes { 1 } else { used } {
+                    let i = x * step + k
+                    samples[to + k] = match t.bits {
+                        8 => data[y * line + i],
+                        16 => data[y * line + 2 * i + if t.big { 0 } else { 1 }],
+                        _ => (data[y * line + i * t.bits / 8] >> (8 - t.bits - i * t.bits % 8).to_u8()) & ((1u8 << t.bits.to_u8()) - 1),
+                    }
+                }
+            }
+        }
+    }
+    t.painted(samples, used)
+}
+
+/// Samples as RGB over white.
+priv fn Sheet.painted(t: Sheet, samples: [u8], used: u64) -> Vec<u8> {
+    let rgb: Vec<u8> = Vec.with_capacity(t.w * t.h * 3)
+    let most = if t.bits < 8 { (1u32 << t.bits.to_u32()) - 1 } else { 255 }
+    let colors = t.colors()
+    let size = 1u64 << std.num.min(t.bits, 8)
+    let multiplied = !t.extras.is_empty() && t.extras[0] == 1
+    let at: u64 = 0
+    while at < samples.len() {
+        let alpha = if used > colors { samples[at + colors] } else { 255 }
+        let color = match t.color {
+            0 | 1 => {
+                let v = (samples[at].to_u32() * 255 / most).to_u8()
+                // Pillow leaves 16 bits as they are.
+                if t.color == 0 && t.bits < 16 { v = 255 - v }
+                [v, v, v]
+            },
+            3 => {
+                let v = samples[at].to_u64()
+                [(t.palette[v] >> 8).to_u8(), (t.palette[size + v] >> 8).to_u8(), (t.palette[2 * size + v] >> 8).to_u8()]
+            },
+            5 => {
+                let light = 255 - samples[at + 3].to_u32()
+                [ink(samples[at], light), ink(samples[at + 1], light), ink(samples[at + 2], light)]
+            },
+            _ => [samples[at], samples[at + 1], samples[at + 2]],
+        }
+        for c in color { rgb.push(if alpha == 255 { c } else { over_white(if multiplied { divided(c, alpha) } else { c }, alpha) }) }
+        at += used
+    }
+    rgb
+}
+
+/// What a color of ink leaves of the light, rounded as in Pillow.
+priv fn ink(sample: u8, light: u32) -> u8 {
+    let v = sample.to_u32() * light + 128
+    (light - ((v >> 8) + v >> 8)).to_u8()
+}

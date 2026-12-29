@@ -1,0 +1,144 @@
+/// Fills the tables of a page. A port of `table_structure_model.py` and `base_table_model.py` in Docling, and of the part
+/// of `readingorder_model.py` that puts pictures into cells.
+namespace docling.pdf
+
+/// More words than this are no table. The time to match them with cells grows with the square.
+priv const MAX_TABLE_WORDS: u64 = 10_000
+
+/// The text of a table as the table model needs it: words, and lines from OCR where they replace words. Nothing if it is
+/// no table.
+fn table_words(page: Page, table: Cluster) -> Vec<TextCell> {
+    let read: Vec<Rect> = []
+    let printed: Vec<u32> = []
+    for id in table.cells {
+        if page.lines[id.to_u64()].ocr { read.push(page.lines[id.to_u64()].rect) } else { printed.push(id) }
+    }
+    let words: Vec<TextCell> = []
+    let boxes: Vec<Rect> = []
+    for w in page.words {
+        if docling.text.is_blank(w.text) || w.rect.inside(table.rect) <= 0.8 || touches_one(w.rect, read) { continue }
+        boxes.push(w.rect)
+        words.push(w.clone())
+        if words.len() > MAX_TABLE_WORDS { return [] }
+    }
+    for id in printed {
+        let c = page.lines[id.to_u64()]
+        if !docling.text.is_blank(c.text) && !touches_one(c.rect, boxes) && !touches_one(c.rect, read) { words.push(c.clone()) }
+    }
+    for id in table.cells { if page.lines[id.to_u64()].ocr { words.push(page.lines[id.to_u64()].clone()) } }
+    words
+}
+
+priv fn touches_one(r: Rect, others: [Rect]) -> bool {
+    for o in others { if r.touches(o) { return true } }
+    false
+}
+
+/// The rows and columns of all cells together. A table of `MAX_TABLE_WORDS` has a fifth of them.
+priv const MAX_SPANS: u64 = 100_000
+
+/// Whether all cells are inside the table, and not so large that they take long to go through.
+fn Grid.is_sound(g: Grid) -> bool {
+    let spans: u64 = 0
+    for c in g.cells {
+        if c.row_span == 0 || c.col_span == 0 || c.row >= g.rows || c.col >= g.cols || c.row_span > g.rows - c.row || c.col_span > g.cols - c.col { return false }
+        spans += c.row_span.to_u64() + c.col_span.to_u64()
+        if spans > MAX_SPANS { return false }
+    }
+    true
+}
+
+/// Put the words into the cells of the grid that was made from them.
+fn fill_cells(move grid: Grid, words: [TextCell]) -> Filled {
+    let texts: Vec<std.bytes.Bytes> = []
+    for _ in grid.cells { texts.push(std.bytes.Bytes.new()) }
+    for i in 0..std.num.min(words.len(), grid.words.len()) {
+        let at = grid.words[i].to_u64()
+        if at >= texts.len() { continue }
+        if texts[at].len() > 0 { texts[at].push_byte(' ') }
+        texts[at].push_str(words[i].text)
+    }
+    Filled { grid, texts: texts.map { t => tidy(t) } }
+}
+
+/// A table without cells keeps its text in the parts inside it. Give it another one for the lines that no part has.
+fn keep_text(mut layout: Layout, page: Page, table: u32) {
+    let held = Vec.filled(page.lines.len(), false)
+    for i in 0..layout.clusters.len() {
+        if i != table.to_u64() { for id in layout.clusters[i].cells { held[id.to_u64()] = true } }
+    }
+    let box = layout.clusters[table.to_u64()].rect
+    let rest: Vec<u32> = []
+    for i in 0..page.lines.len() {
+        if !held[i] && !docling.text.is_blank(page.lines[i].text) && page.lines[i].rect.inside(box) > 0.5 { rest.push(i.to_u32()) }
+    }
+    if rest.is_empty() { return }
+    layout.clusters[table.to_u64()].children.push(layout.clusters.len().to_u32())
+    let score = layout.clusters[table.to_u64()].score
+    layout.clusters.push(Cluster { label: .Text, rect: box, score, cells: rest, children: [], found: box })
+}
+
+/// How much of a picture a cell has to cover to hold it.
+priv const COVERED: f32 = 0.8
+
+/// Put pictures without a caption into the table cells that they are in. `from` is the first part of the page.
+fn put_into_cells(mut parts: Vec<Part>, from: u64) {
+    for i in from..parts.len() {
+        if parts[i].label != .Picture || !parts[i].captions.is_empty() || !parts[i].footnotes.is_empty() { continue }
+        let best: Option<(f32, u64, u32)> = .None
+        for t in from..parts.len() {
+            if !is_table(parts[t].label) || parts[i].rect.inside(parts[t].rect) < COVERED { continue }
+            let found: Option<(f32, u32)> = match parts[t].table { .Some(f) => cell_around(f.grid.cells, parts[i].rect), .None => .None }
+            if found is .Some((share, cell)) && !(best is .Some((most, _, _)) && share <= most) { best = .Some((share, t, cell)) }
+        }
+        if best is .Some((_, t, cell)) {
+            parts[t].in_cells.push((cell, i.to_u32()))
+            parts[i].taken = true
+        }
+    }
+}
+
+/// The cell that holds a picture, and how much of it. Boxes of cells can overlap, so the row and the column whose cells
+/// are nearest come first.
+priv fn cell_around(cells: [GridCell], r: Rect) -> Option<(f32, u32)> {
+    let row = nearest_line(cells, middle(r, false), false)
+    let col = nearest_line(cells, middle(r, true), true)
+    let best: Option<(f32, u32)> = .None
+    let exact = false
+    for i in 0..cells.len() {
+        let c = cells[i]
+        let share = r.inside(c.rect)
+        if share < COVERED { continue }
+        let here = c.row <= row && row < c.row + c.row_span && c.col <= col && col < c.col + c.col_span
+        if exact && !here { continue }
+        if best is .Some((most, _)) && share < most && here == exact { continue }
+        best = .Some((share, i.to_u32()))
+        exact = here
+    }
+    best
+}
+
+/// The row or the column whose cells have their middle nearest to `at`. The middle of most cells counts.
+priv fn nearest_line(cells: [GridCell], at: f32, upright: bool) -> u32 {
+    let lines: Vec<(u32, Vec<f32>)> = []
+    for c in cells {
+        let (from, count) = if upright { (c.col, c.col_span) } else { (c.row, c.row_span) }
+        let m = middle(c.rect, upright)
+        for line in from..from + count {
+            let k = lines.find_index({ l => l.0 == line }) ?? lines.len()
+            if k == lines.len() { lines.push((line, [])) }
+            lines[k].1.push(m)
+        }
+    }
+    let best: u32 = 0
+    let least = std.f32.INFINITY
+    for (line, middles) in lines {
+        let sorted = middles.clone()
+        sorted.sort()
+        let away = (median(sorted) - at).abs()
+        if away < least { least = away; best = line }
+    }
+    best
+}
+
+priv fn middle(r: Rect, upright: bool) -> f32 { if upright { 0.5 * (r.l + r.r) } else { 0.5 * (r.t + r.b) } }

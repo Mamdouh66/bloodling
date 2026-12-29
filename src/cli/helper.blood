@@ -1,0 +1,28 @@
+/// The other side of the helper processes: a worker for many files, the reader of a PDF file, and the one with the models.
+namespace docling.cli
+
+pub shareable extern service System {
+    fn getppid() -> i32 = "getppid"
+    fn sysconf(name: i32) -> i64 = "sysconf"
+}
+
+/// Milliseconds between two looks at the process that started this one.
+priv const GLANCE: i64 = 200
+
+/// End this process as soon as `parent` is gone, which started it, however that ended. A library that is at work would not
+/// notice for minutes.
+priv fn watch(parent: u64) needs { System, std.tasks.Tasks, std.sys.Process } {
+    while (try std.tasks.sleep(std.time.millis(GLANCE))).is_ok() { if System.getppid().to_u64() != parent { std.sys.Process.exit(3) } }
+}
+
+/// Do the work of a helper process. The last argument is the process that started it.
+priv fn help(args: [str]) -> u8 needs { System, docling.pdf.Native, docling.models.Native, std.Unsafe, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc, std.sys.Process, std.sys.Signals, std.sys.Clock, std.tasks.Tasks } fails { cli.Usage } {
+    if args[0] == docling.pdf.READER && args.len() == 4 {
+        // Without a library of its own the reader takes the one in the folder of the models.
+        return docling.pdf.serve(if args[1].is_empty() { try docling.models.pdfium(args[2]) } else { .Ok(args[1].clone()) })
+    }
+    if args[0] == docling.models.SERVER && args.len() == 3 { return docling.models.serve(args[1]) }
+    if args[0] != WORKER { return 2 }
+    let (given, jobs) = receive_jobs(std.sys.Stdio.read_all_bytes(2_147_483_647) ?? return 2) ?? return 2
+    run(cli.parse<Args>(given)?, given, jobs, docling.latex.pdf_renderer())
+}

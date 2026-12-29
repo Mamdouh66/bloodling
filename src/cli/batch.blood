@@ -18,16 +18,26 @@ priv fn read_reports(bytes: [u8], batch: [u64], mut progress: Vec<Progress>, mut
         let tag = r.u64_le() ?? return used
         let length = r.u64_le() ?? return used
         let payload = r.take(length) ?? return used
-        if tag / 3 >= batch.len() { return used }
+        if tag / STATES >= batch.len() { return used }
         used = bytes.len() - r.remaining()
-        let i = batch[tag / 3]
-        if tag % 3 == 0 {
-            progress[i] = .Started
-            continue
+        let i = batch[tag / STATES]
+        match tag % STATES {
+            STARTED => {
+                // Also for the second time, after a crash.
+                results[i] = Outcome {}
+                progress[i] = .Started
+            },
+            WARNING => { results[i].warning = std.text.from_utf8_lossy(payload) },
+            SIMPLE => { results[i].simple = true },
+            FAILED => {
+                results[i].error = std.text.from_utf8_lossy(payload)
+                progress[i] = .Finished
+            },
+            _ => {
+                if length > 0 { results[i].printed.push(std.bytes.Bytes.from_vec(payload.to_vec())) }
+                progress[i] = .Finished
+            },
         }
-        if tag % 3 == 2 { results[i].error = std.text.from_utf8_lossy(payload) }
-        else if length > 0 { results[i].printed.push(std.bytes.Bytes.from_vec(payload.to_vec())) }
-        progress[i] = .Finished
     }
     used
 }
@@ -125,7 +135,7 @@ priv fn supervise(a: Args, args: [str], jobs: [Job], order: [u64], mut results: 
     defer { let _ = try (move signals).close() }
     let cmd = std.sys.command(std.sys.Process.self_path() ?? return 2)
     cmd.args.push(WORKER.clone())
-    for arg in args { cmd.args.push(arg.clone()) }
+    cmd.args.push("${std.sys.Process.pid()}")
     let progress: Vec<Progress> = []
     for _ in jobs { progress.push(.Pending) }
     let pending = order.to_vec()
@@ -135,7 +145,7 @@ priv fn supervise(a: Args, args: [str], jobs: [Job], order: [u64], mut results: 
         let resumed = retry.is_empty()
         let batch: Vec<u64> = if resumed { pending.clone() } else { [retry.pop() ?? return 2] }
         let pid: u32 = 0
-        let code = launch(cmd, send_jobs(jobs, batch), signals, order, batch, mut next, mut progress, mut results, mut pid)
+        let code = launch(cmd, send_jobs(args, jobs, batch), signals, order, batch, mut next, mut progress, mut results, mut pid)
         if code != 0 && pid != 0 { sweep(a.output, targets_of(a), jobs, batch, progress, pid) }
         if code == NO_READER { return 1 }
         if code == 130 || code == 143 || code == 2 { return code }

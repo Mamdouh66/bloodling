@@ -1,0 +1,254 @@
+/// Converts PDF files, with models or in the simple mode of `guess.blood`, and images, which need models.
+namespace docling.pdf
+
+/// What OCR reads.
+pub enum Ocr {
+    Nothing
+    /// Pictures, and regions where the file has no text for what is drawn.
+    Gaps
+    /// Every page as if it was a picture, instead of the text of the file.
+    Everything
+}
+
+pub struct Options {
+    /// The program that reads files with PDFium: this one. See `serve.blood`.
+    pub program: str
+    /// The PDFium library. Empty for the one in `folder`, where the models are.
+    pub library: str = ""
+    pub folder: str
+    pub password: str = ""
+    /// The pages to read, both included.
+    pub first: u32 = 1
+    pub last: u32 = 0xFFFF_FFFF
+    /// The seconds for this file. When they are over, the document has the pages that are ready.
+    pub seconds: Option<f64> = .None
+    /// Whether to cut out the pictures.
+    pub pictures: bool = true
+    /// Whether to use the models.
+    pub models: bool = true
+    /// Only with models.
+    pub ocr: Ocr = .Gaps
+}
+
+pub struct Converted {
+    pub doc: docling.doc.Doc
+    /// How many pages it has, and how many it should have. They differ if time ran out.
+    pub pages: u32
+    pub wanted: u32
+    /// Whether time ran out for some pictures of these pages.
+    pub without_pictures: bool
+}
+
+/// More pages than nearly every real document. They take three quarters of an hour with the models, and all of them are
+/// in memory at the end.
+priv const MAX_PAGES: u32 = 10_000
+
+/// Several files can share `models`. They wait for each other then, which does not count for `Options.seconds`.
+pub fn convert(data: [u8], info: docling.Info, o: Options, models: docling.models.Models) -> Converted
+    needs { std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { docling.Error } {
+    let file = File.open(o, data) catch { Late {} => fail too_late(), e => fail e }
+    let result = try {
+        let wanted = count_pages(o, file.pages)?
+        let c = Converted { doc: docling.doc.Doc.new(""), pages: 0, wanted, without_pictures: false }
+        let draft = if o.models { read_pages(file, mut c, o, models)? } else { guess_pages(file, mut c, o)? }
+        draft.merge()
+        c.doc = draft.build(info, "application/pdf")
+        docling.check_size(c.doc)?
+        c
+    }
+    (move file).close()
+    match move result { .Ok(c) => c, .Err(e) => fail e }
+}
+
+priv fn too_late() -> docling.Error { .TooLarge { what: "no page was ready within --document-timeout" } }
+
+/// How many pages to read in a file that has `all`.
+fn count_pages(o: Options, all: u32) -> u32 fails { docling.Error } {
+    if o.first > all { fail .Unsupported { what: "page ${o.first} of a file with $all pages" } }
+    let wanted = std.num.min(o.last, all) - o.first + 1
+    if wanted > MAX_PAGES { fail .TooLarge { what: "$wanted pages, more than $MAX_PAGES at once. Choose some with --page-range, such as 1-$MAX_PAGES" } }
+    wanted
+}
+
+/// A page of this many square points is A2, and its image for OCR has 50 MB.
+priv const LARGE: f32 = 2_000_000.0
+
+/// A page with everything that goes into the document.
+priv struct Finished { page: Page, layout: Layout, tables: Vec<Option<Filled>>, images: Vec<Vec<u8>> }
+
+/// The document so far, and pages that were faster than one before them.
+priv struct Sorted {
+    draft: Draft
+    pages: u64 = 0
+    early: std.Map<u64, Finished>
+    /// A page that failed or was late. Those after it are for nothing.
+    end: u64 = u64.MAX
+}
+
+priv enum End { Ready, Skipped, Late, Failed { error: docling.Error } }
+
+/// Read several pages at the same time.
+priv fn read_pages(file: File, mut c: Converted, o: Options, models: docling.models.Models) -> Draft needs { std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { docling.Error } {
+    let sorted = std.sync.Mutex.new(Sorted { draft: Draft.new(), early: std.Map.new() })
+    file.pace.rest()
+    let ends = std.tasks.for_n_bounded(c.wanted.to_u64(), models.pages_at_once(), |k| {
+        if sorted.with({ mut s => k > s.end }) { return End.Skipped }
+        let end = try {
+            let page = read_one(file, o.first + k.to_u32(), o, models)?
+            sorted.with { mut s => s.add(k, move page) }
+            End.Ready
+        } catch { Late {} => End.Late, e => End.Failed { error: e } }
+        if !(end is .Ready) { sorted.with { mut s => s.end = k } }
+        end
+    })
+    let Sorted { draft, .. } = std.sync.Mutex.into_inner(move sorted)
+    for end in move ends {
+        match move end {
+            .Ready => c.pages += 1,
+            .Late => if c.pages == 0 { fail too_late() } else { break },
+            .Failed { error } => fail error,
+            .Skipped => break,
+        }
+    }
+    draft
+}
+
+priv fn Sorted.add(mut s: Sorted, k: u64, move page: Finished) {
+    s.early.insert(k, move page)
+    while s.early.remove(s.pages) is .Some(p) {
+        let Finished { page, layout, tables, images } = move p
+        s.draft.add_page(page, layout, move tables, move images)
+        s.pages += 1
+    }
+}
+
+/// The text and the drawings of a page, and whether it is a large one.
+priv fn read_text(file: File, no: u32, models: docling.models.Models) -> (Page, bool) needs { std.sys.Clock, std.tasks.Tasks } fails { docling.Error, Late } {
+    models.enter(false, file.pace)
+    defer models.leave(false, file.pace)
+    let page = file.page(no)?
+    let large = page.width * page.height > LARGE
+    (page, large)
+}
+
+priv fn read_one(file: File, no: u32, o: Options, models: docling.models.Models) -> Finished needs { std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { docling.Error, Late } {
+    let (page, large) = read_text(file, no, models)?
+    models.enter(large, file.pace)
+    defer models.leave(large, file.pace)
+    let regions = find_regions(file, no, 0, models)?
+    let turns = if o.ocr is .Nothing { 0 } else { read_upright(file, mut page, mut regions, o.ocr is .Everything, models)? }
+    let layout = arrange(page, regions)
+    layout.turns = turns
+    let (tables, images) = look_closer(file, page, mut layout, o.pictures, .Some(models))?
+    Finished { page, layout, tables, images }
+}
+
+/// What the layout model finds on a page after some quarter turns to the right.
+fn find_regions(file: File, no: u32, turns: u8, models: docling.models.Models) -> Vec<Region> needs { std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { docling.Error, Late } {
+    let image = file.layout_image(no)?.turned(turns)
+    models.layout(image, file.pace)? ?? fail Late {}
+}
+
+priv fn guess_pages(file: File, mut c: Converted, o: Options) -> Draft needs { std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { docling.Error } {
+    let draft = Draft.new()
+    let pages: Vec<Page> = []
+    let text = false
+    while c.pages < c.wanted && !(c.pages > 0 && file.pace.is_over()) {
+        let page = file.page(o.first + c.pages) catch {
+            Late {} => if c.pages == 0 { fail too_late() } else { break },
+            e => fail e,
+        }
+        // Only the table model needs them.
+        page.words = []
+        if !page.lines.is_empty() { text = true }
+        pages.push(page)
+        c.pages += 1
+    }
+    if !text && c.pages == c.wanted { fail .Unsupported { what: "a PDF without text. Reading the text in its pictures needs models. Run: bloodling models download" } }
+    let layouts = guess(pages)
+    for i in 0..pages.len() {
+        if !c.without_pictures && !file.pace.is_over() {
+            let done = try {
+                let (tables, images) = look_closer(file, pages[i], mut layouts[i], o.pictures, .None)?
+                draft.add_page(pages[i], layouts[i], move tables, move images)
+                true
+            } catch { Late {} => false, e => fail e }
+            if done { continue }
+        }
+        // The text is there. Only the images of the pictures come too late.
+        c.without_pictures = c.without_pictures || (o.pictures && layouts[i].has_picture())
+        let (tables, images) = look_closer(file, pages[i], mut layouts[i], false, .None) catch { Late {} => fail too_late(), e => fail e }
+        draft.add_page(pages[i], layouts[i], move tables, move images)
+    }
+    draft
+}
+
+priv fn Layout.has_picture(l: Layout) -> bool {
+    for id in l.top { if l.clusters[id.to_u64()].label == .Picture { return true } }
+    false
+}
+
+/// The tables and the pictures of a page. Without models a table stays as it is.
+priv fn look_closer(file: File, page: Page, mut layout: Layout, pictures: bool, models: Option<view docling.models.Models>) -> (Vec<Option<Filled>>, Vec<Vec<u8>>)
+    needs { std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { docling.Error, Late } {
+    // The large image of the page, once a picture or a table needs it.
+    let raster: Option<Raster> = .None
+    let share: (f32, f32) = (1.0, 1.0)
+    let tables: Vec<Option<Filled>> = []
+    let images: Vec<Vec<u8>> = []
+    for id in layout.top.clone() {
+        let label = layout.clusters[id.to_u64()].label
+        let picture = label == .Picture && pictures
+        let table = is_table(label) && models.is_some()
+        if (picture || table) && raster.is_none() {
+            let r = file.raster(page.no, PAGE_SCALE)?.turned(layout.turns)
+            share = r.fit(PAGE_SCALE)
+            raster = .Some(move r)
+        }
+        images.push(match raster { .Some(r) => if picture { r.cut(layout.clusters[id.to_u64()].rect.scaled(share), layout.turns)? } else { [] }, .None => [] })
+        tables.push(match (models, raster) { (.Some(m), .Some(r)) => if table { read_table(file, page, mut layout, id, r, share, m)? } else { .None }, _ => .None })
+    }
+    (tables, images)
+}
+
+/// The cells of a table with their text. The page of the image has `share` of the real sides. Without a structure the layout keeps the text.
+priv fn read_table(file: File, page: Page, mut layout: Layout, id: u32, raster: Raster, share: (f32, f32), models: docling.models.Models) -> Option<Filled> needs { std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { docling.Error, Late } {
+    let words = table_words(page, layout.clusters[id.to_u64()])
+    if !words.is_empty() {
+        let box = layout.clusters[id.to_u64()].rect.scaled(share)
+        for i in 0..words.len() { words[i].rect = words[i].rect.scaled(share) }
+        let grid = models.table(raster, box, words, file.pace)? ?? fail Late {}
+        if !grid.is_sound() { fail docling.Error.Unsupported { what: "a table, because the model process gave cells outside of it" } }
+        for i in 0..grid.cells.len() {
+            grid.cells[i].rect = grid.cells[i].rect.scaled_back(share)
+            if !grid.cells[i].rect.is_possible() { fail docling.Error.Unsupported { what: "a table, because the model process gave cells far away from the page" } }
+        }
+        if grid.rows > 0 { return .Some(fill_cells(grid, words)) }
+    }
+    keep_text(mut layout, page, id)
+    .None
+}
+
+/// A piece of a page as PNG, or nothing if it has no pixels. It looks as in the file, before the page had `turns`.
+fn Raster.cut(r: Raster, box: Rect, turns: u8 = 0) -> Vec<u8> fails { docling.Error } {
+    if turns > 0 { return r.clone().turned(4 - turns).cut(box.turned(4 - turns, r.page_width, r.page_height))? }
+    let left = pixel(box.l / r.page_width, r.width)
+    let right = pixel(box.r / r.page_width, r.width)
+    let top = pixel(box.t / r.page_height, r.height)
+    let bottom = pixel(box.b / r.page_height, r.height)
+    if left >= right || top >= bottom { return [] }
+    let pixels: Vec<u8> = Vec.with_capacity((right - left) * (bottom - top) * 4)
+    for y in top..bottom {
+        for x in left..right {
+            let i = (y * r.width.to_u64() + x) * 3
+            pixels.push(r.rgb[i])
+            pixels.push(r.rgb[i + 1])
+            pixels.push(r.rgb[i + 2])
+            pixels.push(255)
+        }
+    }
+    try { image.png_encode(image.Image { w: (right - left).to_u32(), h: (bottom - top).to_u32(), pixels })? } catch { _ => fail .TooLarge { what: "a picture on a page" } }
+}
+
+/// The pixel at a share of a side that has `n` of them.
+priv fn pixel(share: f32, n: u32) -> u64 { (std.f32.clamp(share, 0.0, 1.0) * n.to_f32()).round().to_u64() }

@@ -1,0 +1,82 @@
+/// Pictures that are much longer than wide. RapidOCR changes the size of such a strip as a whole: either its text gets too
+/// small to read, or the detection model needs gigabytes. Here they go through in parts.
+namespace docling.models
+
+/// The longest part, which is also the longest side that the models see, and the most pixels in one.
+priv const LONGEST_PART: u64 = 2000
+priv const LARGEST_PART: u64 = 2_800_000
+
+/// Thinner parts get black pixels at both sides up to this width, so that they do not grow too much.
+priv const THIN: u64 = 400
+
+/// No letter fits into fewer pixels.
+const LEAST_WIDTH: u64 = 5
+
+/// A strip that is longer than this many parts would keep the models busy for minutes.
+const MAX_PARTS: u64 = 100
+
+/// How far from a cut there should be nothing, in pixels.
+priv const MARGIN: u64 = 8
+
+/// RapidOCR brings longer pictures to 2000 pixels. Up to twice of that, one can still read ordinary text afterwards.
+priv const READABLE: u64 = 4000
+
+/// Whether a picture goes through in one piece. All that are at most 8 times as long as wide do, as in RapidOCR.
+fn is_whole(width: u64, height: u64) -> bool {
+    let (longer, shorter) = (std.num.max(width, height), std.num.min(width, height))
+    let pixels = detection_pixels(width, height)
+    longer <= shorter * 8 || (longer <= READABLE && pixels > 0 && pixels <= MAX_DETECTION)
+}
+
+/// The parts of a strip, from one pixel to another along its longer side. Each ends where the picture changes least from
+/// one edge to the other: between two lines of text, or between two words.
+fn parts_of(rgb: [u8], width: u64, height: u64) -> Vec<(u64, u64)> {
+    let (length, across) = (std.num.max(width, height), std.num.min(width, height))
+    // From a strip that is wider than 2000 pixels, a part gets smaller again.
+    let part = std.num.min(LONGEST_PART, LARGEST_PART / std.num.min(across, 2000))
+    let parts: Vec<(u64, u64)> = []
+    let from: u64 = 0
+    while length - from > part {
+        let to = emptiest(rgb, width, height, from + part * 3 / 4, std.num.min(from + part, length - part / 8))
+        parts.push((from, to))
+        from = to
+    }
+    parts.push((from, length))
+    parts
+}
+
+/// The last of the places with the least changes around them.
+priv fn emptiest(rgb: [u8], width: u64, height: u64, from: u64, end: u64) -> u64 {
+    // The way to the next pixel along the strip, and the way across.
+    let (along, across, count) = if height > width { (width * 3, 3u64, width) } else { (3u64, width * 3, height) }
+    // Sums of the changes from `from` to each place. Green says enough about how bright a pixel is.
+    let sums: Vec<u64> = [0]
+    for i in from..end {
+        let sum: u64 = 0
+        for k in 1..count {
+            let at = i * along + k * across + 1
+            let (a, b) = (rgb[at], rgb[at - across])
+            sum += (if a > b { a - b } else { b - a }).to_u64()
+        }
+        sums.push(sums[i - from] + sum)
+    }
+    let (best, least) = (from + MARGIN, u64.MAX)
+    for i in MARGIN..end - from - MARGIN {
+        let changes = sums[i + MARGIN] - sums[i - MARGIN]
+        if changes <= least { best = from + i; least = changes }
+    }
+    best
+}
+
+/// A part of a strip as a picture, and how many pixels were added at the left and at the top.
+fn cut_part(rgb: [u8], width: u64, height: u64, from: u64, to: u64) -> (Picture, u64, u64) {
+    let shorter = std.num.min(width, height)
+    let more = if shorter < THIN { (THIN - shorter + 1) / 2 } else { 0 }
+    if height > width {
+        let part = Picture { width, height: to - from, rgb: rgb[from * width * 3..to * width * 3].to_vec() }
+        (padded(part, more, 0), more, 0)
+    } else {
+        let part = Picture { width: to - from, height, rgb: window(rgb, width, from, 0, to - from, height) }
+        (padded(part, 0, more), 0, more)
+    }
+}

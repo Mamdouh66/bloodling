@@ -3,69 +3,95 @@ namespace docling.cli
 
 priv const WORKER: str = "--docling-batch-worker"
 
-priv fn send_jobs(jobs: [Job], batch: [u64]) -> std.bytes.Bytes {
+/// What a worker needs to know: the arguments of this command, and its jobs. All of it goes through a pipe, because everyone
+/// on the computer can see the arguments of a process, and one of them can be the password for PDF files.
+priv fn send_jobs(args: [str], jobs: [Job], batch: [u64]) -> std.bytes.Bytes {
     let bytes = std.bytes.Bytes.new()
+    bytes.push_u64_le(args.len())
+    for arg in args { put_text(mut bytes, arg) }
     for i in batch {
-        let j = jobs[i]
-        bytes.push_u64_le(j.size)
-        bytes.push_u64_le(j.path.len())
-        bytes.push_str(j.path)
-        bytes.push_u64_le(j.name.len())
-        bytes.push_str(j.name)
+        bytes.push_u64_le(jobs[i].size)
+        put_text(mut bytes, jobs[i].path)
+        put_text(mut bytes, jobs[i].name)
     }
     bytes
 }
 
-priv fn receive_jobs(bytes: [u8]) -> Option<Vec<Job>> {
+priv fn receive_jobs(bytes: [u8]) -> Option<(Vec<str>, Vec<Job>)> {
     let r = std.bytes.Reader.new(bytes)
+    let args: Vec<str> = []
+    for _ in 0..r.u64_le() ?? return .None { args.push(take_text(mut r) ?? return .None) }
     let jobs: Vec<Job> = []
     while r.remaining() > 0 {
         let size = r.u64_le() ?? return .None
-        let n = r.u64_le() ?? return .None
-        let path = std.text.from_utf8_slice(r.take(n) ?? return .None) ?? return .None
-        let m = r.u64_le() ?? return .None
-        let name = std.text.from_utf8_slice(r.take(m) ?? return .None) ?? return .None
-        jobs.push(Job { path, name, size })
+        jobs.push(Job { path: take_text(mut r) ?? return .None, name: take_text(mut r) ?? return .None, size })
     }
-    .Some(jobs)
+    if jobs.is_empty() { .None } else { .Some((args, jobs)) }
 }
 
-/// Each record has a job number, a state and the length of the following error or output.
+priv fn put_text(mut out: std.bytes.Bytes, s: str) {
+    out.push_u64_le(s.len())
+    out.push_str(s)
+}
+
+priv fn take_text(mut r: std.bytes.Reader) -> Option<str> {
+    let n = r.u64_le() ?? return .None
+    (try std.text.from_utf8_slice(r.take(n) ?? return .None)).ok()
+}
+
+/// The states in a record: the job starts, its outputs, its error, what is missing in the outputs, and that no model has
+/// seen the PDF file.
+priv const STARTED: u64 = 0
+priv const DONE: u64 = 1
+priv const FAILED: u64 = 2
+priv const WARNING: u64 = 3
+priv const SIMPLE: u64 = 4
+priv const STATES: u64 = 5
+
+/// Each record has a job number and a state, and the length of the following error, output or warning.
 /// The parent ignores an incomplete last record if the child dies during a write.
 priv fn report(k: u64, result: Option<Outcome>) needs { std.sys.Stdio } fails { std.sys.IoError } {
-    let header: [u8; 16] = [0; 16]
-    let state: u64 = 0
+    let o = match result { .Some(o) => o, .None => { put_header(k, STARTED, 0)?; return } }
+    if !o.warning.is_empty() {
+        put_header(k, WARNING, o.warning.len())?
+        std.sys.Stdio.write_out(o.warning)?
+    }
+    if o.simple { put_header(k, SIMPLE, 0)? }
+    if !o.error.is_empty() {
+        put_header(k, FAILED, o.error.len())?
+        std.sys.Stdio.write_out(o.error)?
+        return
+    }
     let length: u64 = 0
-    if result is .Some(o) {
-        if o.error.is_empty() {
-            state = 1
-            for out in o.printed { length += out.len() }
-        } else {
-            state = 2
-            length = o.error.len()
-        }
-    }
-    std.bytes.store_u64_le_slice(mut header, 0, k * 3 + state)
-    std.bytes.store_u64_le_slice(mut header, 8, length)
-    std.sys.Stdio.write_out(header)?
-    if result is .Some(o) && length > 0 {
-        if state == 2 { std.sys.Stdio.write_out(o.error)? }
-        else { for out in o.printed { std.sys.Stdio.write_out(out)? } }
-    }
+    for out in o.printed { length += out.len() }
+    put_header(k, DONE, length)?
+    for out in o.printed { std.sys.Stdio.write_out(out)? }
 }
 
-priv fn worker(a: Args, formats: [Wanted], renderer: str, tokenizer: Option<docling.chunk.Tokenizer>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, std.os.Libc, std.sys.Process } {
-    let input = std.sys.Stdio.read_all_bytes(2_147_483_647) ?? return 2
-    let jobs = receive_jobs(input) ?? return 2
-    let threads = if a.threads == 0 { std.tasks.Tasks.width() } else { a.threads }
+priv fn put_header(k: u64, state: u64, length: u64) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let header: [u8; 16] = [0; 16]
+    std.bytes.store_u64_le_slice(mut header, 0, k * STATES + state)
+    std.bytes.store_u64_le_slice(mut header, 8, length)
+    std.sys.Stdio.write_out(header)?
+}
+
+/// How many files, and pages of a file, to work on at the same time.
+fn thread_count(a: Args) -> u64 needs { std.tasks.Tasks } {
+    match a.threads { .Some(n) if n > 0 => n, _ => std.tasks.Tasks.width() }
+}
+
+priv fn worker(a: Args, jobs: [Job], formats: [Wanted], renderer: str, tokenizer: Option<docling.chunk.Tokenizer>) -> u8 needs { System, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, std.os.Libc, std.sys.Process, std.sys.Clock, std.sys.Env } {
+    let threads = thread_count(a)
     let stop = std.sync.Atomic.new(false)
     let pipe = std.sync.Mutex.new(false)
+    // All threads share the processes with models.
+    let tools = PdfTools.new(a, jobs)
     let _ = std.tasks.for_n_bounded(jobs.len(), threads, |k| {
         pipe.with { mut failed =>
             if (try report(k, .None)) is .Err(_) { failed = true }
         }
-        let o = if stop.load(.Relaxed) { Outcome { error: "skipped", printed: [] } }
-            else { one(a, formats, jobs[k], a.output == "-", false, renderer, tokenizer) }
+        let o = if stop.load(.Relaxed) { Outcome { error: "skipped" } }
+            else { one(a, formats, jobs[k], a.output == "-", false, renderer, tools, tokenizer) }
         if a.abort && !o.error.is_empty() { stop.store(true, .Relaxed) }
         pipe.with { mut failed =>
             if (try report(k, .Some(move o))) is .Err(_) {
@@ -75,5 +101,6 @@ priv fn worker(a: Args, formats: [Wanted], renderer: str, tokenizer: Option<docl
             }
         }
     })
+    (move tools).close()
     if std.sync.Mutex.into_inner(move pipe) { 2 } else { 0 }
 }

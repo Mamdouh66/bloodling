@@ -19,3 +19,19 @@ test "the first members of an archive count more than the extension" {
     assert detect("a.docx", two) == .Pptx
     assert detect("a.docx", b"PK\x03\x04") == .Docx
 }
+
+test "a file that starts like a PDF file is one, whatever its name" {
+    // As in Docling, which asks the `filetype` package first and looks at the extension only if that knows nothing.
+    for name in ["notes.md", "page.html", "a.txt", "a.docx", "noname"] { assert detect(name, b"%PDF-1.4\n1 0 obj") == .Pdf }
+    assert detect("notes.md", b"The start of a file is %PDF-1.4") == .Md
+}
+
+test "the start of a picture file counts only for a name that says nothing" {
+    let tiff: [u8] = b"II\x2a\x00\x08\x00\x00\x00"
+    assert detect("scan", tiff) == .Image
+    assert detect("scan.TIFF", tiff) == .Image
+    assert detect("photo.jpeg", b"\xff\xd8\xff\xe0") == .Image
+    // The second header of a BMP file has 40 bytes. Text can start with the same two letters.
+    assert detect("scan", b"BM\x00\x00\x00\x00\x00\x00\x00\x00\x36\x00\x00\x00\x28\x00\x00\x00") == .Image
+    assert detect("noname", b"BMW is a maker of cars") != .Image
+}

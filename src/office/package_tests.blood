@@ -40,6 +40,48 @@ priv fn Package.finish(mut p: Package) {
     p.bytes.push_u16_le(0)
 }
 
+test "Word lists with many empty paragraphs and headings of absurd levels stay cheap" {
+    let p = Package {}
+    p.add("_rels/.rels", """
+        <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+          <Relationship Id="one" Type="officeDocument" Target="word/document.xml"/>
+        </Relationships>
+    """)
+    p.add("word/_rels/document.xml.rels", """
+        <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+          <Relationship Id="one" Type="styles" Target="styles.xml"/>
+        </Relationships>
+    """)
+    p.add("word/styles.xml", """
+        <w:styles xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+          <w:style w:type="paragraph" w:styleId="Heading:100000000"><w:name w:val="x"/></w:style>
+        </w:styles>
+    """)
+    let pair = """
+        <w:p><w:pPr><w:numPr><w:ilvl w:val="0"/><w:numId w:val="1"/></w:numPr></w:pPr><w:r><w:t>x</w:t></w:r></w:p><w:p/>
+    """
+    p.add("word/document.xml", """
+        <w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>
+          ${pair.repeat(20_000)}
+          <w:p><w:pPr><w:pStyle w:val="Heading:100000000"/></w:pPr><w:r><w:t>End</w:t></w:r></w:p>
+        </w:body></w:document>
+    """)
+    p.finish()
+    let d = docling.docx.convert(p.bytes, docling.Info { filename: "test.docx", dir: "" })?
+    let lists: u32 = 0
+    let items: u32 = 0
+    let texts: u32 = 0
+    let groups: u32 = 0
+    for n in d.nodes {
+        if n.dead { continue }
+        if n.label == .List { lists += 1 }
+        if n.label == .ListItem { items += 1 }
+        if n.label == .Text { texts += 1 }
+        if n.label == .Section { groups += 1 }
+    }
+    assert lists == 1 && items == 20_000 && texts == 1 && groups > 100 && groups < 300
+}
+
 test "Excel applies page range after filtering sheet names and keeps hidden layers" {
     let p = Package {}
     p.add("xl/workbook.xml", """

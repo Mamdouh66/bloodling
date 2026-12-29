@@ -1,0 +1,191 @@
+/// The messages between the converter and the model process, little-endian. A question and an answer both start with a
+/// number that says what they are, and the length of the rest.
+namespace docling.models
+
+/// Questions.
+priv const ASK_LAYOUT: u32 = 1
+priv const ASK_TABLE: u32 = 2
+priv const ASK_READ: u32 = 3
+
+/// Answers. Everything but `OK` is an error, and its text follows.
+priv const OK: u32 = 0
+priv const MALFORMED: u32 = 1
+priv const UNSUPPORTED: u32 = 2
+priv const TOO_LARGE: u32 = 3
+
+/// The largest message: a page of 16,000 by 11,000 pixels.
+priv const MAX_MESSAGE: u64 = 536_870_912
+
+/// The regions that the layout model gives for a page, whatever their scores.
+priv const MAX_REGIONS: u64 = 300
+
+/// The lines of text that OCR can find on a page: there are not more areas than regions.
+priv const MAX_LINES: u64 = MAX_REGIONS * MAX_BOXES
+
+/// The most rows times columns. A structure has at most `MAX_TAGS` tags, and one for the end of each row.
+priv const MAX_PLACES: u64 = MAX_TAGS * MAX_TAGS / 4
+
+priv fn heading(what: u32, size: u64) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(12)
+    out.push_u32_le(what)
+    out.push_u64_le(size)
+    out
+}
+
+priv fn take_f32(mut r: std.bytes.Reader) -> Option<f32> { .Some(f32.from_bits(r.u32_le() ?? return .None)) }
+
+priv fn take_rect(mut r: std.bytes.Reader) -> Option<docling.pdf.Rect> {
+    .Some(docling.pdf.Rect {
+        l: take_f32(mut r) ?? return .None
+        t: take_f32(mut r) ?? return .None
+        r: take_f32(mut r) ?? return .None
+        b: take_f32(mut r) ?? return .None
+    })
+}
+
+/// Whether an answer can hold this box. The process that sends it reads files of strangers, so nothing in an answer counts
+/// before a check.
+priv fn is_box(r: docling.pdf.Rect) -> bool { r.is_possible() && r.l <= r.r && r.t <= r.b }
+
+/// A page, as the last part of a message.
+priv fn put_page(mut out: std.bytes.Bytes, page: docling.pdf.Raster) {
+    out.push_u32_le(page.width)
+    out.push_u32_le(page.height)
+    docling.pdf.put_f32(mut out, page.page_width)
+    docling.pdf.put_f32(mut out, page.page_height)
+    out.push_bytes(page.rgb)
+}
+
+/// The page in what is left of a message. The pixels stay in their place in memory, because there can be many.
+priv fn take_page(move message: std.bytes.Bytes, from: u64) -> Option<docling.pdf.Raster> {
+    let r = std.bytes.Reader.new(message.view_of()[from..])
+    let width = r.u32_le() ?? return .None
+    let height = r.u32_le() ?? return .None
+    let page_width = take_f32(mut r) ?? return .None
+    let page_height = take_f32(mut r) ?? return .None
+    let size = r.remaining()
+    // Three times the claimed number of pixels can be too much for 64 bits.
+    if size == 0 || size % 3 != 0 || width.to_u64() * height.to_u64() != size / 3 { return .None }
+    if !(page_width > 0.0 && page_height > 0.0 && page_width.is_finite() && page_height.is_finite()) { return .None }
+    message.consume(message.len() - size)
+    .Some(docling.pdf.Raster { width, height, page_width, page_height, rgb: (move message).into_vec() })
+}
+
+priv fn put_regions(mut out: std.bytes.Bytes, regions: [docling.pdf.Region]) {
+    for r in regions {
+        docling.pdf.put_text(mut out, r.label.name())
+        docling.pdf.put_rect(mut out, r.rect)
+        docling.pdf.put_f32(mut out, r.score)
+    }
+}
+
+priv fn take_regions(body: [u8]) -> Option<Vec<docling.pdf.Region>> {
+    let r = std.bytes.Reader.new(body)
+    let regions: Vec<docling.pdf.Region> = []
+    let labels = LAYOUT_LABELS.to_vec()
+    while r.remaining() > 0 {
+        let found = docling.pdf.Region {
+            label: docling.doc.Label.from_name(docling.pdf.take_text(mut r) ?? return .None) ?? return .None
+            rect: take_rect(mut r) ?? return .None
+            score: take_f32(mut r) ?? return .None
+        }
+        if !labels.contains(found.label) || !is_box(found.rect) || !found.score.is_finite() || regions.len() == MAX_REGIONS { return .None }
+        regions.push(found)
+    }
+    .Some(regions)
+}
+
+/// A question about a table: which model, where the table is, and the boxes of its words. The page follows.
+priv fn put_table(mut out: std.bytes.Bytes, fast: bool, table: docling.pdf.Rect, words: [docling.pdf.Rect]) {
+    out.push_u32_le(if fast { 1 } else { 0 })
+    docling.pdf.put_rect(mut out, table)
+    out.push_u32_le(words.len().to_u32())
+    for w in words { docling.pdf.put_rect(mut out, w) }
+}
+
+priv fn take_table(mut r: std.bytes.Reader) -> Option<(bool, docling.pdf.Rect, Vec<docling.pdf.Rect>)> {
+    let fast = (r.u32_le() ?? return .None) == 1
+    let table = take_rect(mut r) ?? return .None
+    let words: Vec<docling.pdf.Rect> = []
+    for _ in 0..r.u32_le() ?? return .None { words.push(take_rect(mut r) ?? return .None) }
+    .Some((fast, table, words))
+}
+
+priv fn put_grid(mut out: std.bytes.Bytes, g: docling.pdf.Grid) {
+    out.push_u32_le(g.rows)
+    out.push_u32_le(g.cols)
+    out.push_u32_le(g.words.len().to_u32())
+    for w in g.words { out.push_u32_le(w) }
+    for c in g.cells {
+        docling.pdf.put_rect(mut out, c.rect)
+        for n in [c.row, c.col, c.row_span, c.col_span] { out.push_u32_le(n) }
+        for b in [c.column_header, c.row_header, c.row_section] { out.push_byte(if b { 1 } else { 0 }) }
+    }
+}
+
+/// Whether at least one row or column starts at `from`, and none is beyond `count`.
+priv fn is_within(from: u32, span: u32, count: u32) -> bool { span > 0 && from < count && span <= count - from }
+
+priv fn take_grid(body: [u8]) -> Option<docling.pdf.Grid> {
+    let r = std.bytes.Reader.new(body)
+    let g = docling.pdf.Grid { rows: r.u32_le() ?? return .None, cols: r.u32_le() ?? return .None, cells: [] }
+    let places = g.rows.to_u64() * g.cols.to_u64()
+    if places > MAX_PLACES || (places == 0 && g.rows != g.cols) { return .None }
+    for _ in 0..r.u32_le() ?? return .None { g.words.push(r.u32_le() ?? return .None) }
+    while r.remaining() > 0 {
+        let c = docling.pdf.GridCell {
+            rect: take_rect(mut r) ?? return .None
+            row: r.u32_le() ?? return .None
+            col: r.u32_le() ?? return .None
+            row_span: r.u32_le() ?? return .None
+            col_span: r.u32_le() ?? return .None
+            column_header: (r.u8() ?? return .None) == 1
+            row_header: (r.u8() ?? return .None) == 1
+            row_section: (r.u8() ?? return .None) == 1
+        }
+        // The sides of a cell can be in the wrong order: upstream joins the boxes of some cells like that.
+        if !c.rect.is_possible() || !is_within(c.row, c.row_span, g.rows) || !is_within(c.col, c.col_span, g.cols) || g.cells.len() == places { return .None }
+        g.cells.push(c)
+    }
+    .Some(g)
+}
+
+/// A question about text: the language, and the areas to read. The page follows.
+priv fn put_areas(mut out: std.bytes.Bytes, language: str, areas: [docling.pdf.Rect]) {
+    docling.pdf.put_text(mut out, language)
+    out.push_u32_le(areas.len().to_u32())
+    for a in areas { docling.pdf.put_rect(mut out, a) }
+}
+
+priv fn take_areas(mut r: std.bytes.Reader) -> Option<(str, Vec<docling.pdf.Rect>)> {
+    let language = docling.pdf.take_text(mut r) ?? return .None
+    let areas: Vec<docling.pdf.Rect> = []
+    for _ in 0..r.u32_le() ?? return .None { areas.push(take_rect(mut r) ?? return .None) }
+    .Some((language, areas))
+}
+
+priv fn put_cells(mut out: std.bytes.Bytes, cells: [docling.pdf.TextCell]) {
+    for c in cells {
+        docling.pdf.put_rect(mut out, c.rect)
+        docling.pdf.put_f32(mut out, c.confidence)
+        out.push_byte(c.turn)
+        docling.pdf.put_text(mut out, c.text)
+    }
+}
+
+priv fn take_cells(body: [u8]) -> Option<Vec<docling.pdf.TextCell>> {
+    let r = std.bytes.Reader.new(body)
+    let cells: Vec<docling.pdf.TextCell> = []
+    while r.remaining() > 0 {
+        let cell = docling.pdf.TextCell {
+            rect: take_rect(mut r) ?? return .None
+            confidence: take_f32(mut r) ?? return .None
+            turn: r.u8() ?? return .None
+            text: docling.pdf.take_text(mut r) ?? return .None
+            ocr: true
+        }
+        if !is_box(cell.rect) || !cell.confidence.is_finite() || cell.turn > 3 || cells.len() == MAX_LINES { return .None }
+        cells.push(cell)
+    }
+    .Some(cells)
+}

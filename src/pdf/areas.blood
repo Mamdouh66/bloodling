@@ -1,0 +1,150 @@
+/// Which parts of a page go through OCR. A port of `base_ocr_model.py` in Docling.
+namespace docling.pdf
+
+/// A drawing that is this many times as long as it is thick is a line.
+priv const LINE_SHAPE: f32 = 12.0
+/// A drawing that is no higher than this many lines of text is a band behind them.
+priv const BAND: f32 = 2.0
+/// How much of a larger drawing has to be under text.
+priv const UNDER_TEXT: f32 = 0.1
+/// How many pixels an area grows to the left and to the right, at one pixel for each point, to meet others.
+priv const GROW_BEFORE: f32 = 9.0
+priv const GROW_AFTER: f32 = 10.0
+/// Comparisons with words and lines of text on one page. No page of Docling's test files needs a hundredth of them.
+priv const MAX_COMPARISONS: u64 = 300_000_000
+
+/// The areas of a page where text can be missing in the file. `regions` is what the layout model found, before any
+/// clean-up.
+fn areas_to_read(page: Page, regions: [Region]) -> Vec<Rect> {
+    let seen: Vec<Rect> = []
+    let hidden: Vec<Rect> = []
+    for i in 0..page.lines.len() { if page.styles[i].hidden { hidden.push(page.lines[i].rect) } else { seen.push(page.lines[i].rect) } }
+    let left = MAX_COMPARISONS
+    let shapes = join_overlapping(page.shapes, mut left)
+    let wanted: Vec<Rect> = []
+    for r in regions { if needs_reading(r.rect, page, seen, hidden, shapes, mut left) { wanted.push(r.rect) } }
+    join_areas(wanted, page.width, page.height)
+}
+
+/// Join drawings whose boxes overlap, and go on with the box around them. So a frame takes everything that is inside it.
+fn join_overlapping(shapes: [Rect], mut left: u64) -> Vec<Rect> {
+    let rest = shapes.to_vec()
+    let whole: Vec<Rect> = []
+    let at: u64 = 0
+    while at < rest.len() {
+        let box = rest[at]
+        at += 1
+        let grown = true
+        while grown && rest.len() <= left {
+            left -= rest.len()
+            let before = rest.len()
+            let kept = at
+            for i in at..before {
+                if rest[i].touches(box) { box = box.union(rest[i]) } else { rest[kept] = rest[i]; kept += 1 }
+            }
+            rest.truncate(kept)
+            grown = kept < before
+        }
+        whole.push(box)
+    }
+    whole
+}
+
+/// Whether a region has a bitmap in it, no text that can be seen, or a drawing that can be a letter.
+priv fn needs_reading(place: Rect, page: Page, seen: [Rect], hidden: [Rect], shapes: [Rect], mut left: u64) -> bool {
+    for b in page.bitmaps { if b.shares_area(place) { return true } }
+    let lines: Vec<Rect> = []
+    for line in seen { if line.shares_area(place) { lines.push(line) } }
+    let unseen: Vec<Rect> = []
+    for line in hidden { if line.shares_area(place) { unseen.push(line) } }
+    let work = page.words.len() * (unseen.len() + 1)
+    if lines.is_empty() || work > left { return true }
+    left -= work
+    // A symbol can stand in a gap of a line, and text that cannot be seen may lie on it.
+    if !page.words.any({ word => word.rect.shares_area(place) && !unseen.any({ line => word.rect.within(line) }) }) { return true }
+    for shape in shapes {
+        if !shape.touches(place) || is_line(shape) { continue }
+        let part = shape.common(place)
+        if is_line(part) { continue }
+        if lines.len() > left { return true }
+        left -= lines.len()
+        if !is_background(part, lines) { return true }
+    }
+    false
+}
+
+priv fn is_line(r: Rect) -> bool {
+    let thin = std.f32.min(r.width(), r.height())
+    thin <= 0.0 || std.f32.max(r.width(), r.height()) / thin >= LINE_SHAPE
+}
+
+/// Whether the text on a drawing is reason enough for it.
+priv fn is_background(shape: Rect, lines: [Rect]) -> bool {
+    let heights: Vec<f32> = []
+    let covered: f32 = 0.0
+    for line in lines {
+        let shared = line.shared(shape)
+        if shared <= 0.0 { continue }
+        heights.push(line.height())
+        covered += shared
+    }
+    if heights.is_empty() { return false }
+    heights.sort()
+    std.f32.min(shape.width(), shape.height()) <= BAND * heights[heights.len() / 2] || covered / shape.area() >= UNDER_TEXT
+}
+
+/// Join areas that are close to each other. Docling draws them into an image with one pixel for each point, makes them
+/// grow there, and puts a box around everything that hangs together. This gives the same boxes without the image.
+fn join_areas(areas: [Rect], page_width: f32, page_height: f32) -> Vec<Rect> {
+    let right = page_width.round_ties_even() - 1.0
+    let bottom = page_height.round_ties_even() - 1.0
+    // First and last pixels.
+    let grown: Vec<Rect> = []
+    for a in areas {
+        let drawn = Rect {
+            l: std.f32.max(a.l.round_ties_even(), 0.0), t: std.f32.max(a.t.round_ties_even(), 0.0)
+            r: std.f32.min(a.r.round_ties_even(), right), b: std.f32.min(a.b.round_ties_even(), bottom)
+        }
+        if drawn.r < drawn.l || drawn.b < drawn.t { continue }
+        grown.push(Rect {
+            l: std.f32.max(drawn.l - GROW_BEFORE, 0.0), t: std.f32.max(drawn.t - GROW_BEFORE, 0.0)
+            r: std.f32.min(drawn.r + GROW_AFTER, right), b: std.f32.min(drawn.b + GROW_AFTER, bottom)
+        })
+    }
+    // From the top, and from the left where they start in the same row: the order in which Docling meets them.
+    grown.sort_by { a, b => compare(a.t, b.t).then(compare(a.l, b.l)) }
+    let group: Vec<u64> = []
+    for i in 0..grown.len() { group.push(i) }
+    for i in 0..grown.len() {
+        for k in 0..i {
+            if !hang_together(grown[i], grown[k]) { continue }
+            let x = root(mut group, i)
+            let y = root(mut group, k)
+            if x < y { group[y] = x } else { group[x] = y }
+        }
+    }
+    let boxes = grown.clone()
+    for i in 0..grown.len() {
+        let first = root(mut group, i)
+        boxes[first] = boxes[first].union(grown[i])
+    }
+    let whole: Vec<Rect> = []
+    for i in 0..grown.len() { if group[i] == i { whole.push(boxes[i]) } }
+    // Without those that are inside another one.
+    let result: Vec<Rect> = []
+    for i in 0..whole.len() {
+        let inside = false
+        for k in 0..whole.len() { if i != k && whole[i].within(whole[k]) && !(whole[k].within(whole[i]) && i < k) { inside = true } }
+        if !inside { result.push(whole[i]) }
+    }
+    result
+}
+
+/// Whether two boxes of pixels share a pixel, or a side of two pixels.
+priv fn hang_together(a: Rect, b: Rect) -> bool {
+    let across = std.f32.max(a.l, b.l) - std.f32.min(a.r, b.r)
+    let down = std.f32.max(a.t, b.t) - std.f32.min(a.b, b.b)
+    (across <= 0.0 && down <= 1.0) || (across <= 1.0 && down <= 0.0)
+}
+
+priv fn Rect.within(a: Rect, b: Rect) -> bool { a.l >= b.l && a.t >= b.t && a.r <= b.r && a.b <= b.b }

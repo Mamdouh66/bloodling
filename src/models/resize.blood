@@ -1,0 +1,297 @@
+/// Ways to resize pictures, each one exact to the bit with the library that upstream uses for that model.
+namespace docling.models
+
+/// For each output pixel: the first input pixel, and `size` weights.
+priv struct Weights {
+    first: Vec<u64>
+    size: u64
+    values: Vec<u16>
+    bits: u32
+}
+
+/// The triangle filter of PyTorch for `interpolate(..., mode="bilinear", antialias=True)`. For 8-bit pictures it rounds
+/// the weights to 16-bit integers with as many bits behind the point as the largest one allows.
+priv fn triangle(from: u64, to: u64) -> Weights {
+    let size = std.num.max(from.to_f64() / to.to_f64(), 1.0).ceil().to_u64() * 2 + 1
+    let exact: Vec<f64> = Vec.filled(size, 0.0)
+    let largest = 0.0
+    for i in 0..to {
+        let _ = triangle_at(from, to, i, mut exact)
+        for w in exact { largest = std.num.max(largest, w) }
+    }
+    let bits: u32 = 0
+    while bits < 22 && (0.5 + largest * (1u64 << (bits + 1)).to_f64()).to_u64() < 32768 { bits += 1 }
+    let one = (1u64 << bits).to_f64()
+    let out = Weights { first: Vec.with_capacity(to), size, values: Vec.with_capacity(to * size), bits }
+    for i in 0..to {
+        out.first.push(triangle_at(from, to, i, mut exact))
+        for w in exact { out.values.push((0.5 + w * one).to_u16()) }
+    }
+    out
+}
+
+/// The weights of one output pixel before they are rounded, with zeros after the last one, and the first input pixel.
+priv fn triangle_at(from: u64, to: u64, i: u64, mut weights: Vec<f64>) -> u64 {
+    let scale = from.to_f64() / to.to_f64()
+    let support = std.num.max(scale, 1.0)
+    let center = (i.to_f64() + 0.5) * scale
+    let start = std.num.max(center - support + 0.5, 0.0).to_u64()
+    let end = std.num.min((center + support + 0.5).to_u64(), from)
+    let total = 0.0
+    for j in 0..weights.len() {
+        weights[j] = if start + j < end { std.num.max(1.0 - (((start + j).to_f64() - center + 0.5) / support).abs(), 0.0) } else { 0.0 }
+        total += weights[j]
+    }
+    for j in 0..weights.len() { weights[j] = weights[j] / total }
+    start
+}
+
+/// Resize RGB pixels as torchvision does it for 8-bit tensors on a CPU. The result has all red values first, then all
+/// green ones, then all blue ones.
+///
+/// The weights of a pixel add up to nearly one and none is negative, so that the sums need a limit only at the top.
+fn resize_planar(page: docling.pdf.Raster, width: u64, height: u64) -> Vec<u8> {
+    let w = page.width.to_u64()
+    let h = page.height.to_u64()
+    let across = triangle(w, width)
+    let down = triangle(h, height)
+    let row = width * 3
+    let line: Vec<u32> = Vec.filled(row, 0u32)
+    // Pages can have any height, so no line stays: each one goes into the sums of the few output lines that need it.
+    let sums: Vec<u32> = Vec.filled(row * height, 1u32 << (down.bits - 1))
+    let next: u64 = 0
+    let end: u64 = 0
+    while end < h {
+        // Equal lines count as one: a small file can be a white page with millions of them.
+        let y = end
+        let same = page.rgb.view_of()[y * w * 3..(y + 1) * w * 3]
+        while end < h && std.bytes.eq(page.rgb.view_of()[end * w * 3..(end + 1) * w * 3], same) { end += 1 }
+        for x in 0..width {
+            let first = across.first[x]
+            let from = same[first * 3..std.num.min(first + across.size, w) * 3]
+            let weights = across.values.view_of()[x * across.size..(x + 1) * across.size]
+            for c in 0..3 {
+                let sum = 1u32 << (across.bits - 1)
+                for k in 0..from.len() / 3 { sum += weights[k].to_u32() * from[k * 3 + c].to_u32() }
+                line[x * 3 + c] = std.num.min(sum >> across.bits, 255)
+            }
+        }
+        while next < height && down.first[next] + down.size <= y { next += 1 }
+        for to in next..height {
+            let first = down.first[to]
+            if first >= end { break }
+            let weight: u32 = 0
+            for k in std.num.max(first, y) - first..std.num.min(end - first, down.size) { weight += down.values[to * down.size + k].to_u32() }
+            for i in 0..row { sums[to * row + i] += weight * line[i] }
+        }
+    }
+    let out = Vec.with_capacity<u8>(row * height)
+    for c in 0..3 { for i in 0..width * height { out.push(std.num.min(sums[i * 3 + c] >> down.bits, 255).to_u8()) } }
+    out
+}
+
+/// A part of a picture, in pixels.
+@derive(Copy)
+struct Window { l: u64, t: u64, r: u64, b: u64 }
+
+/// How much of each input pixel some output pixels take: `weights[start[k]..start[k + 1]]`, from the input pixel `first[k]`.
+priv struct Shares {
+    first: Vec<u64>
+    start: Vec<u64>
+    weights: Vec<f32>
+}
+
+/// OpenCV leaves out shares of less than a thousandth of a pixel.
+priv fn shares(from: u64, to: u64, some: [u64]) -> Shares {
+    let scale = 1.0 / (to.to_f64() / from.to_f64())
+    let s = Shares { first: [], start: [0], weights: [] }
+    for i in some {
+        let start = i.to_f64() * scale
+        let end = start + scale
+        let width = std.num.min(scale, from.to_f64() - start)
+        let last = std.num.min(end.floor().to_u64(), from - 1)
+        let whole = std.num.min(start.ceil().to_u64(), last)
+        let before = whole.to_f64() - start
+        let after = end - last.to_f64()
+        s.first.push(if before > 0.001 { whole - 1 } else { whole })
+        if before > 0.001 { s.weights.push((before / width).to_f32()) }
+        for _ in whole..last { s.weights.push((1.0 / width).to_f32()) }
+        if after > 0.001 { s.weights.push((std.num.min(std.num.min(after, 1.0), width) / width).to_f32()) }
+        s.start.push(s.weights.len())
+    }
+    s
+}
+
+/// `cv2.resize(page, (width, height), interpolation=cv2.INTER_AREA)`, but only the pixels in some columns and rows.
+fn resize_area(page: docling.pdf.Raster, width: u64, height: u64, cols: [u64], rows: [u64]) -> Vec<u8> {
+    let from = page.width.to_u64()
+    let high = page.height.to_u64()
+    let row = cols.len() * 3
+    let out = Vec.with_capacity<u8>(row * rows.len())
+    if from == width && high == height {
+        for y in rows { for x in cols { out.push_bytes(page.rgb.view_of()[(y * from + x) * 3..(y * from + x) * 3 + 3]) } }
+        return out
+    }
+    // What OpenCV makes of `INTER_AREA` when the picture grows.
+    if from < width || high < height { return mix(page.rgb, from, steps(from, width, cols), steps(high, height, rows)) }
+    if from % width == 0 && high % height == 0 {
+        let (across, down) = (from / width, high / height)
+        for y in rows {
+            for x in cols {
+                for c in 0..3 {
+                    let sum: u32 = 0
+                    for j in 0..down { for i in 0..across { sum += page.rgb[((y * down + j) * from + x * across + i) * 3 + c].to_u32() } }
+                    // Its code for a quarter rounds halves up, and the one for other sizes to the even neighbor.
+                    out.push(if across == 2 && down == 2 { ((sum + 2) >> 2).to_u8() } else { (sum.to_f32() * (1.0f32 / (across * down).to_f32())).round_ties_even().to_u8() })
+                }
+            }
+        }
+        return out
+    }
+    let across = shares(from, width, cols)
+    let down = shares(high, height, rows)
+    let sum: Vec<f32> = Vec.filled(row, 0.0f32)
+    for y in 0..rows.len() {
+        for i in 0..row { sum[i] = 0.0 }
+        for j in down.start[y]..down.start[y + 1] {
+            let line = page.rgb.view_of()[(down.first[y] + j - down.start[y]) * from * 3..(down.first[y] + j - down.start[y] + 1) * from * 3]
+            let beta = down.weights[j]
+            for x in 0..cols.len() {
+                let (r, g, b) = (0.0f32, 0.0f32, 0.0f32)
+                let at = across.first[x] * 3
+                for i in across.start[x]..across.start[x + 1] {
+                    let alpha = across.weights[i]
+                    r += line[at].to_f32() * alpha
+                    g += line[at + 1].to_f32() * alpha
+                    b += line[at + 2].to_f32() * alpha
+                    at += 3
+                }
+                sum[x * 3] += r * beta
+                sum[x * 3 + 1] += g * beta
+                sum[x * 3 + 2] += b * beta
+            }
+        }
+        for v in sum { out.push(v.round_ties_even().to_u8()) }
+    }
+    out
+}
+
+/// `cv2.resize(rgb, (to_width, to_height))` of pixels with 8 bits for each color, in OpenCV's portable code. Its own code
+/// for ARM processors rounds in another way, and up to a quarter of the values differ from this by one.
+fn resize_linear(rgb: [u8], width: u64, height: u64, to_width: u64, to_height: u64) -> Vec<u8> {
+    if width == to_width && height == to_height { return rgb.to_vec() }
+    if width == to_width * 2 && height == to_height * 2 {
+        let out = Vec.with_capacity<u8>(to_width * to_height * 3)
+        let row = width * 3
+        for y in 0..to_height {
+            for x in 0..to_width {
+                for c in 0..3 {
+                    let at = y * 2 * row + x * 6 + c
+                    out.push(((rgb[at].to_u32() + rgb[at + 3].to_u32() + rgb[at + row].to_u32() + rgb[at + row + 3].to_u32() + 2) >> 2).to_u8())
+                }
+            }
+        }
+        return out
+    }
+    let across = between(width, to_width).map { b => if b.0 == b.1 { (b.0, b.1, 0u32) } else { (b.0, b.1, eleven_bits(b.3)) } }
+    let down = between(height, to_height).map { b => (b.0, b.1, eleven_bits(b.3)) }
+    mix(rgb, width, across, down)
+}
+
+priv fn eleven_bits(part: f64) -> u32 { (part * 2048.0).round_ties_even().to_u32() }
+
+/// Mix two pixels in each direction: for each output column and row the places of both, and the weight of the second one
+/// out of 2048.
+priv fn mix(rgb: [u8], width: u64, across: [(u64, u64, u32)], down: [(u64, u64, u32)]) -> Vec<u8> {
+    let row = across.len() * 3
+    let out = Vec.with_capacity<u8>(row * down.len())
+    // Two input lines after the columns are mixed, and which lines they are.
+    let (first, second): (Vec<u32>, Vec<u32>) = (Vec.filled(row, 0u32), Vec.filled(row, 0u32))
+    let have = (u64.MAX, u64.MAX)
+    for (top, bottom, lower) in down {
+        if have.1 == top {
+            std.mem.swap(mut first, mut second)
+            have = (have.1, have.0)
+        }
+        if have.0 != top { mix_line(rgb[top * width * 3..(top + 1) * width * 3], across, mut first) }
+        if have.1 != bottom { mix_line(rgb[bottom * width * 3..(bottom + 1) * width * 3], across, mut second) }
+        have = (top, bottom)
+        for i in 0..row { out.push((((((2048 - lower) * first[i]) >> 16) + ((lower * second[i]) >> 16) + 2) >> 2).to_u8()) }
+    }
+    out
+}
+
+priv fn mix_line(line: [u8], across: [(u64, u64, u32)], mut out: Vec<u32>) {
+    for x in 0..across.len() {
+        let (left, right, later) = across[x]
+        for c in 0..3 { out[x * 3 + c] = (line[left * 3 + c].to_u32() * (2048 - later) + line[right * 3 + c].to_u32() * later) >> 4 }
+    }
+}
+
+/// For some output pixels, two input pixels and the weight of the second one out of 2048.
+priv fn steps(from: u64, to: u64, some: [u64]) -> Vec<(u64, u64, u32)> {
+    let inverse = to.to_f64() / from.to_f64()
+    let scale = 1.0 / inverse
+    let out = Vec.with_capacity<(u64, u64, u32)>(some.len())
+    for i in some {
+        let at = std.num.min((i.to_f64() * scale).to_u64(), from - 1)
+        let part = ((i + 1).to_f64() - (at + 1).to_f64() * inverse).to_f32()
+        let second = if part <= 0.0 { 0.0f32 } else { part - part.floor() }
+        out.push((at, std.num.min(at + 1, from - 1), (second * 2048.0).round_ties_even().to_u32()))
+    }
+    out
+}
+
+/// For each output pixel of `cv2.resize(..., interpolation=cv2.INTER_LINEAR)`: two input pixels and their weights.
+priv fn between(from: u64, to: u64) -> Vec<(u64, u64, f64, f64)> {
+    let scale = 1.0 / (to.to_f64() / from.to_f64())
+    let out = Vec.with_capacity<(u64, u64, f64, f64)>(to)
+    for i in 0..to {
+        let place = ((i.to_f64() + 0.5) * scale - 0.5).to_f32()
+        let whole = place.floor()
+        let part = place - whole
+        let first = std.num.max(whole.to_i64(), 0).to_u64()
+        let second = std.num.min((whole.to_i64() + 1).to_u64(), from - 1)
+        out.push((std.num.min(first, from - 1), second, (1.0f32 - part).to_f64(), part.to_f64()))
+    }
+    out
+}
+
+/// The pixels in some pairs of neighbors in their order, and the pairs with places in that list instead.
+priv fn needed(pairs: [(u64, u64, f64, f64)]) -> (Vec<u64>, Vec<(u64, u64, f64, f64)>) {
+    let used: Vec<u64> = []
+    let out: Vec<(u64, u64, f64, f64)> = []
+    for (a, b, x, y) in pairs {
+        for v in [a, b] { if used.is_empty() || used[used.len() - 1] < v { used.push(v) } }
+        let last = used.len() - 1
+        out.push((if a == b { last } else { last - 1 }, last, x, y))
+    }
+    (used, out)
+}
+
+/// The picture of a table as TableFormer sees it: `side` by `side` pixels, all red values first, then green, then blue,
+/// each color column by column. The table is in `w` once the page has the size `width` by `height`.
+///
+/// Upstream resizes the page and cuts out the table, shifts the colors by `mean` and `spread`, then resizes again with
+/// 64-bit floats, then divides by 255. The last step takes at most four pixels for each of its own, and no others of the
+/// resized page are made here: a page that is wide and low gets very large.
+fn table_picture(page: docling.pdf.Raster, width: u64, height: u64, w: Window, side: u64, mean: [f64; 3], spread: [f64; 3]) -> Vec<f32> {
+    let (cols, across) = needed(between(w.r - w.l, side))
+    let (rows, down) = needed(between(w.b - w.t, side))
+    let rgb = resize_area(page, width, height, cols.clone().map { x => x + w.l }, rows.map { y => y + w.t })
+    let shifted: Vec<f64> = Vec.with_capacity(768)
+    for c in 0..3 { for v in 0..256u64 { shifted.push((v.to_f64() - 255.0 * mean[c]) / spread[c]) } }
+    let out = Vec.with_capacity<f32>(side * side * 3)
+    for c in 0..3 {
+        let colors = shifted.view_of()[c * 256..c * 256 + 256]
+        for (left, right, a0, a1) in across {
+            for (top, bottom, b0, b1) in down {
+                let (upper_row, lower_row) = (top * cols.len(), bottom * cols.len())
+                let upper = colors[rgb[(upper_row + left) * 3 + c].to_u64()] * a0 + colors[rgb[(upper_row + right) * 3 + c].to_u64()] * a1
+                let lower = colors[rgb[(lower_row + left) * 3 + c].to_u64()] * a0 + colors[rgb[(lower_row + right) * 3 + c].to_u64()] * a1
+                out.push(((upper * b0 + lower * b1) / 255.0).to_f32())
+            }
+        }
+    }
+    out
+}

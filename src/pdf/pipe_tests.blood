@@ -1,0 +1,179 @@
+/// Helper processes that are broken, or taken over by a hostile file. Shell scripts play them.
+namespace docling.pdf
+
+/// Bytes for `printf` in a shell.
+priv fn octal(bytes: [u8]) -> str {
+    let out = std.bytes.Bytes.new()
+    for b in bytes {
+        out.push_byte('\\')
+        for shift in [6u8, 3, 0] { out.push_byte('0' + ((b >> shift) & 7)) }
+    }
+    out.into_str_lossy()
+}
+
+/// An answer with a status of 0.
+priv fn answer_of(size: u64, body: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_u32_le(0)
+    out.push_u64_le(size)
+    out.push_bytes(body)
+    out
+}
+
+/// A picture as the reader sends it, on a page of one point.
+priv fn picture_of(width: u32, height: u32, rgb: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_u32_le(width)
+    out.push_u32_le(height)
+    put_f32(mut out, 1.0)
+    put_f32(mut out, 1.0)
+    out.push_bytes(rgb)
+    out
+}
+
+/// Write a script that takes some bytes and gives an answer, one after the other.
+priv fn write_script(path: str, steps: [(u64, std.bytes.Bytes)]) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let script = "#!/bin/sh\n"
+    for (count, reply) in steps { script = "${script}/bin/dd bs=1 count=$count >/dev/null 2>&1\nprintf '${octal(reply)}'\n" }
+    write_program(path, "${script}exec /bin/sleep 9\n")?
+}
+
+priv fn write_program(path: str, script: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    std.sys.Fs.write(path, std.bytes.of_str(script))?
+    let command = std.sys.command("chmod")
+    command.args = ["755", path.clone()]
+    let _ = std.sys.Process.run_status(command)?
+}
+
+test "broken answers of the reader are errors" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("reader")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let program = "${dir.path()}/reader"
+        let good = picture_of(1, 1, [1, 2, 3])
+        let cases = [
+            (answer_of(good.len(), good), true)
+            // No pixels, and numbers of them that only fit the length after an overflow.
+            (answer_of(16, picture_of(0, 0, [])), false)
+            (answer_of(16, picture_of(0xFFFF_FFFF, 0xFFFF_FFFF, [])), false)
+            (answer_of(19, picture_of(0x8000_0000, 0x5555_5556, [1, 2, 3])), false)
+            // A length that is too large, and more bytes than it says.
+            (answer_of(0xFFFF_FFFF_FFFF_FFFF, good), false)
+            (answer_of(good.len() - 3, good), false)
+        ]
+        for (reply, right) in cases {
+            // The question about the file is 16 bytes and the file, the one about a page 12 bytes.
+            write_script(program, [(20, answer_of(4, [1, 0, 0, 0])), (12, reply.clone())])?
+            let f = File.open(Options { program: program.clone(), folder: "" }, "%PDF")?
+            defer (move f).close()
+            assert f.pages == 1
+            assert (try { let _ = f.raster(1, 1.0)?; true } catch { Late {} => false, _ => false }) == right
+        }
+    }
+}
+
+test "a reader that failed gets no other question" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("reader")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let program = "${dir.path()}/reader"
+        let image = picture_of(1, 1, [1, 2, 3])
+        // The answer to the first question is damaged, the one to the second is good.
+        write_script(program, [(20, answer_of(4, [1, 0, 0, 0])), (12, answer_of(0xFFFF_FFFF_FFFF_FFFF, [])), (12, answer_of(image.len(), image))])?
+        let f = File.open(Options { program: program.clone(), folder: "" }, "%PDF")?
+        defer (move f).close()
+        for _ in 0..2 { assert (try { let _ = f.raster(1, 1.0)?; "" } catch { Late {} => "late", docling.Error.Malformed { what } => what, _ => "" }) == CRASHED }
+        // Every page of a file that is late is late, even if the reader had to leave a question open.
+        write_script(program, [(20, answer_of(4, [1, 0, 0, 0]))])?
+        let f = File.open(Options { program: program.clone(), folder: "", seconds: .Some(3.0) }, "%PDF")?
+        defer (move f).close()
+        for _ in 0..2 { assert (try { let _ = f.raster(1, 1.0)?; "" } catch { Late {} => "late", _ => "error" }) == "late" }
+    }
+}
+
+test "the images of slow pages stay while there is space" {
+    let kept: Vec<(u32, Raster)> = []
+    for (no, side) in [(1u32, 1000u32), (2, 1000), (3, 4600), (4, 5000), (5, 1000)] {
+        keep_image(mut kept, no, Raster { width: side, height: side, page_width: 1.0, page_height: 1.0, rgb: Vec.filled(side.to_u64() * side.to_u64() * 3, 0u8) })
+        let have = kept.map { k => k.0 }
+        // 67,108,864 bytes are space for 22 million pixels.
+        assert have == (match no { 1 => [1], 2 => [1, 2], 3 => [2, 3], 4 => [4], _ => [5] })
+    }
+}
+
+test "broken answers of the model process are errors, and nobody waits for late ones" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("models")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let program = "${dir.path()}/server"
+        let page = Raster { width: 1, height: 1, page_width: 1.0, page_height: 1.0, rgb: [1, 2, 3] }
+        // The question is 12 bytes and 19 more. No region is a good answer.
+        for (reply, right) in [(answer_of(0, []), true), (answer_of(0xFFFF_FFFF_FFFF_FFFF, []), false), (answer_of(0, [0]), false)] {
+            write_script(program, [(31, reply.clone())])?
+            let m = docling.models.open(program, "", docling.models.Options {})
+            defer (move m).close()
+            let pace = Pace.new()
+            defer (move pace).close()
+            assert ((try m.layout(page, pace)) is .Ok(.Some(_))) == right
+        }
+        // One that takes the question and says nothing, and one that does not even take it.
+        let large = Raster { width: 1000, height: 1000, page_width: 1.0, page_height: 1.0, rgb: Vec.filled(3_000_000, 0u8) }
+        write_script(program, [])?
+        for picture in [page, large] {
+            let m = docling.models.open(program, "", docling.models.Options {})
+            defer (move m).close()
+            let start = std.sys.Clock.now()
+            let pace = Pace.new(start + 100_000_000)
+            defer (move pace).close()
+            assert m.layout(picture, pace)?.is_none()
+            let took = std.sys.Clock.now() - start
+            assert took >= 100_000_000 && took < 2_000_000_000
+        }
+    }
+}
+
+test "a helper that writes without end instead of reading is ended at once" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let command = std.sys.command("cat")
+        command.args = ["/dev/zero"]
+        let child = std.sys.spawn_io(command, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Null, own_group: false, reset_sigpipe: true })?
+        let before = std.perf.rss_bytes() ?? 0
+        let sent = try send(mut child, Vec.filled(1_000_000, 0u8), std.sys.Clock.now() + 20_000_000_000)
+        child.abort()
+        assert sent is .Err(e) && e.kind is .Invalid
+        // The tests of other threads count too.
+        assert (std.perf.rss_bytes() ?? 0) < before + 100_000_000
+    }
+}
+
+test "table cells that go out of bounds when scaled back are refused" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("table-scale")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let reader = "${dir.path()}/reader"
+        let server = "${dir.path()}/server"
+        write_script(reader, [(20, answer_of(4, [1, 0, 0, 0]))])?
+        let body = std.bytes.Bytes.new()
+        body.push_u32_le(1)
+        body.push_u32_le(1)
+        body.push_u32_le(1)
+        body.push_u32_le(0)
+        put_rect(mut body, Rect { l: 0.0, t: 0.0, r: 5_000_000.0, b: 10.0 })
+        for n in [0u32, 0, 1, 1] { body.push_u32_le(n) }
+        for _ in 0..3 { body.push_byte(0) }
+        let reply = answer_of(body.len(), body)
+        for (share, ok) in [((1.0f32, 1.0f32), true), ((0.1, 0.1), false)] {
+            write_script(server, [(71, reply.clone())])?
+            let file = File.open(Options { program: reader.clone(), folder: "" }, "%PDF")?
+            defer (move file).close()
+            let models = docling.models.open(server.clone(), "", docling.models.Options {})
+            defer (move models).close()
+            let page = page_of([line("cell", 10.0, 10.0, 40.0, 20.0)])
+            page.words = [line("cell", 10.0, 10.0, 40.0, 20.0)]
+            let layout = arrange(page, [Region { label: .Table, rect: Rect { l: 0.0, t: 0.0, r: 100.0, b: 100.0 }, score: 0.9 }])
+            let raster = Raster { width: 1, height: 1, page_width: 100.0, page_height: 100.0, rgb: [0, 0, 0] }
+            let got = try { let _ = read_table(file, page, mut layout, layout.top[0], raster, share, models)?; true } catch { Late {} => false, _ => false }
+            assert got == ok
+        }
+    }
+}

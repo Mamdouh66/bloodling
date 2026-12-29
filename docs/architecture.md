@@ -42,10 +42,11 @@ They are ports of the Python code: same order of steps, same results, but over b
 | `email` | `email_backend.py`, and parts of mail-parser, Python's `email` package, python-oxmsg and olefile |
 | `mhtml` | the MHTML part of `html_backend.py`: unpacks the archive and gives the page to `html` |
 | `calendar` | `calendar_backend.py` and its parser |
+| `pdf` | the standard PDF pipeline for PDF files and images, with PDFium in a process of its own. More in [pdf.md](pdf.md) |
 | `json` | docling-core's loading of DoclingDocument JSON, including older versions |
 
 Shared parts: `zip` (archives), `xml` (a parser that writes the tree into arrays and points into the input), `cjk`
-(Chinese, Japanese and Korean character sets), `image` (sizes, resolution, PNG output), `language` (which programming
+(Chinese, Japanese and Korean character sets), `image` (sizes, resolution, PNG output, image files as pages), `language` (which programming
 language a code block is in), `url.blood` (addresses as pydantic writes them).
 
 Large spreadsheets don't go through the XML tree. `src/xlsx/stream.blood` reads the cells in one pass.
@@ -66,7 +67,7 @@ chunks with matching headings. The CLI loads one local WordPiece or byte-level B
 ## Command line
 
 `src/cli/` finds the files, converts them in parallel, largest first, and writes the outputs. A single file runs in
-the main process. For several files the parent sends a list of paths and output names to one child over a pipe.
+the main process. For several files the parent sends its arguments, paths and output names to one child over a pipe.
 The child reports when each file starts and finishes. The parent prints outputs for standard output as soon as they are
 next in line, and the errors at the end. `names.blood` chooses the output names, and takes out a file with an output that
 would replace one of the inputs.
@@ -74,7 +75,7 @@ would replace one of the inputs.
 If the child dies, the parent retries each unfinished file that had started in its own process. A second crash
 marks that file as failed. The remaining files run together. Files already reported as complete keep their
 outputs. Every output is written under a temporary name first, so a partial file never has the final name. The parent
-removes the temporary files of a child that died or was stopped. If the parent itself is killed, some can stay.
+removes the temporary files of a child that died or was stopped. If the parent itself is killed, some can stay, and the child ends within a second.
 
 ## Input from strangers
 
@@ -113,6 +114,10 @@ file says so in its first lines.
 | `real/damage.py` | nothing: it damages those documents and looks for crashes |
 | `command.py` | nothing: links, name clashes, standard output and bad arguments of the command |
 | `limits.py` | nothing: hand-made hostile files, and the time and memory of growing ones |
+| `pdf_reader.py` | nothing: PDF files with too many pages or lines, conversions that run out of time, and the page image for the layout model |
+| `pdf/scans.py`, `pdf/tiffs.py` | the pixels and sizes of pages that are image files, and all kinds of TIFF |
+| `pdf/run.py` | converted PDF files and images against published results or the installed release, see [its README](../tests/compat/pdf/README.md) |
+| `pdf/processes.py`, `pdf/hostile.py` | nothing: helper processes after signals and crashes, and damaged PDF files and images |
 | `crash.py` | batch recovery with a trap added to a temporary copy of the converter |
 | `hostile.py` | nothing: it looks for crashes |
 

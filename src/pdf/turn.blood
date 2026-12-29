@@ -1,0 +1,71 @@
+/// Pages that were scanned sideways or upside down. The models are made for upright pages, so such a page is turned before
+/// they see it, and its boxes are turned back for the document. A direction is the number of quarter turns to the left
+/// that text has: 1 runs up, 2 is upside down, 3 runs down.
+namespace docling.pdf
+
+/// With fewer characters than this a page does not tell which way up it is.
+priv const FEW_CHARACTERS: u64 = 20
+
+/// Read the text of a page from its pixels. If the page lies on its side or upside down, turn it and look again. Gives the
+/// quarter turns to the right. Pages with text in the file stay as they are.
+fn read_upright(file: File, mut page: Page, mut regions: Vec<Region>, everything: bool, models: docling.models.Models) -> u8 needs { std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { docling.Error, Late } {
+    let own_text = !everything && !page.lines.is_empty()
+    read_pixels(file, mut page, 0, regions, everything, models)?
+    let turns = if own_text { 0 } else { direction_of(page.lines) }
+    if turns > 0 {
+        page = page.turned(turns)
+        regions = find_regions(file, page.no, turns, models)?
+        read_pixels(file, mut page, turns, regions, everything, models)?
+    }
+    turns
+}
+
+/// The direction of nearly all text of a page, or 0.
+fn direction_of(lines: [TextCell]) -> u8 {
+    let counts: [u64; 4] = [0; 4]
+    let all: u64 = 0
+    for line in lines {
+        let n = docling.text.count_chars(line.text)
+        counts[line.turn.to_u64()] += n
+        all += n
+    }
+    for turn in 1..4u8 { if counts[turn.to_u64()] >= FEW_CHARACTERS && counts[turn.to_u64()] * 10 >= all * 9 { return turn } }
+    0
+}
+
+/// The box after this many quarter turns to the right of its page, which had this size.
+fn Rect.turned(r: Rect, turns: u8, width: f32, height: f32) -> Rect {
+    match turns {
+        1 => Rect { l: height - r.b, t: r.l, r: height - r.t, b: r.r },
+        2 => Rect { l: width - r.r, t: height - r.b, r: width - r.l, b: height - r.t },
+        3 => Rect { l: r.t, t: width - r.r, r: r.b, b: width - r.l },
+        _ => r,
+    }
+}
+
+/// A page without its text, after this many quarter turns to the right.
+fn Page.turned(p: Page, turns: u8) -> Page {
+    let (width, height) = if turns % 2 == 1 { (p.height, p.width) } else { (p.width, p.height) }
+    Page {
+        no: p.no, width, height, lines: [], styles: [], words: [], fonts: p.fonts.clone()
+        bitmaps: p.bitmaps.map { r => r.turned(turns, p.width, p.height) }, rules: p.rules.map { r => r.turned(turns, p.width, p.height) }
+        shapes: p.shapes.map { r => r.turned(turns, p.width, p.height) }
+        links: p.links.map { link => Link { rect: link.rect.turned(turns, p.width, p.height), uri: link.uri.clone() } }
+    }
+}
+
+fn Raster.turned(move r: Raster, turns: u8) -> Raster {
+    if turns == 0 { return r }
+    let (across, down) = (r.width.to_u64(), r.height.to_u64())
+    let (width, height) = if turns == 2 { (across, down) } else { (down, across) }
+    let rgb: Vec<u8> = Vec.with_capacity(r.rgb.len())
+    for y in 0..height {
+        for x in 0..width {
+            let (from_x, from_y) = match turns { 1 => (y, down - 1 - x), 2 => (across - 1 - x, down - 1 - y), _ => (across - 1 - y, x) }
+            let at = (from_y * across + from_x) * 3
+            for k in 0..3u64 { rgb.push(r.rgb[at + k]) }
+        }
+    }
+    let (page_width, page_height) = if turns == 2 { (r.page_width, r.page_height) } else { (r.page_height, r.page_width) }
+    Raster { width: width.to_u32(), height: height.to_u32(), page_width, page_height, rgb }
+}

@@ -31,6 +31,10 @@ test "json: invalid inputs and unsupported fields fail cleanly" {
     assert((try convert("{\"name\":\"x\",\"version\":\"2.0.0\"}", info_json("v2.json"))) is .Err(docling.Error.Unsupported { .. }))
     assert((try convert("{\"name\":\"x\",\"version\":\"1.99.0\"}", info_json("v99.json"))) is .Err(docling.Error.Unsupported { .. }))
     assert((try convert("{\"name\":\"x\",\"unknown_field\":123}", info_json("extra.json"))) is .Err(docling.Error.Unsupported { .. }))
+    let rows = """
+        {"name":"x","body":{"self_ref":"#/body"},"tables":[{"self_ref":"#/tables/0","label":"table","data":{"table_cells":[],"num_rows":4294967295,"num_cols":0}}]}
+    """
+    assert((try convert(rows, info_json("rows.json"))) is .Err(docling.Error.TooLarge { .. }))
     // Non-empty annotations must fail rather than drop data silently
     let with_ann = "{\"schema_name\":\"DoclingDocument\",\"version\":\"1.13.0\",\"name\":\"a\",\"body\":{\"self_ref\":\"#/body\",\"children\":[{\"$$ref\":\"#/pictures/0\"}],\"content_layer\":\"body\",\"name\":\"_root_\",\"label\":\"unspecified\"},\"furniture\":{\"self_ref\":\"#/furniture\",\"children\":[],\"content_layer\":\"furniture\",\"name\":\"_root_\",\"label\":\"unspecified\"},\"groups\":[],\"texts\":[],\"pictures\":[{\"self_ref\":\"#/pictures/0\",\"parent\":{\"$$ref\":\"#/body\"},\"children\":[],\"content_layer\":\"body\",\"label\":\"picture\",\"prov\":[],\"captions\":[],\"references\":[],\"footnotes\":[],\"annotations\":[{\"kind\":\"custom\"}]}],\"tables\":[],\"key_value_items\":[],\"form_items\":[],\"pages\":{}}"
     assert((try convert(with_ann, info_json("ann.json"))) is .Err(docling.Error.Unsupported { .. }))

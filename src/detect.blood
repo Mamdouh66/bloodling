@@ -17,11 +17,12 @@ pub fn extension(path: str) -> str {
 
 /// The format of a file. `.Unknown` means that nothing here can read it.
 pub fn detect(path: str, data: [u8]) -> Format {
+    if data.starts_with("%PDF-") { return .Pdf }
     let named = by_extension(extension(path))
     let inside = zip_format(data[0..std.num.min(data.len(), HEAD)])
     if !(inside is .Unknown) { return inside }
     match named {
-        .Unknown => if starts_calendar(data[0..std.num.min(data.len(), HEAD)]) { .Calendar } else { .Unknown },
+        .Unknown => if starts_calendar(data[0..std.num.min(data.len(), HEAD)]) { .Calendar } else if docling.image.is_picture(data) { .Image } else { .Unknown },
         .Md => if extension(path) == "txt" { text_format(data[0..std.num.min(data.len(), HEAD)]) } else { .Md },
         .Jats => xml_format(data[0..std.num.min(data.len(), HEAD)]),
         f => f,
@@ -84,6 +85,8 @@ pub fn by_extension(ext: str) -> Format {
         "ebc" | "ebcdic" => .Ebcdic,
         "mhtml" | "mht" => .Mhtml,
         "xml" | "nxml" => .Jats,
+        "pdf" => .Pdf,
+        "png" | "jpg" | "jpeg" | "tif" | "tiff" | "bmp" | "webp" | "gif" => .Image,
         _ => .Unknown,
     }
 }

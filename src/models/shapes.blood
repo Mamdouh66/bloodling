@@ -1,0 +1,413 @@
+/// Outlines in black and white pictures and the smallest rectangles around them, step by step as in OpenCV 5.1, so that
+/// ties and rounding come out the same.
+namespace docling.models
+
+@derive(Copy)
+struct Point { x: i64, y: i64 }
+
+@derive(Copy)
+struct Corner { x: f32, y: f32 }
+
+priv fn Corner.length(c: Corner) -> f32 { (c.x.to_f64() * c.x.to_f64() + c.y.to_f64() * c.y.to_f64()).sqrt().to_f32() }
+
+/// Marks of a pixel on an outline that was already followed. `LAST` also says that the outline has white to its right.
+priv const SEEN: u8 = 2
+priv const LAST: u8 = 0x82
+
+/// The eight neighbors of a pixel, against the clock from the right one.
+priv const AROUND: [(i64, i64); 8] = [(1, 0), (1, -1), (0, -1), (-1, -1), (-1, 0), (-1, 1), (0, 1), (1, 1)]
+
+/// The corners of the outlines of all black areas and of the holes in them: `findContours` with `RETR_LIST` and
+/// `CHAIN_APPROX_SIMPLE`. The last one found comes first. Every byte of `ink` is 0 or 1.
+fn outlines(ink: [u8], width: u64, height: u64) -> Vec<Vec<Point>> {
+    // A white frame saves all checks for the edge of the picture.
+    let row = width + 2
+    let marks: Vec<u8> = Vec.filled(row * (height + 2), 0u8)
+    for y in 0..height { for x in 0..width { marks[(y + 1) * row + x + 1] = ink[y * width + x] } }
+    let found: Vec<Vec<Point>> = []
+    for y in 1..height + 1 {
+        let before: u8 = 0
+        for x in 1..width + 1 {
+            let here = marks[y * row + x]
+            if here == before { continue }
+            let outer = before == 0 && here == 1
+            let hole = here == 0 && (before == 1 || before == SEEN)
+            if outer || hole {
+                found.push(follow(mut marks, row, if hole { x - 1 } else { x }, y, hole))
+                before = marks[y * row + x]
+            } else {
+                before = here
+            }
+        }
+    }
+    found.reverse()
+    found
+}
+
+priv fn beside(at: u64, s: u64, row: u64) -> u64 {
+    let (dx, dy) = AROUND[s % 8]
+    (at.to_i64() + dx + dy * row.to_i64()).to_u64()
+}
+
+/// Follow one outline from its first pixel and mark it.
+priv fn follow(mut marks: Vec<u8>, row: u64, x: u64, y: u64, hole: bool) -> Vec<Point> {
+    let start = y * row + x
+    let place = Point { x: x.to_i64() - 1, y: y.to_i64() - 1 }
+    let first: u64 = if hole { 0 } else { 4 }
+    let s = (first + 7) % 8
+    while s != first && marks[beside(start, s, row)] == 0 { s = (s + 7) % 8 }
+    if s == first {
+        marks[start] = LAST
+        return [place]
+    }
+    let end = beside(start, s, row)
+    let at = start
+    let corners: Vec<Point> = []
+    let came = s ^ 4
+    while true {
+        let from = s
+        let next = at
+        while s < 15 {
+            s += 1
+            next = beside(at, s, row)
+            if marks[next] != 0 { break }
+        }
+        s = s % 8
+        if s >= 1 && s - 1 < from { marks[at] = LAST } else if marks[at] == 1 { marks[at] = SEEN }
+        if s != came { corners.push(place) }
+        came = s
+        let (dx, dy) = AROUND[s]
+        place = Point { x: place.x + dx, y: place.y + dy }
+        if next == start && at == end { return corners }
+        at = next
+        s = (s + 4) % 8
+    }
+    corners
+}
+
+/// One step on. Before the first place comes a number that is no place.
+priv fn after(i: u64, step: i64) -> u64 { (i.to_i64() + step).to_u64() }
+
+priv fn sign(x: i64) -> i64 { if x > 0 { 1 } else if x < 0 { -1 } else { 0 } }
+
+/// Half of a convex hull: walk from `start` to `end` through the sorted points, and keep those where the way turns to the
+/// side `turn`. `rise` is the direction of y in which this half never goes.
+priv fn half(points: [Point], start: u64, end: u64, rise: i64, turn: i64) -> Vec<u64> {
+    if start == end || (points[start].x == points[end].x && points[start].y == points[end].y) { return [start] }
+    let step: i64 = if end > start { 1 } else { -1 }
+    let (a, b) = (start, after(start, step))
+    let c = after(b, step)
+    let stack: Vec<u64> = [a, b, c]
+    let stop = after(end, step)
+    while c != stop {
+        let down = points[c].y - points[b].y
+        if sign(down) == rise {
+            c = after(c, step)
+            stack[stack.len() - 1] = c
+            continue
+        }
+        let (ax, ay) = (points[b].x - points[a].x, points[b].y - points[a].y)
+        let cross = ay * (points[c].x - points[b].x) - ax * down
+        if sign(cross) == turn && (ax != 0 || ay != 0) {
+            a = b
+            b = c
+            c = after(c, step)
+            stack.push(c)
+        } else if a == start {
+            b = c
+            stack[1] = b
+            c = after(c, step)
+            stack[2] = c
+        } else {
+            let n = stack.len()
+            stack[n - 2] = c
+            b = a
+            a = stack[n - 4]
+            stack.truncate(n - 1)
+        }
+    }
+    stack.truncate(stack.len() - 1)
+    stack
+}
+
+/// The convex hull, beginning with the corner that comes first in `points` if the corners are in the same order there:
+/// `convexHull`. Which corner is first can decide between two rectangles of the same size.
+priv fn hull(points: [Point]) -> Vec<Point> {
+    let order: Vec<u64> = Vec.with_capacity(points.len())
+    for i in 0..points.len() { order.push(i) }
+    order.sort_by { i, j => points[i].x.cmp(points[j].x).then(points[i].y.cmp(points[j].y)).then(i.cmp(j)) }
+    let sorted = order.clone().map { i => points[i] }
+    let last = sorted.len() - 1
+    if sorted[0].x == sorted[last].x && sorted[0].y == sorted[last].y { return [points[0]] }
+    let (low, high) = (0u64, 0u64)
+    for i in 1..sorted.len() {
+        if sorted[i].y < sorted[low].y { low = i }
+        if sorted[i].y > sorted[high].y { high = i }
+    }
+    let out: Vec<u64> = []
+    let right = half(sorted, last, high, -1, -1)
+    let left = half(sorted, 0, high, -1, 1)
+    for i in 0..right.len() - 1 { out.push(right[i]) }
+    for i in 1..left.len() { out.push(left[left.len() - i]) }
+    let stop: Option<u64> = .None
+    if left.len() > 2 { stop = .Some(left[1]) } else if right.len() > 2 { stop = .Some(right[right.len() - 2]) }
+    let left = half(sorted, 0, low, 1, -1)
+    let right = half(sorted, last, low, 1, 1)
+    if stop is .Some(s) {
+        let check: Option<u64> = .None
+        if left.len() > 2 { check = .Some(left[1]) } else if left.len() + right.len() > 2 { check = .Some(right[2 - left.len()]) }
+        if check is .Some(c) && sorted[c].x == sorted[s].x && sorted[c].y == sorted[s].y {
+            // All points are on one line, so that the lower half is the upper one again.
+            left.truncate(2)
+            right.truncate(2)
+        }
+    }
+    for i in 0..left.len() - 1 { out.push(left[i]) }
+    for i in 1..right.len() { out.push(right[right.len() - i]) }
+    let ids = out.map { i => order[i] }
+    turned(move ids).map { i => points[i] }
+}
+
+/// Turn a ring of indices so that it rises or falls all along, if that is possible.
+priv fn turned(move ring: Vec<u64>) -> Vec<u64> {
+    let n = ring.len()
+    if n < 3 { return ring }
+    let (low, high) = (0u64, 0u64)
+    for i in 1..n {
+        if ring[i] < ring[low] { low = i }
+        if ring[i] > ring[high] { high = i }
+    }
+    let rising = (high + 1) % n == low
+    if !rising && (low + 1) % n != high { return ring }
+    let start = if rising { low } else { high }
+    let out: Vec<u64> = []
+    for i in 0..n { out.push(ring[(start + i) % n]) }
+    for i in 1..n { if (out[i - 1] < out[i]) != rising { return ring } }
+    out
+}
+
+/// The smallest rectangle around some points, turned in any way, as its corners and its shorter side: `minAreaRect` and
+/// `boxPoints`. There is none if all points are on one line.
+fn smallest_rectangle(points: [Point]) -> Option<([Corner; 4], f32)> {
+    if points.is_empty() { return .None }
+    let p = hull(points).map { p => Corner { x: p.x.to_f32(), y: p.y.to_f32() } }
+    let n = p.len()
+    if n < 3 { return .None }
+    let sides: Vec<Corner> = []
+    let shrink: Vec<f32> = []
+    // The points that touch the rectangle at the bottom, right, top and left, in the direction of the numbers.
+    let touch: [u64; 4] = [0, 0, 0, 0]
+    for i in 0..n {
+        if p[i].y < p[touch[0]].y { touch[0] = i }
+        if p[i].x > p[touch[1]].x { touch[1] = i }
+        if p[i].y > p[touch[2]].y { touch[2] = i }
+        if p[i].x < p[touch[3]].x { touch[3] = i }
+        let next = p[(i + 1) % n]
+        let (dx, dy) = (next.x - p[i].x, next.y - p[i].y)
+        sides.push(Corner { x: dx, y: dy })
+        shrink.push((1.0 / (dx.to_f64() * dx.to_f64() + dy.to_f64() * dy.to_f64()).sqrt()).to_f32())
+    }
+    let least = f32.MAX
+    // A corner of the best rectangle and its two sides.
+    let best = (Corner { x: 0.0, y: 0.0 }, Corner { x: 0.0, y: 0.0 }, Corner { x: 0.0, y: 0.0 })
+    for _ in 0..n {
+        // Turn until the rectangle lies on the next side of the hull.
+        let ahead: [Corner; 4] = [sides[touch[0]], sides[touch[1]], sides[touch[2]], sides[touch[3]]]
+        ahead[1] = Corner { x: ahead[1].y, y: -ahead[1].x }
+        ahead[2] = Corner { x: -ahead[2].x, y: -ahead[2].y }
+        ahead[3] = Corner { x: -ahead[3].y, y: ahead[3].x }
+        let k: u64 = 0
+        for i in 1..4 { if ahead[i].y * ahead[k].x - ahead[i].x * ahead[k].y < 0.0 { k = i } }
+        let a = ahead[k].x * shrink[touch[k]]
+        let b = ahead[k].y * shrink[touch[k]]
+        touch[k] = (touch[k] + 1) % n
+        let across = Corner { x: p[touch[1]].x - p[touch[3]].x, y: p[touch[1]].y - p[touch[3]].y }
+        let up = Corner { x: p[touch[2]].x - p[touch[0]].x, y: p[touch[2]].y - p[touch[0]].y }
+        let width = across.x * a + across.y * b
+        let height = -up.x * b + up.y * a
+        if width * height <= least {
+            least = width * height
+            let left = a * p[touch[3]].x + p[touch[3]].y * b
+            let bottom = -b * p[touch[0]].x + p[touch[0]].y * a
+            let scale = 1.0f32 / (a * a - -b * b)
+            best = (
+                Corner { x: (left * a - bottom * b) * scale, y: (a * bottom - -b * left) * scale },
+                Corner { x: a * width, y: b * width },
+                Corner { x: -b * height, y: a * height },
+            )
+        }
+    }
+    let (corner, one, two) = best
+    let (width, height) = (two.length(), one.length())
+    let angle = -90.0f32
+    if one.x == 0.0 && one.y > 0.0 {
+        std.mem.swap(mut width, mut height)
+    } else {
+        angle = (-one.x.to_f64().atan2(one.y.to_f64()) * 180.0 / std.f64.PI).to_f32()
+    }
+    let center = Corner { x: corner.x + (one.x + two.x) * 0.5, y: corner.y + (one.y + two.y) * 0.5 }
+    let radians = angle.to_f64() * std.f64.PI / 180.0
+    let b = radians.cos().to_f32() * 0.5f32
+    let a = radians.sin().to_f32() * 0.5f32
+    let (ah, aw, bh, bw) = (a * height, a * width, b * height, b * width)
+    .Some(([
+        Corner { x: center.x - ah - bw, y: center.y + bh - aw },
+        Corner { x: center.x + ah - bw, y: center.y - bh - aw },
+        Corner { x: center.x + ah + bw, y: center.y - bh + aw },
+        Corner { x: center.x - ah + bw, y: center.y + bh + aw },
+    ], std.num.min(width, height)))
+}
+
+priv fn Point.moved(p: Point, distance: f64, x: f64, y: f64) -> Point { Point { x: (p.x.to_f64() + x * distance).round().to_i64(), y: (p.y.to_f64() + y * distance).round().to_i64() } }
+
+/// Move the sides of a polygon outwards by `distance` with round corners: the Clipper library's `JT_ROUND`. The points
+/// come out in its order too, which ends with the uppermost point.
+fn grow(corners: [Corner; 4], distance: f64) -> Vec<Point> {
+    let p: Vec<Point> = []
+    for c in corners {
+        let q = Point { x: c.x.to_i64(), y: c.y.to_i64() }
+        if p.is_empty() || p[p.len() - 1].x != q.x || p[p.len() - 1].y != q.y { p.push(q) }
+    }
+    while p.len() > 1 && p[0].x == p[p.len() - 1].x && p[0].y == p[p.len() - 1].y { p.truncate(p.len() - 1) }
+    let n = p.len()
+    if n < 3 { return [] }
+    let doubled: i64 = 0
+    for i in 0..n { doubled += p[i].x * p[(i + 1) % n].y - p[(i + 1) % n].x * p[i].y }
+    if doubled < 0 { p.reverse() }
+
+    // An arc is at most a quarter of a pixel away from its circle.
+    let steps = std.num.min(std.f64.PI / (1.0 - std.num.min(0.25, distance * 0.25) / distance).acos(), distance * std.f64.PI)
+    let (sin, cos) = ((2.0 * std.f64.PI / steps).sin(), (2.0 * std.f64.PI / steps).cos())
+    let normals: Vec<(f64, f64)> = []
+    for i in 0..n {
+        let (dx, dy) = ((p[(i + 1) % n].x - p[i].x).to_f64(), (p[(i + 1) % n].y - p[i].y).to_f64())
+        let f = 1.0 / (dx * dx + dy * dy).sqrt()
+        normals.push((dy * f, -(dx * f)))
+    }
+    let out: Vec<Point> = []
+    let k = n - 1
+    for j in 0..n {
+        let ((kx, ky), (jx, jy)) = (normals[k], normals[j])
+        let turn = kx * jy - jx * ky
+        let along = kx * jx + jy * ky
+        if (turn * distance).abs() < 1.0 && along > 0.0 {
+            // Clipper goes on from the older side here.
+            out.push(p[j].moved(distance, kx, ky))
+            continue
+        }
+        if turn * distance < 0.0 {
+            out.push(p[j].moved(distance, kx, ky))
+            out.push(p[j])
+        } else {
+            let arc = std.num.max((steps / (2.0 * std.f64.PI) * std.num.clamp(turn, -1.0, 1.0).atan2(along).abs()).round().to_u64(), 1)
+            let (x, y) = (kx, ky)
+            for _ in 0..arc {
+                out.push(p[j].moved(distance, x, y))
+                let before = x
+                x = x * cos - sin * y
+                y = before * sin + y * cos
+            }
+        }
+        out.push(p[j].moved(distance, jx, jy))
+        k = j
+    }
+    let top: u64 = 0
+    for i in 1..out.len() { if out[i].y < out[top].y || (out[i].y == out[top].y && out[i].x > out[top].x) { top = i } }
+    // Points on a straight line between two others go away. The uppermost one is always a corner.
+    let ring: Vec<Point> = [out[top]]
+    for i in 1..out.len() + 1 {
+        let q = out[(top + i) % out.len()]
+        while ring.len() > 1 && on_one_line(ring[ring.len() - 2], ring[ring.len() - 1], q) { ring.truncate(ring.len() - 1) }
+        if ring[ring.len() - 1].x != q.x || ring[ring.len() - 1].y != q.y { ring.push(q) }
+    }
+    ring[1..].to_vec()
+}
+
+priv fn on_one_line(a: Point, b: Point, c: Point) -> bool { (b.x - a.x) * (c.y - b.y) == (b.y - a.y) * (c.x - b.x) }
+
+/// The mean of the values inside of a polygon and on its sides, which are the lines that `fillPoly` draws. Whatever is
+/// outside of the picture does not count.
+fn mean_inside(values: [f32], width: u64, height: u64, corners: [Corner; 4]) -> f64 {
+    let (l, r) = (std.num.min(std.num.min(corners[0].x, corners[1].x), std.num.min(corners[2].x, corners[3].x)), std.num.max(std.num.max(corners[0].x, corners[1].x), std.num.max(corners[2].x, corners[3].x)))
+    let (t, b) = (std.num.min(std.num.min(corners[0].y, corners[1].y), std.num.min(corners[2].y, corners[3].y)), std.num.max(std.num.max(corners[0].y, corners[1].y), std.num.max(corners[2].y, corners[3].y)))
+    let (right, bottom) = (width.to_i64() - 1, height.to_i64() - 1)
+    let (left, top) = (std.num.clamp(l.floor().to_i64(), 0, right), std.num.clamp(t.floor().to_i64(), 0, bottom))
+    let w = std.num.clamp(r.ceil().to_i64(), 0, right) - left + 1
+    let h = std.num.clamp(b.ceil().to_i64(), 0, bottom) - top + 1
+    let p: Vec<Point> = []
+    for c in corners { p.push(Point { x: (c.x - left.to_f32()).to_i64(), y: (c.y - top.to_f32()).to_i64() }) }
+    let inside: Vec<bool> = Vec.filled((w * h).to_u64(), false)
+    // The first and last line of each side, where it crosses the first one, and its way to the right for each line, both in
+    // 65536ths of a pixel.
+    let sides: Vec<(i64, i64, i64, i64)> = []
+    for i in 0..4 {
+        let (a, b) = (p[(i + 3) % 4], p[i])
+        let (from, to) = clipped(a, b, w, h)
+        draw(mut inside, w, h, from, to)
+        if a.y == b.y { continue }
+        if from.y == to.y { from.y = a.y; to.y = b.y }
+        let slope = ((to.x - from.x) << 16) / (to.y - from.y)
+        let top = std.num.min(a.y, b.y)
+        sides.push((top, std.num.max(a.y, b.y), (from.x << 16) + (top - from.y) * slope, slope))
+    }
+    for y in 0..h {
+        let crossings: Vec<i64> = []
+        for (top, end, x, slope) in sides { if top <= y && y < end { crossings.push(x + (y - top) * slope) } }
+        crossings.sort()
+        for i in 0..crossings.len() / 2 {
+            for x in std.num.max((crossings[i * 2] + 65535) >> 16, 0)..std.num.min((crossings[i * 2 + 1] >> 16) + 1, w) { inside[(y * w + x).to_u64()] = true }
+        }
+    }
+    let (sum, count) = (0.0f64, 0u64)
+    for y in 0..h {
+        for x in 0..w {
+            if !inside[(y * w + x).to_u64()] { continue }
+            sum += values[((top + y) * width.to_i64() + left + x).to_u64()].to_f64()
+            count += 1
+        }
+    }
+    if count == 0 { 0.0 } else { sum / count.to_f64() }
+}
+
+/// Shorten a line to its part inside of the picture: `clipLine`. If there is none, an end stays outside.
+priv fn clipped(from: Point, to: Point, w: i64, h: i64) -> (Point, Point) {
+    let (a, b) = (from, to)
+    if !((a.y < 0 && b.y < 0) || (a.y >= h && b.y >= h) || (a.x < 0 && b.x < 0) || (a.x >= w && b.x >= w)) {
+        a = up_or_down(a, b, h)
+        b = up_or_down(b, a, h)
+        if !((a.x < 0 && b.x < 0) || (a.x >= w && b.x >= w)) {
+            a = turned_over(up_or_down(turned_over(a), turned_over(b), w))
+            b = turned_over(up_or_down(turned_over(b), turned_over(a), w))
+        }
+    }
+    (a, b)
+}
+
+/// Move `a` along the line to `b` into the picture, if it is above or below.
+priv fn up_or_down(a: Point, b: Point, h: i64) -> Point {
+    let y = std.num.clamp(a.y, 0, h - 1)
+    if y == a.y { a } else { Point { x: a.x + ((y - a.y).to_f64() * (b.x - a.x).to_f64() / (b.y - a.y).to_f64()).to_i64(), y } }
+}
+
+priv fn turned_over(p: Point) -> Point { Point { x: p.y, y: p.x } }
+
+priv fn Point.within(p: Point, w: i64, h: i64) -> bool { p.x >= 0 && p.x < w && p.y >= 0 && p.y < h }
+
+/// Bresenham's line from the left to the right, unless an end is outside of the picture.
+priv fn draw(mut inside: Vec<bool>, w: i64, h: i64, a: Point, b: Point) {
+    if !a.within(w, h) || !b.within(w, h) { return }
+    let (from, to) = if b.x < a.x { (b, a) } else { (a, b) }
+    let dx = to.x - from.x
+    let dy = (to.y - from.y).abs()
+    let down: i64 = if to.y < from.y { -1 } else { 1 }
+    let (long, short) = (std.num.max(dx, dy), std.num.min(dx, dy))
+    let (x, y) = (from.x, from.y)
+    let rest = long - 2 * short
+    for _ in 0..long + 1 {
+        inside[(y * w + x).to_u64()] = true
+        let both = rest < 0
+        rest += if both { 2 * long - 2 * short } else { -2 * short }
+        if both || dy <= dx { x += 1 }
+        if both || dy > dx { y += down }
+    }
+}

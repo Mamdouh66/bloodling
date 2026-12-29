@@ -1,0 +1,87 @@
+/// The cases and their values are from `test_table_structure_model.py`, `test_table_structure_degenerate.py` and
+/// `test_readingorder_table_orientation.py` in Docling, if a test says nothing else.
+namespace docling.pdf
+
+priv fn scanned(text: str, l: f32, t: f32, r: f32, b: f32) -> TextCell { TextCell { rect: Rect { l, t, r, b }, text: text.clone(), ocr: true } }
+
+/// The texts for a table that has all lines of a page. Those from OCR end in `*`.
+priv fn tokens(move lines: Vec<TextCell>, move words: Vec<TextCell>) -> str {
+    let page = page_of(lines)
+    page.words = words
+    let cells: Vec<u32> = []
+    for i in 0..page.lines.len() { cells.push(i.to_u32()) }
+    let table = Cluster { label: .Table, rect: Rect { l: 0.0, t: 0.0, r: 200.0, b: 100.0 }, score: 0.8, cells, children: [], found: NOWHERE }
+    std.text.join(table_words(page, table).map { c => if c.ocr { "${c.text}*" } else { c.text.clone() } }, "|")
+}
+
+test "a table gets words, and lines where there are none" {
+    // A scanned form with a value filled in. The word below the text from OCR must not come twice.
+    let form: Vec<TextCell> = [scanned("Week Begin", 0.0, 0.0, 50.0, 10.0), line("5000", 60.0, 20.0, 90.0, 30.0)]
+    assert tokens(form.clone(), [line("5000", 60.0, 20.0, 90.0, 30.0), line("Week", 5.0, 2.0, 20.0, 8.0)]) == "5000|Week Begin*"
+    assert tokens(form, [line("   ", 60.0, 20.0, 90.0, 30.0)]) == "5000|Week Begin*"
+    let rows: Vec<TextCell> = [line("Row 1", 10.0, 10.0, 90.0, 22.0), line("Row 2", 10.0, 30.0, 90.0, 42.0), scanned("Note", 10.0, 50.0, 90.0, 62.0)]
+    assert tokens(rows, [line("Row", 10.0, 10.0, 45.0, 22.0), line("1", 55.0, 10.0, 90.0, 22.0)]) == "Row|1|Row 2|Note*"
+    // By hand: 30 of the 40 points of this word are inside the table.
+    assert tokens([], [line("in", 10.0, 10.0, 20.0, 20.0), line("out", 170.0, 10.0, 210.0, 20.0)]) == "in"
+}
+
+test "words are joined in the cell that the table model gave them" {
+    // By hand. The last word has no cell.
+    let cells: Vec<GridCell> = []
+    for col in 0u32..3 { cells.push(GridCell { rect: NOWHERE, row: 0, col }) }
+    let grid = Grid { rows: 1, cols: 3, cells, words: [2, 0, 2, docling.doc.NONE] }
+    let words: Vec<TextCell> = [line("\u{201C}per", 0.0, 0.0, 1.0, 1.0), line("Year", 0.0, 0.0, 1.0, 1.0), line("cent\u{201D}", 0.0, 0.0, 1.0, 1.0), line("lost", 0.0, 0.0, 1.0, 1.0)]
+    assert fill_cells(grid, words).texts == ["Year", "", "\"per cent\""]
+}
+
+/// The lines that a table without a structure keeps, if other clusters of the page have `held`.
+priv fn kept(more: [TextCell], held: [u32]) -> Vec<str> {
+    let lines: Vec<TextCell> = [line("Model", 110.0, 110.0, 240.0, 140.0), line("Score", 260.0, 110.0, 390.0, 140.0)
+        line("OTSL", 110.0, 210.0, 240.0, 240.0), line("0.93", 260.0, 210.0, 390.0, 240.0)]
+    for c in more { lines.push(c.clone()) }
+    let page = page_of(lines)
+    let table = Cluster { label: .Table, rect: Rect { l: 100.0, t: 100.0, r: 400.0, b: 300.0 }, score: 0.8, cells: [], children: [], found: NOWHERE }
+    let other = Cluster { label: .Text, rect: Rect { l: 100.0, t: 260.0, r: 400.0, b: 460.0 }, score: 0.9, cells: held.to_vec(), children: [], found: NOWHERE }
+    let layout = Layout { clusters: [table, other], top: [0, 1] }
+    keep_text(mut layout, page, 0)
+    if layout.clusters[0].children.is_empty() { return [] }
+    let child = layout.clusters[layout.clusters[0].children[0].to_u64()]
+    assert child.label == .Text && child.rect.t == 100.0 && child.score == 0.8
+    child.cells.map { i => page.lines[i.to_u64()].text.clone() }
+}
+
+test "a table without a structure keeps the text that no other part has" {
+    // A blank line, the caption below the table, and a line with a quarter of its area inside.
+    let around: Vec<TextCell> = [line("   ", 120.0, 160.0, 200.0, 180.0), line("Caption", 100.0, 320.0, 400.0, 350.0), line("Edge", 350.0, 280.0, 450.0, 320.0)]
+    assert kept(around, []) == ["Model", "Score", "OTSL", "0.93"]
+    assert kept([line("Note", 110.0, 260.0, 390.0, 290.0)], [4]) == ["Model", "Score", "OTSL", "0.93"]
+    assert kept([], [0]) == ["Score", "OTSL", "0.93"]
+    assert kept(around, [0, 1, 2, 3]).is_empty()
+}
+
+test "a picture goes into the cell of its row and column, also if another one covers it as well" {
+    // Docling's test has the picture at 2 to 8 in both directions.
+    let table = part(.Table, 0.0, 10.0)
+    table.rect.r = 10.0
+    table.table = .Some(Filled { grid: Grid { rows: 2, cols: 2, cells: [
+        GridCell { rect: Rect { l: 4.0, t: 0.0, r: 6.0, b: 2.0 }, row: 0, col: 1 }
+        GridCell { rect: Rect { l: 0.0, t: 2.0, r: 8.0, b: 8.0 }, row: 1, col: 0 }
+        GridCell { rect: Rect { l: 2.0, t: 3.0, r: 10.0, b: 9.0 }, row: 1, col: 1 }
+    ] }, texts: ["", "wrong overlapping cell", "structure"] })
+    let inside = part(.Picture, 2.0, 8.0)
+    inside.rect = Rect { l: 2.0, t: 2.0, r: 8.0, b: 8.0 }
+    let outside = part(.Picture, 0.0, 2.0)
+    outside.rect = Rect { l: 8.0, t: 0.0, r: 10.0, b: 2.0 }
+    let parts: Vec<Part> = [table, inside, outside]
+    put_into_cells(mut parts, 0)
+    assert parts[0].in_cells == [(2, 1)] && parts[1].taken && !parts[2].taken
+}
+
+test "cells outside of the table, or far too many rows, are refused" {
+    let most: u32 = 0xFFFF_FFFF
+    for (row, span, sound) in [(0u32, 2u32, true), (1, 1, true), (1, 2, false), (2, 1, false), (0, 0, false), (most, 1, false), (1, most, false)] {
+        assert Grid { rows: 2, cols: 9, cells: [GridCell { rect: NOWHERE, row, col: 0, row_span: span }] }.is_sound() == sound
+        assert Grid { rows: 9, cols: 2, cells: [GridCell { rect: NOWHERE, row: 0, col: row, col_span: span }] }.is_sound() == sound
+    }
+    assert !Grid { rows: most, cols: 1, cells: [GridCell { rect: NOWHERE, row: 0, col: 0, row_span: most }] }.is_sound()
+}

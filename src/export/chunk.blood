@@ -150,7 +150,7 @@ pub fn split_within(d: docling.doc.Doc, max_bytes: u64) -> Chunks fails { doclin
         let id = s.node
         if m.has(id, docling.doc.EXCLUDED | docling.doc.SATELLITE) { continue }
         let n = d.nodes[id.to_u64()]
-        if n.kind is .Text && (n.label is .Title || n.label is .SectionHeader) {
+        if n.kind is .Text && (n.label is .Title || n.label is .SectionHeader) && !docling.doc.is_picture_text(d, id) {
             let level = if n.label is .Title { 0 } else { n.level }
             while above.len() > 0 && above[above.len() - 1].level >= level { above.truncate(above.len() - 1) }
             let text = c.put(d.get(n.text))

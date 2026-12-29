@@ -1,0 +1,197 @@
+/// The models that read pages of PDF files and pictures: the same ones that upstream runs by default.
+///
+/// `Models` is a handle to a process that holds them. The process starts with the first page, and each model loads when
+/// a page needs it.
+namespace docling.models
+
+pub struct Options {
+    /// The smaller table model instead of the accurate one.
+    pub fast_tables: bool = false
+    /// The language of text in pictures: a name or a code from `script_for`. None is Chinese, Japanese and the languages
+    /// with Latin letters.
+    pub language: str = ""
+}
+
+pub struct Models {
+    priv program: str
+    priv dir: str
+    priv options: Options
+    /// How many processes there can be, and how many pages can be in work.
+    priv width: u64
+    priv pages: u64
+    priv free: std.sync.Semaphore
+    priv free_pages: std.sync.Semaphore
+    /// The processes that have nothing to do.
+    priv idle: std.sync.Mutex<Vec<Helper>>
+}
+
+/// The memory of the computer for each process. One takes up to 1.4 GB.
+priv const ROOM: u64 = 8_000_000_000
+
+/// A process with models, and which questions it has answered so far. It has loaded the models for these.
+priv struct Helper {
+    child: std.sys.IoChild
+    known: Vec<u32>
+}
+
+/// Seconds for one answer. A slow machine needs a few for a page, and more when it loads a model.
+priv const PATIENCE: u64 = 600
+
+priv const TOO_SLOW: str = "this page, because a model takes over ten minutes for it"
+
+priv const CRASHED: str = "this page, because the model process ended without an answer, perhaps for want of memory"
+
+priv const OLD_PROCESSOR: str = "this page on this processor, because a model library needs instructions that it does not have"
+
+/// Use the models in `dir`, where `bloodling models download` puts them. `program` is this executable.
+/// `threads` is how many pages can be in work, of all files together. `memory` is what the computer has.
+pub fn open(program: str, dir: str, move options: Options, threads: u64 = 1, memory: u64 = u64.MAX) -> Models {
+    let width = std.num.max(std.num.min(threads / THREADS.to_u64(), memory / ROOM), 1)
+    Models {
+        program: program.clone(), dir: dir.clone(), options, width, pages: threads
+        free: std.sync.Semaphore.new(width), free_pages: std.sync.Semaphore.new(threads), idle: std.sync.Mutex.new([])
+    }
+}
+
+/// How many pages of a file to read at the same time: one for each process, and one to be drawn meanwhile.
+pub fn Models.pages_at_once(m: Models) -> u64 { std.num.min(m.width + 1, m.pages) }
+
+/// Start to work on a page. A large one waits until there is no other.
+pub fn Models.enter(m: Models, large: bool, pace: docling.pdf.Pace) needs { std.sys.Clock } {
+    m.free_pages.acquire(if large { m.pages } else { 1 })
+    pace.work()
+}
+
+/// The page that entered is ready, or failed.
+pub fn Models.leave(m: Models, large: bool, pace: docling.pdf.Pace) needs { std.sys.Clock } {
+    pace.rest()
+    m.free_pages.release(if large { m.pages } else { 1 })
+}
+
+/// The regions of a page, best score first and before any clean-up. Upstream shows the model a page with one pixel for
+/// each point, and other scales give slightly other results. `None` if the time is up.
+pub fn Models.layout(m: Models, page: docling.pdf.Raster, pace: docling.pdf.Pace) -> Option<Vec<docling.pdf.Region>> needs { std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { docling.Error } {
+    let body = std.bytes.Bytes.with_capacity(page.rgb.len() + 16)
+    put_page(mut body, page)
+    let answer = m.ask(ASK_LAYOUT, body, pace)? ?? return .None
+    .Some(take_regions(answer) ?? fail .Unsupported { what: CRASHED })
+}
+
+/// The grid of a table, whose text cells are `cells`. Upstream shows the model a page at 144 dpi, and this takes no other
+/// one. It gives a grid without rows if the model cannot make sense of the table; the text then stands on its own.
+pub fn Models.table(m: Models, page: docling.pdf.Raster, table: docling.pdf.Rect, cells: [docling.pdf.TextCell], pace: docling.pdf.Pace) -> Option<docling.pdf.Grid> needs { std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { docling.Error } {
+    let words: Vec<docling.pdf.Rect> = []
+    for c in cells { if !docling.text.is_blank(c.text) { words.push(c.rect) } }
+    if words.is_empty() { return .Some(docling.pdf.Grid { rows: 0, cols: 0, cells: [] }) }
+    let body = std.bytes.Bytes.with_capacity(page.rgb.len() + words.len() * 16 + 40)
+    put_table(mut body, m.options.fast_tables, table, words)
+    put_page(mut body, page)
+    let answer = m.ask(ASK_TABLE, body, pace)? ?? return .None
+    .Some(take_grid(answer) ?? fail .Unsupported { what: CRASHED })
+}
+
+/// The lines of text in some areas of a page, one area after the other. Docling reads pages at 216 dpi, and this takes no
+/// other ones.
+pub fn Models.read(m: Models, page: docling.pdf.Raster, areas: [docling.pdf.Rect], pace: docling.pdf.Pace) -> Option<Vec<docling.pdf.TextCell>> needs { std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { docling.Error } {
+    if areas.is_empty() { return .Some([]) }
+    let body = std.bytes.Bytes.with_capacity(page.rgb.len() + areas.len() * 16 + 40)
+    put_areas(mut body, m.options.language, areas)
+    put_page(mut body, page)
+    let answer = m.ask(ASK_READ, body, pace)? ?? return .None
+    .Some(take_cells(answer) ?? fail .Unsupported { what: CRASHED })
+}
+
+pub fn Models.close(move m: Models) needs { std.sys.Process } {
+    let Models { idle, .. } = move m
+    end_all(std.sync.Mutex.into_inner(move idle))
+}
+
+priv fn end_all(move helpers: Vec<Helper>) needs { std.sys.Process } {
+    for h in move helpers {
+        let Helper { child, .. } = move h
+        (move child).abort()
+    }
+}
+
+priv fn start(m: Models) -> std.sys.IoChild needs { std.sys.Process } fails { docling.Error } {
+    let command = std.sys.command(m.program)
+    command.args.push(SERVER.clone())
+    command.args.push(m.dir.clone())
+    command.args.push("${std.sys.Process.pid()}")
+    // It needs nothing from the environment, not even the variables that change how libraries load. This one stops macOS
+    // from keeping large blocks of memory after they are free. ONNX Runtime asks for new ones all the time.
+    command.env = .Some(["MallocLargeCache=0"])
+    std.sys.spawn_io(command, std.sys.SpawnOptions {
+        stdin: .Pipe, stdout: .Capture, stderr: .Null, own_group: false, reset_sigpipe: true
+    }) catch { std.sys.IoError { .. } => fail .Unsupported { what: "this page, because the model process does not start" } }
+}
+
+/// A process that has the model for this question, or else any that is free, or a new one.
+priv fn Models.helper(m: Models, what: u32) -> Helper needs { std.sys.Process } fails { docling.Error } {
+    let found = m.idle.with { mut idle =>
+        let at: u64 = 0
+        for i in 0..idle.len() { if idle[i].known.contains(what) { at = i } }
+        let h: Option<Helper> = try idle.swap_remove(at)
+        h
+    }
+    match move found { .Some(h) => h, .None => Helper { child: start(m)?, known: [] } }
+}
+
+priv fn Models.ask(m: Models, what: u32, body: [u8], pace: docling.pdf.Pace) -> Option<std.bytes.Bytes> needs { std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { docling.Error } {
+    if body.len() > MAX_MESSAGE { fail .TooLarge { what: "the image of a page" } }
+    match m.try_ask(what, body, pace, 1)? {
+        .Answer { bytes } => .Some(bytes),
+        .Late => .None,
+        .Crash => {
+            if m.width == 1 { fail .Unsupported { what: CRASHED } }
+            // Perhaps the processes needed too much memory together.
+            match m.try_ask(what, body, pace, m.width)? {
+                .Answer { bytes } => .Some(bytes),
+                .Late => .None,
+                .Crash => fail .Unsupported { what: CRASHED },
+            }
+        },
+    }
+}
+
+priv enum Reply { Answer { bytes: std.bytes.Bytes }, Late, Crash }
+
+/// Ask one process. With a `share` of all processes there is no other meanwhile.
+priv fn Models.try_ask(m: Models, what: u32, body: [u8], pace: docling.pdf.Pace, share: u64) -> Reply needs { std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { docling.Error } {
+    pace.rest()
+    m.free.acquire(share)
+    pace.work()
+    defer m.free.release(share)
+    if share > 1 { end_all(m.idle.with { mut idle => std.mem.replace(mut idle, []) }) }
+    let Helper { child, known } = m.helper(what)?
+    let until = pace.until()
+    let end = std.num.min(std.sys.Clock.now() + PATIENCE * 1_000_000_000, until)
+    let result = try {
+        docling.pdf.send(mut child, heading(what, body.len()), end)?
+        docling.pdf.send(mut child, body, end)?
+        docling.pdf.receive(mut child, MAX_MESSAGE, end)?
+    }
+    match move result {
+        .Ok((status, answer)) => {
+            if !known.contains(what) { known.push(what) }
+            m.idle.with { mut idle => idle.push(Helper { child, known }) }
+            if status == OK { return .Answer { bytes: answer } }
+            let text = answer.to_str() ?? CRASHED.clone()
+            match status {
+                UNSUPPORTED => fail .Unsupported { what: text },
+                TOO_LARGE => fail .TooLarge { what: text },
+                _ => fail .Malformed { what: text },
+            }
+        },
+        // The next question gets a new process.
+        .Err(e) => {
+            let late = e.kind is .TimedOut
+            let old = !late && docling.pdf.needs_newer_processor(mut child)
+            (move child).abort()
+            if late && std.sys.Clock.now() >= until { return .Late }
+            if late { fail .Unsupported { what: TOO_SLOW } }
+            if old { fail .Unsupported { what: OLD_PROCESSOR } }
+            .Crash
+        },
+    }
+}

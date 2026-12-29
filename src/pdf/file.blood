@@ -1,0 +1,131 @@
+/// A file as the converter sees it: pages and pixels, fetched from the reader process. Several pages can ask for them at
+/// the same time.
+namespace docling.pdf
+
+pub struct File {
+    priv reader: std.sync.Mutex<Reader>
+    pub pages: u32
+    pace: Pace
+}
+
+/// The process, and why it gave no proper answer. It must not get another question then, because its late answer could be
+/// taken for the one to that.
+priv struct Reader { child: std.sys.IoChild, broken: Option<docling.Error> }
+
+/// Seconds that the reader may take to open a file, and for each page.
+priv const PATIENCE: u64 = 60
+/// The largest answer: a page image of the largest size, or a page of dense text.
+priv const MAX_ANSWER: u64 = 536_870_912
+
+priv const CRASHED: str = "the process that reads it crashed, or needs too much memory"
+
+/// The time that `Options.seconds` gives is over.
+pub struct Late {}
+
+/// Start a reader for a document.
+pub fn File.open(o: Options, data: [u8]) -> File needs { std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { docling.Error, Late } {
+    let until = match o.seconds { .Some(s) => std.sys.Clock.now() + (s * 1e9).to_u64(), .None => NEVER }
+    let command = std.sys.command(o.program)
+    command.args.push(READER.clone())
+    command.args.push(o.library.clone())
+    command.args.push(o.folder.clone())
+    command.args.push("${std.sys.Process.pid()}")
+    // It needs nothing from the environment, not even the variables that change how libraries load.
+    command.env = .Some([])
+    let child = std.sys.spawn_io(command, std.sys.SpawnOptions {
+        stdin: .Pipe, stdout: .Capture, stderr: .Null, own_group: false, reset_sigpipe: true
+    }) catch { std.sys.IoError { .. } => fail docling.Error.Unsupported { what: "this file, because the process that reads it does not start" } }
+    let f = File { reader: std.sync.Mutex.new(Reader { child, broken: .None }), pages: 0, pace: Pace.new(until) }
+    let head = std.bytes.Bytes.new()
+    head.push_u64_le(data.len())
+    head.push_u64_le(o.password.len())
+    f.pages = f.count_pages([head.view_of(), data, o.password]) catch {
+        Late {} => {
+            (move f).close()
+            fail Late {}
+        }
+        e => {
+            (move f).close()
+            fail e
+        }
+    }
+    f
+}
+
+priv fn File.count_pages(f: File, document: [[u8]]) -> u32 needs { std.sys.Clock, std.tasks.Tasks } fails { docling.Error, Late } {
+    let body = f.ask(document)?
+    if body.len() != 4 { fail docling.Error.Malformed { what: CRASHED } }
+    std.bytes.load_u32_le(body, 0)
+}
+
+pub fn File.close(move f: File) needs { std.sys.Process } {
+    let File { reader, pace, .. } = move f
+    let Reader { child, .. } = std.sync.Mutex.into_inner(move reader)
+    (move child).abort()
+    (move pace).close()
+}
+
+/// Send a question in parts and return the answer.
+priv fn File.ask(f: File, question: [[u8]]) -> std.bytes.Bytes needs { std.sys.Clock, std.tasks.Tasks } fails { docling.Error, Late } {
+    let (status, bytes) = f.reader.with { mut r =>
+        if f.pace.is_over() { fail Late {} }
+        if r.broken is .Some(e) { fail e.clone() }
+        let until = std.num.min(std.sys.Clock.now() + PATIENCE * 1_000_000_000, f.pace.until())
+        try {
+            for part in question { send(mut r.child, part, until)? }
+            receive(mut r.child, MAX_ANSWER, until)?
+        } catch {
+            std.sys.IoError { kind, .. } => {
+                let late = kind is .TimedOut
+                let e = if late { docling.Error.TooLarge { what: "a page takes over a minute to read" } }
+                    else if needs_newer_processor(mut r.child) { docling.Error.Unsupported { what: "PDF files on this processor, because PDFium needs instructions that it does not have" } }
+                    else { docling.Error.Malformed { what: CRASHED } }
+                r.broken = .Some(e.clone())
+                if late && f.pace.is_over() { fail Late {} }
+                fail e
+            }
+        }
+    }
+    if status == BAD_PASSWORD { fail docling.Error.Unsupported { what: "this PDF needs a password, or another one than --pdf-password gives" } }
+    if status == REFUSED { fail docling.Error.Unsupported { what: bytes.into_str_lossy() } }
+    if status != OK { fail docling.Error.Malformed { what: if bytes.is_empty() { "PDFium cannot read it" } else { bytes.into_str_lossy() } } }
+    bytes
+}
+
+priv fn File.ask_page(f: File, what: u32, no: u32, scale: f32) -> std.bytes.Bytes needs { std.sys.Clock, std.tasks.Tasks } fails { docling.Error, Late } {
+    let question = std.bytes.Bytes.new()
+    question.push_u32_le(what)
+    question.push_u32_le(no)
+    put_f32(mut question, scale)
+    f.ask([question.view_of()])?
+}
+
+/// Text, drawings and links of a page. The first page is 1.
+pub fn File.page(f: File, no: u32) -> Page needs { std.sys.Clock, std.tasks.Tasks } fails { docling.Error, Late } {
+    let page = decode_page(f.ask_page(ASK_PAGE, no, 0.0)?) ?? fail docling.Error.Malformed { what: CRASHED }
+    if page.no != no { fail docling.Error.Malformed { what: CRASHED } }
+    page
+}
+
+/// The pixels of a page.
+pub fn File.raster(f: File, no: u32, scale: f32) -> Raster needs { std.sys.Clock, std.tasks.Tasks } fails { docling.Error, Late } {
+    f.ask_raster(ASK_RASTER, no, scale)?
+}
+
+/// The image of a page for the layout model.
+pub fn File.layout_image(f: File, no: u32) -> Raster needs { std.sys.Clock, std.tasks.Tasks } fails { docling.Error, Late } { f.ask_raster(ASK_LAYOUT_IMAGE, no, 1.0)? }
+
+priv fn File.ask_raster(f: File, what: u32, no: u32, scale: f32) -> Raster needs { std.sys.Clock, std.tasks.Tasks } fails { docling.Error, Late } {
+    let bytes = f.ask_page(what, no, scale)?
+    if bytes.len() < 16 { fail docling.Error.Malformed { what: CRASHED } }
+    let width = std.bytes.load_u32_le(bytes, 0)
+    let height = std.bytes.load_u32_le(bytes, 4)
+    let page_width = f32.from_bits(std.bytes.load_u32_le(bytes, 8))
+    let page_height = f32.from_bits(std.bytes.load_u32_le(bytes, 12))
+    bytes.consume(16)
+    if !is_page_size(page_width, page_height) { fail docling.Error.Malformed { what: CRASHED } }
+    // Three times the number of pixels can be too much for 64 bits.
+    let pixels = width.to_u64() * height.to_u64()
+    if pixels == 0 || bytes.len() % 3 != 0 || pixels != bytes.len() / 3 { fail docling.Error.Malformed { what: CRASHED } }
+    Raster { width, height, page_width, page_height, rgb: bytes.into_vec() }
+}

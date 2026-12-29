@@ -1,0 +1,339 @@
+/// Builds words and lines from the characters of a page, with the rules of docling-parse. They look at where the file
+/// puts a character and how far that moves the next one, not at the ink.
+namespace docling.pdf
+
+/// A character, or the letters of a ligature, which share one box.
+@derive(Copy)
+struct Glyph {
+    /// Its text in `Page.pool`.
+    from: u32
+    to: u32
+    /// How many code points that is.
+    count: u32
+    /// Along the baseline it covers what the character takes up there. A mark on another character takes up nothing.
+    rect: Rect
+    /// Where its baseline is, across the direction of the text.
+    base: f32
+    /// Index into `Page.fonts`.
+    font: u32
+    size: f32
+    /// Quarter turns of the baseline, counterclockwise.
+    turn: u8
+    /// Whether it paints nothing, like the text layer over a scan.
+    hidden: bool
+    /// Whether it belongs to a script that runs to the left.
+    right: bool
+    /// Whether it is punctuation or a sign, which goes along with the text around it.
+    neutral: bool
+    space: bool
+    /// Whether it is from an East Asian script, which has no spaces between words.
+    cjk: bool
+    /// Whether it is from a formula, where raised and lowered parts belong to the word.
+    math: bool
+}
+
+/// A font of a page.
+pub struct Font {
+    pub name: str
+    pub bold: bool
+    pub italic: bool
+    pub fixed: bool
+}
+
+/// What most of the text of a line looks like.
+@derive(Copy)
+pub struct Style {
+    pub font: u32
+    /// In points on the page.
+    pub size: f32
+    /// Whether all of the text has this font and size.
+    pub uniform: bool
+    pub hidden: bool
+    pub turn: u8
+}
+
+/// Where a box starts and ends along the baseline, and its upper and lower side, which is the greater number.
+@derive(Copy)
+struct Extent { start: f32, end: f32, high: f32, low: f32 }
+
+fn extent(r: Rect, turn: u8) -> Extent {
+    match turn {
+        1 => Extent { start: -r.b, end: -r.t, high: r.l, low: r.r },
+        2 => Extent { start: -r.r, end: -r.l, high: -r.b, low: -r.t },
+        3 => Extent { start: r.t, end: r.b, high: -r.r, low: -r.l },
+        _ => Extent { start: r.l, end: r.r, high: r.t, low: r.b },
+    }
+}
+
+fn Extent.rect(e: Extent, turn: u8) -> Rect {
+    match turn {
+        1 => Rect { l: e.high, t: -e.end, r: e.low, b: -e.start },
+        2 => Rect { l: -e.end, t: -e.low, r: -e.start, b: -e.high },
+        3 => Rect { l: -e.low, t: e.start, r: -e.high, b: e.end },
+        _ => Rect { l: e.start, t: e.high, r: e.end, b: e.low },
+    }
+}
+
+priv fn length(r: Rect, turn: u8) -> f32 { if turn % 2 == 1 { r.b - r.t } else { r.r - r.l } }
+
+/// The size of the letters. A file can give the size 0.
+priv fn em(g: Glyph) -> f32 { std.f32.max(if g.size > 0.0 { g.size } else { length(g.rect, g.turn + 1) }, 1e-6) }
+
+/// How far a character moves the next one.
+priv fn advance(g: Glyph) -> f32 {
+    let along = length(g.rect, g.turn)
+    // For a mark, the width of a usual space.
+    if along > 1e-6 { along } else { em(g) * 0.25 }
+}
+
+/// A character of a line that is not a space.
+@derive(Copy)
+priv struct Step {
+    glyph: u32
+    /// How far it is from the one before it.
+    gap: f32
+    /// Whether the file has a space before it.
+    space: bool
+    /// Whether it is on the same baseline as the one before it, or attached to it in a formula.
+    level: bool
+}
+
+/// The gap between two characters. Those of a line that runs to the left come in the order of reading.
+priv fn gap_between(a: Glyph, b: Glyph, right: bool) -> f32 {
+    let p = extent(a.rect, a.turn)
+    let q = extent(b.rect, a.turn)
+    if right && q.start < p.start { p.start - q.end } else { q.start - p.end }
+}
+
+/// Whether `b` is a mark on `a`, like an accent.
+priv fn lies_on(a: Glyph, b: Glyph) -> bool {
+    let p = extent(a.rect, a.turn)
+    let q = extent(b.rect, a.turn)
+    let slack = 0.1 * (p.end - p.start)
+    q.end - q.start <= 1e-6 && q.start >= p.start - slack && q.start <= p.end + slack
+}
+
+/// Whether two neighbours in a formula are attached, like an index.
+priv fn attached(a: Glyph, b: Glyph, gap: f32) -> bool {
+    (a.math || b.math) && gap <= 0.1 * std.f32.max(advance(a), advance(b))
+        && (a.base - b.base).abs() <= 2.0 * std.f32.max(em(a), em(b))
+}
+
+/// Whether the text of a line goes on from one character to the next. A large jump leads to another column.
+priv fn runs_on(a: Glyph, b: Glyph, gap: f32) -> bool {
+    if a.turn != b.turn || a.hidden != b.hidden { return false }
+    let reach = std.f32.max(advance(a), advance(b))
+    let p = extent(a.rect, a.turn)
+    let q = extent(b.rect, a.turn)
+    let beside = std.f32.min(p.low, q.low) - std.f32.max(p.high, q.high) > 1e-6
+    (beside || attached(a, b, gap)) && gap >= -reach && gap <= 4.0 * reach
+}
+
+/// The gap that separates words in a line without spaces, in sizes of the letters.
+priv const WORD: f32 = 0.13
+
+/// How large a gap has to be to separate words.
+priv enum Limit {
+    /// In widths of the two characters.
+    Advances(f32)
+    /// In sizes of the letters. The second number is the space between all letters of the line, which does not count.
+    Ems(f32, f32)
+}
+
+priv fn in_advances(glyphs: [Glyph], a: Step, b: Step) -> f32 {
+    std.f32.max(b.gap, 0.0) / (0.5 * (advance(glyphs[a.glyph.to_u64()]) + advance(glyphs[b.glyph.to_u64()])))
+}
+
+priv fn in_ems(glyphs: [Glyph], a: Step, b: Step) -> f32 {
+    std.f32.max(b.gap, 0.0) / (0.5 * (em(glyphs[a.glyph.to_u64()]) + em(glyphs[b.glyph.to_u64()])))
+}
+
+priv fn median(sorted: [f32]) -> f32 {
+    let half = sorted.len() / 2
+    if sorted.len() % 2 == 1 { sorted[half] } else { 0.5 * (sorted[half - 1] + sorted[half]) }
+}
+
+/// For a line with spaces: a gap without one separates words only if it is much larger than the others.
+priv fn limit_beside_spaces(pool: [u8], glyphs: [Glyph], line: [Step]) -> Limit {
+    let gaps: Vec<f32> = []
+    for i in 1..line.len() {
+        if line[i].space || is_dot(pool, glyphs, line[i - 1]) || is_dot(pool, glyphs, line[i]) { continue }
+        let gap = in_advances(glyphs, line[i - 1], line[i])
+        if gap <= 1.0 { gaps.push(gap) }
+    }
+    if gaps.len() < 3 { return .Advances(0.35) }
+    gaps.sort()
+    .Advances(std.f32.clamp(1.5 * gaps[gaps.len() / 2] + 0.2, 0.35, 1.0))
+}
+
+/// For a line without any space, where all words are placed one by one.
+priv fn limit_without_spaces(glyphs: [Glyph], line: [Step]) -> Limit {
+    let gaps: Vec<f32> = []
+    let cjk: u64 = 0
+    for i in 1..line.len() {
+        if glyphs[line[i - 1].glyph.to_u64()].cjk || glyphs[line[i].glyph.to_u64()].cjk { cjk += 1 }
+        if line[i].level { gaps.push(in_ems(glyphs, line[i - 1], line[i])) }
+    }
+    if gaps.len() < 4 { return .Ems(WORD, 0.0) }
+    gaps.sort()
+    if 2 * cjk > line.len() - 1 { return .Ems(WORD, std.f32.min(median(gaps), 0.5)) }
+    // Spaced letters leave a gap after almost every one.
+    let low = gaps[gaps.len() / 5]
+    let touching: u64 = 0
+    while touching < gaps.len() && gaps[touching] < 0.01 { touching += 1 }
+    if 10 * touching < gaps.len() && low > 0.03 && low <= 0.2 { return .Ems(WORD, low) }
+    // A line that is set tight has smaller gaps between its words. The clear ones tell how small.
+    let first: u64 = 0
+    while first < gaps.len() && gaps[first] <= WORD { first += 1 }
+    if gaps.len() - first < 2 { return .Ems(WORD, 0.0) }
+    .Ems(std.f32.clamp(0.7 * median(gaps[first..gaps.len()]), 0.09, WORD), 0.0)
+}
+
+priv fn is_dot(pool: [u8], glyphs: [Glyph], s: Step) -> bool {
+    let g = glyphs[s.glyph.to_u64()]
+    g.to - g.from == 1 && pool[g.from.to_u64()] == '.'
+}
+
+/// Whether the leader dots of a table of contents start here. Between them are spaces, but often not before the first.
+priv fn starts_leader(pool: [u8], glyphs: [Glyph], line: [Step], i: u64) -> bool {
+    i + 2 < line.len() && line[i + 1].space && line[i + 2].space && is_dot(pool, glyphs, line[i])
+        && is_dot(pool, glyphs, line[i + 1]) && is_dot(pool, glyphs, line[i + 2]) && !is_dot(pool, glyphs, line[i - 1])
+}
+
+/// Whether a word starts at step `i` of a line.
+priv fn starts_word(pool: [u8], glyphs: [Glyph], line: [Step], i: u64, limit: Limit) -> bool {
+    if i == 0 || line[i].space || !line[i].level || starts_leader(pool, glyphs, line, i) { return true }
+    match limit {
+        .Advances(least) => in_advances(glyphs, line[i - 1], line[i]) > least,
+        .Ems(least, tracking) => in_ems(glyphs, line[i - 1], line[i]) - tracking > least,
+    }
+}
+
+/// The text of a page in the order of the file.
+struct Text {
+    lines: Vec<TextCell>
+    /// How each line looks.
+    styles: Vec<Style>
+    words: Vec<TextCell>
+}
+
+/// Add a line and its words.
+priv fn Text.add(mut t: Text, pool: [u8], glyphs: [Glyph], line: [Step]) {
+    if line.len() == 0 { return }
+    let spaced = false
+    for s in line { spaced = spaced || s.space }
+    let limit = if spaced { limit_beside_spaces(pool, glyphs, line) } else { limit_without_spaces(glyphs, line) }
+    let text = std.bytes.Bytes.new()
+    let word = std.bytes.Bytes.new()
+    let all = glyphs[line[0].glyph.to_u64()].rect
+    let part = all
+    for i in 0..line.len() {
+        let g = glyphs[line[i].glyph.to_u64()]
+        if i > 0 && starts_word(pool, glyphs, line, i, limit) {
+            t.words.push(TextCell { rect: part, text: std.text.from_utf8_lossy(word) })
+            word.clear()
+            text.push_byte(' ')
+            part = g.rect
+        }
+        word.push_bytes(pool[g.from.to_u64()..g.to.to_u64()])
+        text.push_bytes(pool[g.from.to_u64()..g.to.to_u64()])
+        part = part.union(g.rect)
+        all = all.union(g.rect)
+    }
+    t.words.push(TextCell { rect: part, text: word.into_str_lossy() })
+    t.lines.push(TextCell { rect: all, text: text.into_str_lossy() })
+    t.styles.push(style_of(glyphs, line))
+}
+
+/// Put the signs to the left of a number behind it, in a line that runs to the left: `،2023` is `2023،`.
+priv fn turn_signs(glyphs: [Glyph], mut line: Vec<Step>) {
+    let from: u64 = 0
+    while from < line.len() {
+        let to = from + 1
+        let turn = glyphs[line[from].glyph.to_u64()].turn
+        let start = extent(glyphs[line[from].glyph.to_u64()].rect, turn).start
+        if glyphs[line[from].glyph.to_u64()].right { from = to; continue }
+        while to < line.len() && !glyphs[line[to].glyph.to_u64()].right {
+            let next = extent(glyphs[line[to].glyph.to_u64()].rect, turn).start
+            if next < start { break }
+            start = next
+            to += 1
+        }
+        let signs = from
+        while signs < to && glyphs[line[signs].glyph.to_u64()].neutral { signs += 1 }
+        if signs > from && signs < to {
+            let (first, second) = (line[from], line[signs])
+            line[from] = Step { glyph: first.glyph, ..second }
+            line[signs] = Step { glyph: second.glyph, ..first }
+            let moved = line[from..signs].to_vec()
+            for i in signs..to { line[i - moved.len()] = line[i] }
+            for i in 0..moved.len() { line[to - moved.len() + i] = moved[i] }
+        }
+        from = to
+    }
+}
+
+/// Build the text of a page.
+fn page_text(pool: [u8], mut glyphs: Vec<Glyph>) -> Text {
+    // Some programs draw a mark before its letter. In the text it comes after it.
+    for i in 1..glyphs.len() {
+        let before = i >= 2 && glyphs[i - 2].turn == glyphs[i - 1].turn && lies_on(glyphs[i - 2], glyphs[i - 1])
+        if !before && glyphs[i].turn == glyphs[i - 1].turn && lies_on(glyphs[i], glyphs[i - 1]) { glyphs.swap(i - 1, i) }
+    }
+    let t = Text { lines: [], styles: [], words: [] }
+    let line: Vec<Step> = []
+    // The last character of the line that is no mark.
+    let last: u64 = 0
+    let space = false
+    let right = false
+    for i in 0..glyphs.len() {
+        let g = glyphs[i]
+        if g.space { space = true; continue }
+        let step = Step { glyph: i.to_u32(), gap: 0.0, space, level: true }
+        if line.len() > 0 {
+            let before = glyphs[last]
+            if !space && before.turn == g.turn && lies_on(before, g) { line.push(step); continue }
+            step.gap = gap_between(before, g, right || before.right || g.right)
+            if runs_on(before, g, step.gap) {
+                step.level = (before.base - g.base).abs() <= 0.35 * std.f32.min(em(before), em(g)) || attached(before, g, step.gap)
+            } else {
+                if right { turn_signs(glyphs, mut line) }
+                t.add(pool, glyphs, line)
+                line.clear()
+                right = false
+            }
+        }
+        right = right || g.right
+        line.push(step)
+        last = i
+        space = false
+    }
+    if right { turn_signs(glyphs, mut line) }
+    t.add(pool, glyphs, line)
+    t
+}
+
+priv fn style_of(glyphs: [Glyph], line: [Step]) -> Style {
+    let best = Style { font: 0, size: 0.0, uniform: true, hidden: false, turn: 0 }
+    let most: u32 = 0
+    let now = best
+    let length: u32 = 0
+    for s in line {
+        let g = glyphs[s.glyph.to_u64()]
+        // A difference of a tenth is only for looks.
+        let same = length > 0 && g.font == now.font && (g.size - now.size).abs() <= now.size * 0.1
+        if !same {
+            now = Style { font: g.font, size: g.size, uniform: length == 0, hidden: g.hidden, turn: g.turn }
+            length = 0
+        }
+        length += g.count
+        let uniform = best.uniform && now.uniform
+        // The longest piece decides.
+        if length > most {
+            most = length
+            best = now
+        }
+        best.uniform = uniform
+    }
+    best
+}

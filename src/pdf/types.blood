@@ -1,0 +1,62 @@
+/// What the parts of the PDF pipeline hand to each other. Boxes are in points (1/72 inch) with the origin at the top
+/// left of the page, y growing downwards, after the page's own rotation.
+namespace docling.pdf
+
+@derive(Copy)
+pub struct Rect {
+    pub l: f32
+    pub t: f32
+    pub r: f32
+    pub b: f32
+}
+
+/// A word or a line of text on a page, from the PDF or from OCR.
+pub struct TextCell {
+    pub rect: Rect
+    pub text: str
+    /// 1 for text of the PDF.
+    pub confidence: f32 = 1.0
+    pub ocr: bool = false
+    /// The direction of text from OCR, see `turn.blood`.
+    pub turn: u8 = 0
+}
+
+/// Pixels of a page: RGB, three bytes each, rows without padding. They cover the whole page, whose size is in points.
+/// The number of pixels is rounded, so go back to points with `page_width / width`, never with the scale asked for.
+pub struct Raster {
+    pub width: u32
+    pub height: u32
+    pub page_width: f32
+    pub page_height: f32
+    pub rgb: Vec<u8>
+}
+
+/// A region the layout model found, before any clean-up.
+@derive(Copy)
+pub struct Region {
+    pub label: docling.doc.Label
+    pub rect: Rect
+    pub score: f32
+}
+
+/// A cell of a table.
+@derive(Copy)
+pub struct GridCell {
+    pub rect: Rect
+    pub row: u32
+    pub col: u32
+    pub row_span: u32 = 1
+    pub col_span: u32 = 1
+    pub column_header: bool = false
+    pub row_header: bool = false
+    pub row_section: bool = false
+}
+
+/// The structure of one table.
+pub struct Grid {
+    pub rows: u32
+    pub cols: u32
+    pub cells: Vec<GridCell>
+    /// For each word that the grid was made from, the index of its cell, or `docling.doc.NONE`.
+    pub words: Vec<u32> = []
+}

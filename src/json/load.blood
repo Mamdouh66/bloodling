@@ -942,7 +942,8 @@ priv fn parse_table_data(
         ?? fail docling.Error.Malformed { what: "num_rows must be uint" }).to_u32()
     let cols = (j.as_u64(j.get(id, "num_cols") ?? fail docling.Error.Malformed { what: "table data missing num_cols" })
         ?? fail docling.Error.Malformed { what: "num_cols must be uint" }).to_u32()
-    let area = rows.to_u64() * cols.to_u64()
+    // Rows without columns take memory too.
+    let area = std.num.max(rows, 1).to_u64() * std.num.max(cols, 1).to_u64()
     if area > docling.doc.MAX_GRID {
         fail docling.Error.TooLarge { what: "table exceeds maximum grid size" }
     }

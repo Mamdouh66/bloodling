@@ -1,0 +1,184 @@
+/// The binding to PDFium. Only the reader process (`serve`) calls it: PDFium keeps its state in globals, and a hostile
+/// file can crash it.
+namespace docling.pdf
+
+pub extern service Native {
+    fn dlopen(path: std.ffi.CStr, flags: i32) -> u64 = "dlopen"
+    fn dlsym(library: u64, name: std.ffi.CStr) -> u64 = "dlsym"
+    @indirect fn run(fp: u64)
+    @indirect fn load(fp: u64, @ptr bytes: [u8], size: u64, password: std.ffi.CStr) -> u64
+    @indirect fn number(fp: u64) -> u64
+    @indirect fn drop(fp: u64, object: u64)
+    @indirect fn int(fp: u64, object: u64) -> i32
+    @indirect fn float(fp: u64, object: u64) -> f32
+    @indirect fn handle(fp: u64, object: u64) -> u64
+    @indirect fn handle_at(fp: u64, object: u64, index: i32) -> u64
+    @indirect fn part_at(fp: u64, object: u64, index: u64) -> u64
+    @indirect fn int_at(fp: u64, object: u64, index: i32) -> i32
+    @indirect fn float_at(fp: u64, object: u64, index: i32) -> f32
+    @indirect fn double_at(fp: u64, object: u64, index: i32) -> f64
+    @indirect fn floats(fp: u64, object: u64, @ptr mut out: [f32]) -> i32
+    @indirect fn floats_at(fp: u64, object: u64, index: i32, @ptr mut out: [f32]) -> i32
+    @indirect fn place_at(fp: u64, object: u64, index: i32, @ptr mut x: [f64], @ptr mut y: [f64]) -> i32
+    @indirect fn sides_at(fp: u64, object: u64, index: i32, @ptr mut l: [f64], @ptr mut r: [f64], @ptr mut b: [f64], @ptr mut t: [f64]) -> i32
+    @indirect fn width_of(fp: u64, font: u64, code: u32, size: f32, @ptr mut width: [f32]) -> i32
+    @indirect fn point(fp: u64, object: u64, @ptr mut x: [f32], @ptr mut y: [f32]) -> i32
+    @indirect fn bounds(fp: u64, object: u64, @ptr mut l: [f32], @ptr mut b: [f32], @ptr mut r: [f32], @ptr mut t: [f32]) -> i32
+    @indirect fn paint(fp: u64, object: u64, @ptr mut fill: [i32], @ptr mut stroke: [i32]) -> i32
+    @indirect fn color(fp: u64, object: u64, @ptr mut red: [u32], @ptr mut green: [u32], @ptr mut blue: [u32], @ptr mut alpha: [u32]) -> i32
+    @indirect fn clip_segment(fp: u64, clip: u64, path: i32, index: i32) -> u64
+    @indirect fn set_int(fp: u64, object: u64, value: i32) -> i32
+    @indirect fn set_float(fp: u64, object: u64, value: f32) -> i32
+    @indirect fn set_color(fp: u64, object: u64, red: u32, green: u32, blue: u32, alpha: u32) -> i32
+    @indirect fn set_dashes(fp: u64, object: u64, lengths: u64, count: u64, start: f32) -> i32
+    @indirect fn transform(fp: u64, object: u64, a: f64, b: f64, c: f64, d: f64, e: f64, f: f64)
+    @indirect fn text(fp: u64, object: u64, @ptr mut out: [u8], size: u64) -> u64
+    @indirect fn next_link(fp: u64, page: u64, @ptr mut at: [i32], @ptr mut link: [u64]) -> i32
+    @indirect fn uri(fp: u64, document: u64, action: u64, @ptr mut out: [u8], size: u64) -> u64
+    @indirect fn bitmap(fp: u64, width: i32, height: i32, format: i32, @ptr mut pixels: [u8], stride: i32) -> u64
+    @indirect fn render(fp: u64, bitmap: u64, page: u64, x: i32, y: i32, width: i32, height: i32, rotation: i32, flags: i32)
+}
+
+/// Addresses of the PDFium functions that this program calls.
+priv struct Calls {
+    load_document: u64
+    last_error: u64
+    page_count: u64
+    load_page: u64
+    close_page: u64
+    page_width: u64
+    page_height: u64
+    page_rotation: u64
+    page_box: u64
+    load_text: u64
+    close_text: u64
+    char_count: u64
+    char_code: u64
+    char_generated: u64
+    char_box: u64
+    char_ink: u64
+    char_origin: u64
+    char_object: u64
+    char_size: u64
+    char_angle: u64
+    char_matrix: u64
+    text_mode: u64
+    text_font: u64
+    font_name: u64
+    font_width: u64
+    font_flags: u64
+    font_weight: u64
+    object_count: u64
+    object: u64
+    object_kind: u64
+    object_bounds: u64
+    object_matrix: u64
+    form_count: u64
+    form_object: u64
+    clip: u64
+    clip_paths: u64
+    clip_count: u64
+    clip_segment: u64
+    path_paint: u64
+    fill_color: u64
+    line_color: u64
+    line_width: u64
+    path_count: u64
+    path_segment: u64
+    segment_point: u64
+    segment_kind: u64
+    segment_close: u64
+    transform: u64
+    set_text_mode: u64
+    set_line_color: u64
+    set_line_width: u64
+    dash_count: u64
+    set_dashes: u64
+    next_link: u64
+    link_box: u64
+    link_action: u64
+    action_uri: u64
+    create_bitmap: u64
+    drop_bitmap: u64
+    render: u64
+}
+
+priv fn symbol(library: u64, name: std.ffi.CStr, mut missing: bool) -> u64 needs { Native } {
+    let at = Native.dlsym(library, name)
+    if at == 0 { missing = true }
+    at
+}
+
+/// Load the library and start it. `None` if the file is not a PDFium library with all the functions used here.
+priv fn open_library(path: str) -> Option<Calls> needs { Native } {
+    // 2 is RTLD_NOW on Linux and macOS.
+    let lib = provide { std.mem.Arena } { Native.dlopen(std.ffi.CStr.from_str(path) ?? return .None, 2) }
+    if lib == 0 { return .None }
+    let bad = false
+    let start = symbol(lib, c"FPDF_InitLibrary", mut bad)
+    let calls = Calls {
+        load_document: symbol(lib, c"FPDF_LoadMemDocument64", mut bad)
+        last_error: symbol(lib, c"FPDF_GetLastError", mut bad)
+        page_count: symbol(lib, c"FPDF_GetPageCount", mut bad)
+        load_page: symbol(lib, c"FPDF_LoadPage", mut bad)
+        close_page: symbol(lib, c"FPDF_ClosePage", mut bad)
+        page_width: symbol(lib, c"FPDF_GetPageWidthF", mut bad)
+        page_height: symbol(lib, c"FPDF_GetPageHeightF", mut bad)
+        page_rotation: symbol(lib, c"FPDFPage_GetRotation", mut bad)
+        page_box: symbol(lib, c"FPDF_GetPageBoundingBox", mut bad)
+        load_text: symbol(lib, c"FPDFText_LoadPage", mut bad)
+        close_text: symbol(lib, c"FPDFText_ClosePage", mut bad)
+        char_count: symbol(lib, c"FPDFText_CountChars", mut bad)
+        char_code: symbol(lib, c"FPDFText_GetUnicode", mut bad)
+        char_generated: symbol(lib, c"FPDFText_IsGenerated", mut bad)
+        char_box: symbol(lib, c"FPDFText_GetLooseCharBox", mut bad)
+        char_ink: symbol(lib, c"FPDFText_GetCharBox", mut bad)
+        char_origin: symbol(lib, c"FPDFText_GetCharOrigin", mut bad)
+        char_object: symbol(lib, c"FPDFText_GetTextObject", mut bad)
+        char_size: symbol(lib, c"FPDFText_GetFontSize", mut bad)
+        char_angle: symbol(lib, c"FPDFText_GetCharAngle", mut bad)
+        char_matrix: symbol(lib, c"FPDFText_GetMatrix", mut bad)
+        text_mode: symbol(lib, c"FPDFTextObj_GetTextRenderMode", mut bad)
+        text_font: symbol(lib, c"FPDFTextObj_GetFont", mut bad)
+        font_name: symbol(lib, c"FPDFFont_GetBaseFontName", mut bad)
+        font_width: symbol(lib, c"FPDFFont_GetGlyphWidth", mut bad)
+        font_flags: symbol(lib, c"FPDFFont_GetFlags", mut bad)
+        font_weight: symbol(lib, c"FPDFFont_GetWeight", mut bad)
+        object_count: symbol(lib, c"FPDFPage_CountObjects", mut bad)
+        object: symbol(lib, c"FPDFPage_GetObject", mut bad)
+        object_kind: symbol(lib, c"FPDFPageObj_GetType", mut bad)
+        object_bounds: symbol(lib, c"FPDFPageObj_GetBounds", mut bad)
+        object_matrix: symbol(lib, c"FPDFPageObj_GetMatrix", mut bad)
+        form_count: symbol(lib, c"FPDFFormObj_CountObjects", mut bad)
+        form_object: symbol(lib, c"FPDFFormObj_GetObject", mut bad)
+        clip: symbol(lib, c"FPDFPageObj_GetClipPath", mut bad)
+        clip_paths: symbol(lib, c"FPDFClipPath_CountPaths", mut bad)
+        clip_count: symbol(lib, c"FPDFClipPath_CountPathSegments", mut bad)
+        clip_segment: symbol(lib, c"FPDFClipPath_GetPathSegment", mut bad)
+        path_paint: symbol(lib, c"FPDFPath_GetDrawMode", mut bad)
+        fill_color: symbol(lib, c"FPDFPageObj_GetFillColor", mut bad)
+        line_color: symbol(lib, c"FPDFPageObj_GetStrokeColor", mut bad)
+        line_width: symbol(lib, c"FPDFPageObj_GetStrokeWidth", mut bad)
+        path_count: symbol(lib, c"FPDFPath_CountSegments", mut bad)
+        path_segment: symbol(lib, c"FPDFPath_GetPathSegment", mut bad)
+        segment_point: symbol(lib, c"FPDFPathSegment_GetPoint", mut bad)
+        segment_kind: symbol(lib, c"FPDFPathSegment_GetType", mut bad)
+        segment_close: symbol(lib, c"FPDFPathSegment_GetClose", mut bad)
+        transform: symbol(lib, c"FPDFPageObj_Transform", mut bad)
+        set_text_mode: symbol(lib, c"FPDFTextObj_SetTextRenderMode", mut bad)
+        set_line_color: symbol(lib, c"FPDFPageObj_SetStrokeColor", mut bad)
+        set_line_width: symbol(lib, c"FPDFPageObj_SetStrokeWidth", mut bad)
+        dash_count: symbol(lib, c"FPDFPageObj_GetDashCount", mut bad)
+        set_dashes: symbol(lib, c"FPDFPageObj_SetDashArray", mut bad)
+        next_link: symbol(lib, c"FPDFLink_Enumerate", mut bad)
+        link_box: symbol(lib, c"FPDFLink_GetAnnotRect", mut bad)
+        link_action: symbol(lib, c"FPDFLink_GetAction", mut bad)
+        action_uri: symbol(lib, c"FPDFAction_GetURIPath", mut bad)
+        create_bitmap: symbol(lib, c"FPDFBitmap_CreateEx", mut bad)
+        drop_bitmap: symbol(lib, c"FPDFBitmap_Destroy", mut bad)
+        render: symbol(lib, c"FPDF_RenderPageBitmap", mut bad)
+    }
+    if bad { return .None }
+    Native.run(start)
+    .Some(calls)
+}

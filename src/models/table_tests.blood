@@ -1,0 +1,63 @@
+namespace docling.models
+
+/// A prediction for a table, and the grid upstream makes of it. `tools/gen_tables.py` writes them.
+@derive(std.Json)
+priv struct Case {
+    size: Vec<u64>
+    table: Vec<f64>
+    tags: Vec<i64>
+    boxes: Vec<Vec<f64>>
+    classes: Vec<u64>
+    words: Vec<Vec<f64>>
+    /// Dark rectangles on a white page.
+    lines: Vec<Vec<u64>>
+    ink: u8
+    rows: u32
+    cols: u32
+    /// Place, size, three kinds of header, and the box.
+    cells: Vec<Vec<f64>>
+}
+
+priv fn box_of(v: [f64]) -> Box { Box { l: v[0], t: v[1], r: v[2], b: v[3] } }
+
+priv fn drawing(c: Case) -> docling.pdf.Raster {
+    let (width, height) = (c.size[0], c.size[1])
+    let rgb: Vec<u8> = Vec.filled(width * height * 3, 255u8)
+    for l in c.lines {
+        for y in l[1]..std.num.min(l[3], height) {
+            for x in l[0]..std.num.min(l[2], width) {
+                rgb[(y * width + x) * 3] = c.ink
+                rgb[(y * width + x) * 3 + 1] = c.ink / 2
+                rgb[(y * width + x) * 3 + 2] = c.ink
+            }
+        }
+    }
+    docling.pdf.Raster { width: width.to_u32(), height: height.to_u32(), page_width: width.to_f32() / 2.0, page_height: height.to_f32() / 2.0, rgb }
+}
+
+test "made-up predictions give the grids of docling_ibm_models" {
+    provide { std.sys.Host } {
+        let cases = std.json.decode_bytes<Vec<Case>>(std.sys.Fs.read("tests/models/tables.json")?)?
+        let wrong: Vec<u64> = []
+        for n in 0..cases.len() {
+            let c = cases[n]
+            let p = Prediction {
+                tags: c.tags.clone()
+                boxes: c.boxes.clone().map { b => [b[0].to_f32(), b[1].to_f32(), b[2].to_f32(), b[3].to_f32()] }
+                classes: c.classes.clone()
+            }
+            let g = grid_of(p, drawing(c), box_of(c.table), c.words.clone().map { w => box_of(w) })
+            let same = g.rows == c.rows && g.cols == c.cols && g.cells.len() == c.cells.len()
+            for i in 0..if same { g.cells.len() } else { 0 } {
+                let a = g.cells[i]
+                let kinds = [a.column_header, a.row_header, a.row_section]
+                let ours: Vec<f64> = [a.row.to_f64(), a.col.to_f64(), a.row_span.to_f64(), a.col_span.to_f64()]
+                for k in kinds { ours.push(if k { 1.0 } else { 0.0 }) }
+                for side in [a.rect.l, a.rect.t, a.rect.r, a.rect.b] { ours.push(side.to_f64() * TABLE_SCALE) }
+                for k in 0..ours.len() { if (ours[k] - c.cells[i][k]).abs() > 0.001 { same = false } }
+            }
+            if !same { wrong.push(n) }
+        }
+        assert wrong == []
+    }
+}

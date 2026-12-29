@@ -1,0 +1,139 @@
+/// Several pages at the same time. One shell script plays the reader and the model process.
+namespace docling.pdf
+
+/// The reader sends the files that `write_pages` writes. The model process finds no regions. It knows a page by the size
+/// of its image, and does first what the test wants for that page.
+priv const PROGRAM: str = r#"#!/bin/sh
+cd DIR
+ask() {
+    set -- $(/bin/dd bs=1 count=12 2>/dev/null | /usr/bin/od -An -tu4)
+    what=$1 n=$2
+    [ $# -gt 2 ]
+}
+if [ "$1" = --bloodling-pdf-reader ]; then
+    /bin/dd bs=1 count=20 >/dev/null 2>&1
+    /bin/cat count
+    while ask; do /bin/cat "$what-$n"; done
+    exit
+fi
+echo >>processes
+while ask; do
+    /bin/dd bs=1 count="$n" >/dev/null 2>&1
+    : >"busy-$$"
+    case $(((n - 16) / 3)) in
+    STEPS
+    esac
+    /bin/rm "busy-$$"
+    /bin/cat nothing
+done
+"#
+
+priv fn write_pages(dir: str, count: u32, steps: [(u32, str)]) -> Options needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let number = std.bytes.Bytes.new()
+    number.push_u32_le(count)
+    std.sys.Fs.write("$dir/count", answer_of(4, number).view_of().to_vec())?
+    std.sys.Fs.write("$dir/nothing", answer_of(0, []).view_of().to_vec())?
+    for no in 1..count + 1 {
+        let page = page_of([line("Page $no.", 50.0, 100.0, 200.0, 110.0)])
+        page.no = no
+        // One page is large.
+        if no == 4 { page.width = 3000.0 }
+        let bytes = encode_page(page)
+        std.sys.Fs.write("$dir/1-$no", answer_of(bytes.len(), bytes).view_of().to_vec())?
+        let image = picture_of(no, 1, Vec.filled(no.to_u64() * 3, 0u8))
+        std.sys.Fs.write("$dir/3-$no", answer_of(image.len(), image).view_of().to_vec())?
+    }
+    let cases = ""
+    for (no, step) in steps { cases = "$cases$no) $step;;\n" }
+    write_program("$dir/program", PROGRAM.replace("DIR", dir).replace("STEPS", cases))?
+    Options { program: "$dir/program", folder: "", ocr: .Nothing }
+}
+
+/// Convert these pages with models for `threads`. Gives the text, or why there is none, and how many processes had models.
+priv fn read_all(count: u32, threads: u64, seconds: Option<f64>, steps: [(u32, str)]) -> (str, u64) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
+    let dir = std.r#test.TempDir.with_prefix("pages")?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    let options = write_pages(dir.path(), count, steps)?
+    options.seconds = seconds
+    let models = docling.models.open(options.program, "", docling.models.Options {}, threads)
+    defer (move models).close()
+    let text = try {
+        let c = convert("%PDF", docling.Info { filename: "a.pdf", dir: "" }, options, models)?
+        assert c.wanted == count && c.doc.pages.len() == c.pages.to_u64()
+        let out = ""
+        for n in c.doc.nodes { if n.kind is .Text { out = "$out${std.bytes.Bytes.from_vec(c.doc.get(n.text).to_vec()).into_str_lossy()}" } }
+        out
+    } catch { docling.Error.Malformed { what } | docling.Error.Unsupported { what } | docling.Error.TooLarge { what } => what }
+    (text, std.sys.Fs.read("${dir.path()}/processes")?.len())
+}
+
+test "pages come in their order, whichever is ready first" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let slow = [(1u32, "/bin/sleep .4"), (5u32, "/bin/sleep .2")]
+        let all = "Page 1.Page 2.Page 3.Page 4.Page 5.Page 6.Page 7."
+        // Four threads make one process.
+        for (threads, processes) in [(1u64, 1u64), (4, 1), (8, 2), (12, 3)] {
+            assert read_all(7, threads, .None, slow)? == (all.clone(), processes)
+        }
+    }
+}
+
+/// Say that the page is not supported, for a reason of three letters.
+priv fn failing(why: str) -> str { "printf '\\2\\0\\0\\0\\3\\0\\0\\0\\0\\0\\0\\0$why'; exec /bin/sleep 9" }
+
+test "a page that fails has the same error as when it is alone, and the first one counts" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for threads in [1u64, 12] {
+            assert read_all(6, threads, .None, [(2, "/bin/sleep .3; ${failing("two")}"), (3, failing("six"))])?.0 == "two"
+            assert read_all(3, threads, .None, [(3, "exit 1")])?.0 == "this page, because the model process ended without an answer, perhaps for want of memory"
+        }
+    }
+}
+
+test "a process that dies beside others gets another chance without them" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        // It dies whenever another page is being worked on, as it can for want of memory.
+        let greedy = "/bin/sleep .1; set -- busy-*; [ $# = 1 ] || { /bin/rm busy-$$$$; exit 1; }"
+        for page in 1..4u32 { assert read_all(3, 12, .None, [(page, greedy.clone()), (page % 3 + 1, "/bin/sleep .3".clone())])?.0 == "Page 1.Page 2.Page 3." }
+    }
+}
+
+test "a large page is alone" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let alone = "for i in 1 2 3 4 5; do set -- busy-*; [ $# = 1 ] || exit 1; /bin/sleep .05; done"
+        let steps: Vec<(u32, str)> = [(4, alone)]
+        for no in [1u32, 2, 3, 5, 6, 7] { steps.push((no, "/bin/sleep .1".clone())) }
+        let (text, processes) = read_all(7, 12, .None, steps)?
+        // None had to start again.
+        assert text == "Page 1.Page 2.Page 3.Page 4.Page 5.Page 6.Page 7." && processes <= 3
+    }
+}
+
+test "when time is up, the pages before the first late one are there" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for threads in [1u64, 12] {
+            assert read_all(7, threads, .Some(4.0), [(3, "exec /bin/sleep 9")])?.0 == "Page 1.Page 2."
+            assert read_all(7, threads, .Some(3.0), [(1, "exec /bin/sleep 9")])?.0 == "no page was ready within --document-timeout"
+        }
+    }
+}
+
+test "the time of a file stands still only while none of its pages is in work" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let p = Pace.new(1_000)
+        defer (move p).close()
+        p.work()
+        p.rest()
+        let _ = try std.tasks.sleep(std.time.millis(5))
+        assert p.until() == 1_000
+        p.rest()
+        let _ = try std.tasks.sleep(std.time.millis(5))
+        p.work()
+        assert p.until() >= 5_001_000
+        let forever = Pace.new()
+        defer (move forever).close()
+        forever.rest()
+        forever.work()
+        assert forever.until() == NEVER
+    }
+}

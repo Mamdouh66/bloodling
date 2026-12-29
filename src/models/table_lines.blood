@@ -1,0 +1,339 @@
+/// Repairs tables whose predicted boxes are not in the order of their columns: `table_geometry.py` and `ruled_table.py`
+/// of `docling_ibm_models` 4.0.6. The words show where the columns are, and if they do not, the lines of the table do.
+/// Every doubt leaves the prediction as it is.
+namespace docling.models
+
+/// How many of the sorted numbers are not above `x`.
+priv fn up_to(xs: [f64], x: f64) -> u64 {
+    let n: u64 = 0
+    while n < xs.len() && xs[n] <= x { n += 1 }
+    n
+}
+
+priv fn rising(xs: [f64]) -> bool {
+    for i in 1..xs.len() { if !(xs[i - 1] < xs[i]) { return false } }
+    true
+}
+
+priv fn Slot.cols(c: Slot) -> u64 { if c.span is .Some((n, _)) { n } else { 1 } }
+
+/// The cells line by line, if one line has its boxes in order and another one does not.
+priv fn misordered(cells: [Slot]) -> Option<Vec<Vec<Slot>>> {
+    let rows: Vec<Vec<Slot>> = []
+    for c in cells {
+        if c.span is .Some((_, n)) && n != 1 { return .None }
+        while rows.len() <= c.row { rows.push([]) }
+        rows[c.row].push(c.clone())
+    }
+    let (ordered, inverted) = (false, false)
+    for row in rows {
+        if row.is_empty() { return .None }
+        let boxes: Vec<Box> = []
+        for c in row { if c.tag != ECEL && c.cols() == 1 && c.box.l < c.box.r { boxes.push(c.box) } }
+        if boxes.len() < 2 { continue }
+        if rising(boxes.clone().map { b => b.l }) { ordered = true }
+        for i in 1..boxes.len() { if boxes[i - 1].l >= boxes[i].r { inverted = true } }
+    }
+    if ordered && inverted { .Some(rows) } else { .None }
+}
+
+/// The limits of the rows, and the words between them.
+priv fn split_rows(rows: [Vec<Slot>], table: Box, words: [Box]) -> Option<(Vec<f64>, Vec<Vec<Box>>)> {
+    let extents: Vec<(f64, f64)> = []
+    for row in rows {
+        let high = row.clone().filter { c => c.box.t < c.box.b }
+        let filled = high.clone().filter { c => c.tag != ECEL }
+        let bounds = if filled.is_empty() { move high } else { move filled }
+        if bounds.is_empty() { return .None }
+        let (top, bottom) = (bounds[0].box.t, bounds[0].box.b)
+        for c in bounds {
+            top = std.num.min(top, c.box.t)
+            bottom = std.num.max(bottom, c.box.b)
+        }
+        extents.push((top, bottom))
+    }
+    let edges: Vec<f64> = [table.t]
+    for i in 1..extents.len() { edges.push((extents[i - 1].1 + extents[i].0) / 2.0) }
+    edges.push(table.b)
+    if !rising(edges) { return .None }
+    let found: Vec<Vec<Box>> = []
+    for _ in rows { found.push([]) }
+    for w in words {
+        let n = up_to(edges, w.center_y())
+        if n == 0 || n > rows.len() { return .None }
+        if (n > 1 && w.t < edges[n - 1]) || (n < rows.len() && w.b > edges[n]) { return .None }
+        found[n - 1].push(w)
+    }
+    .Some((edges, found))
+}
+
+/// The boxes of a row that has something in every column, from left to right.
+priv fn full_row(row: [Slot], cols: u64) -> Option<Vec<Box>> {
+    if row.len() != cols { return .None }
+    let boxes: Vec<Box> = []
+    for c in row {
+        if c.tag == ECEL || c.cols() != 1 { return .None }
+        boxes.push(c.box)
+    }
+    boxes.sort_by_key { b => b.l }
+    if rising(boxes.clone().map { b => b.l }) && rising(boxes.clone().map { b => b.r }) { .Some(boxes) } else { .None }
+}
+
+/// The only box of a full row with the middle of a word.
+priv fn owner_of(word: Box, boxes: [Box]) -> Option<u64> {
+    let (x, y) = (word.center_x(), word.center_y())
+    let (started, ended) = (0u64, 0u64)
+    for b in boxes {
+        if b.l <= x { started += 1 }
+        if b.r < x { ended += 1 }
+    }
+    if started != ended + 1 || !(boxes[ended].t <= y && y <= boxes[ended].b) { return .None }
+    .Some(ended)
+}
+
+/// The gaps between the words of neighboring columns in a full row.
+priv fn gaps_of(row: [Slot], words: [Box], cols: u64) -> Option<Vec<(f64, f64)>> {
+    let boxes = full_row(row, cols) ?? return .None
+    let extents: Vec<Option<(f64, f64)>> = Vec.filled(cols, Option<(f64, f64)>.None)
+    for w in words {
+        let col = owner_of(w, boxes) ?? continue
+        let (l, r) = extents[col] ?? (w.l, w.r)
+        extents[col] = .Some((std.num.min(l, w.l), std.num.max(r, w.r)))
+    }
+    let gaps: Vec<(f64, f64)> = []
+    for i in 0..cols {
+        let (l, _) = extents[i] ?? return .None
+        if i == 0 { continue }
+        let (_, before) = extents[i - 1] ?? return .None
+        if before > l { return .None }
+        gaps.push((before, l))
+    }
+    .Some(gaps)
+}
+
+priv fn from_words(rows: [Vec<Slot>], table: Box, words: [Box]) -> Option<Vec<Slot>> {
+    let cols: u64 = 0
+    for row in rows {
+        for c in row {
+            if c.tag != ECEL && (c.box.l >= c.box.r || c.box.t >= c.box.b) { return .None }
+            cols = std.num.max(cols, c.col + c.cols())
+        }
+    }
+    let (ys, found) = split_rows(rows, table, words) ?? return .None
+    let gaps: Vec<Vec<(f64, f64)>> = []
+    for i in 0..rows.len() { if gaps_of(rows[i], found[i], cols) is .Some(g) { gaps.push(g) } }
+    if gaps.len() < 2 { return .None }
+    let xs: Vec<f64> = [table.l]
+    for i in 0..cols - 1 { xs.push(median(gaps.clone().map { g => (g[i].0 + g[i].1) / 2.0 })) }
+    let agree: u64 = 0
+    for row in gaps {
+        let fits = true
+        for i in 0..row.len() { if !(row[i].0 <= xs[i + 1] && xs[i + 1] <= row[i].1) { fits = false } }
+        if fits { agree += 1 }
+    }
+    if agree < 2 { return .None }
+    xs.push(table.r)
+    if !rising(xs) { return .None }
+
+    // No limit may cut a word.
+    let low: Vec<f64> = Vec.filled(xs.len(), table.l)
+    let high: Vec<f64> = Vec.filled(xs.len(), table.r)
+    for i in 0..rows.len() {
+        let row = rows[i].view_of()
+        let end: u64 = 0
+        for c in row {
+            if c.col != end { return .None }
+            end += c.cols()
+        }
+        if end != cols { return .None }
+        let boxes = full_row(row, cols)
+        if boxes is .Some(all) {
+            for k in 0..all.len() { if up_to(xs, all[k].center_x()) != k + 1 { boxes = .None; break } }
+        }
+        for w in found[i] {
+            let own: Option<u64> = if boxes is .Some(all) { owner_of(w, all) } else { .None }
+            let col = own ?? {
+                let n = up_to(xs, w.center_x())
+                if n == 0 || n > cols { return .None }
+                n - 1
+            }
+            for c in row {
+                if col < c.col || col >= c.col + c.cols() { continue }
+                if c.col > 0 { high[c.col] = std.num.min(high[c.col], w.l) }
+                let end = c.col + c.cols()
+                if end < cols { low[end] = std.num.max(low[end], w.r) }
+            }
+        }
+    }
+    for i in 0..xs.len() {
+        if low[i] > high[i] { return .None }
+        xs[i] = std.num.min(std.num.max(xs[i], low[i]), high[i])
+    }
+    if !rising(xs) { return .None }
+    let out: Vec<Slot> = []
+    for i in 0..rows.len() {
+        for c in rows[i] {
+            let (l, r) = (xs[c.col], xs[c.col + c.cols()])
+            if (c.tag == CHED || c.tag == RHED) && !(l <= c.box.center_x() && c.box.center_x() <= r) { return .None }
+            out.push(Slot { box: Box { l, t: ys[i], r, b: ys[i + 1] }, ..c })
+        }
+    }
+    .Some(out)
+}
+
+/// The dark pixels in a part of a page.
+priv struct Ink { w: u64, h: u64, dark: Vec<bool> }
+
+/// The columns or rows of a picture: how many, how long, and the steps from one to the next and along one.
+priv fn Ink.lanes(p: Ink, down: bool) -> (u64, u64, u64, u64) { if down { (p.w, p.h, 1, p.w) } else { (p.h, p.w, p.w, 1) } }
+
+/// Gray and Otsu's threshold as in OpenCV.
+priv fn ink(page: docling.pdf.Raster, w: Window) -> Ink {
+    let gray = Vec.with_capacity<u8>((w.r - w.l) * (w.b - w.t))
+    let count: Vec<u64> = Vec.filled(256, 0u64)
+    for y in w.t..w.b {
+        for x in w.l..w.r {
+            let at = (y * page.width.to_u64() + x) * 3
+            let v = ((page.rgb[at].to_u32() * 9798 + page.rgb[at + 1].to_u32() * 19235 + page.rgb[at + 2].to_u32() * 3735 + 16384) >> 15).to_u8()
+            gray.push(v)
+            count[v.to_u64()] += 1
+        }
+    }
+    let scale = 1.0 / gray.len().to_f64()
+    let mean = 0.0
+    for i in 0..256u64 { mean += i.to_f64() * count[i].to_f64() }
+    mean *= scale
+    let (below, share, most) = (0.0f64, 0.0f64, 0.0f64)
+    let threshold: u64 = 0
+    // The smallest step of a 32-bit float at 1.
+    let least = 0.00000011920928955078125
+    for i in 0..256u64 {
+        let p = count[i].to_f64() * scale
+        below *= share
+        share += p
+        let rest = 1.0 - share
+        if std.num.min(share, rest) < least || std.num.max(share, rest) > 1.0 - least { continue }
+        below = (below + i.to_f64() * p) / share
+        let above = (mean - share * below) / rest
+        let sigma = share * rest * (below - above) * (below - above)
+        if sigma > most {
+            most = sigma
+            threshold = i
+        }
+    }
+    Ink { w: w.r - w.l, h: w.b - w.t, dark: gray.map { v => v.to_u64() <= threshold } }
+}
+
+/// Keep only the strokes that go on for `size` pixels, down or across: a morphological opening with a line. The page
+/// outside counts as dark, and an even line hangs over on the left side, both as in OpenCV.
+priv fn strokes(from: Ink, size: u64, down: bool) -> Ink {
+    let (lanes, length, next, step) = from.lanes(down)
+    let dark: Vec<bool> = Vec.filled(from.dark.len(), false)
+    let before = size / 2
+    let after = size - 1 - before
+    for lane in 0..lanes {
+        let at = lane * next
+        // The number of light pixels, then of kept ones, up to each place.
+        let light: Vec<u64> = [0]
+        for i in 0..length { light.push(light[i] + (if from.dark[at + i * step] { 0 } else { 1 })) }
+        let kept: Vec<u64> = [0]
+        for i in 0..length {
+            let whole = light[std.num.min(i + after + 1, length)] == light[i - std.num.min(i, before)]
+            kept.push(kept[i] + (if whole { 1 } else { 0 }))
+        }
+        for i in 0..length { dark[at + i * step] = kept[std.num.min(i + after + 1, length)] > kept[i - std.num.min(i, before)] }
+    }
+    Ink { w: from.w, h: from.h, dark }
+}
+
+/// The middle of each line that covers three quarters of the picture.
+priv fn lines_in(from: Ink, down: bool) -> Vec<u64> {
+    let (lanes, length, next, step) = from.lanes(down)
+    let out: Vec<u64> = []
+    let start: Option<u64> = .None
+    for lane in 0..lanes + 1 {
+        let n: u64 = 0
+        if lane < lanes { for i in 0..length { if from.dark[lane * next + i * step] { n += 1 } } }
+        if lane < lanes && n.to_f64() >= 0.75 * length.to_f64() {
+            if start.is_none() { start = .Some(lane) }
+        } else if start is .Some(first) {
+            out.push((first + lane - 1) / 2)
+            start = .None
+        }
+    }
+    out
+}
+
+priv fn from_lines(rows: [Vec<Slot>], page: docling.pdf.Raster, table: Box, words: [Box]) -> Option<Vec<Slot>> {
+    // Around the table, for lines on its edge.
+    let pad = 8.0
+    let window = Window {
+        l: std.num.max(table.l.round_ties_even() - pad, 0.0).to_u64()
+        t: std.num.max(table.t.round_ties_even() - pad, 0.0).to_u64()
+        r: std.num.min((table.r.round_ties_even() + pad).to_u64(), page.width.to_u64())
+        b: std.num.min((table.b.round_ties_even() + pad).to_u64(), page.height.to_u64())
+    }
+    if window.r < window.l + 24 || window.b < window.t + 24 || window.r - window.l > 4096 || window.b - window.t > 4096 { return .None }
+    let dark = ink(page, window)
+    let across = strokes(dark, dark.w / 3, false)
+    let xs = lines_in(strokes(dark, dark.h / 3, true), true)
+    let ys = lines_in(across, false)
+    let cols: u64 = 0
+    for row in rows { for c in row { cols = std.num.max(cols, c.col + c.cols()) } }
+    if xs.len() != cols + 1 || ys.len() != rows.len() + 1 { return .None }
+    let left = window.l.to_f64()
+    let top = window.t.to_f64()
+    let ends = [(xs[0].to_f64() + left, table.l), (ys[0].to_f64() + top, table.t), (xs[cols].to_f64() + left, table.r), (ys[rows.len()].to_f64() + top, table.b)]
+    for (seen, expected) in ends { if (seen - expected).abs() > pad { return .None } }
+    for y in ys {
+        let n: u64 = 0
+        for x in xs[0]..xs[cols] + 1 { if across.dark[y * across.w + x] { n += 1 } }
+        if n.to_f64() / (xs[cols] + 1 - xs[0]).to_f64() < 0.95 { return .None }
+    }
+    let columns = xs.clone().map { x => x.to_f64() }
+    let heights = ys.clone().map { y => y.to_f64() }
+    let filled: Vec<(u64, u64)> = []
+    for w in words {
+        let (col, row) = (up_to(columns, w.center_x() - left), up_to(heights, w.center_y() - top))
+        if col > 0 && row > 0 { filled.push((row - 1, col - 1)) }
+    }
+    let out: Vec<Slot> = []
+    for i in 0..rows.len() {
+        let (y0, y1) = (ys[i], ys[i + 1])
+        if y1 - y0 < 5 { return .None }
+        // A line that stops at a wide cell is too short for `strokes`.
+        let divided: Vec<bool> = []
+        for x in xs {
+            let n: u64 = 0
+            for y in y0 + 2..y1 - 1 {
+                let any = false
+                for k in std.num.max(x, 1) - 1..std.num.min(x + 2, dark.w) { if dark.dark[y * dark.w + k] { any = true } }
+                if any { n += 1 }
+            }
+            divided.push(n.to_f64() / (y1 - y0 - 3).to_f64() >= 0.75)
+        }
+        let previous: u64 = 0
+        for c in rows[i] {
+            let end = c.col + c.cols()
+            if c.col != previous || !divided[c.col] || !divided[end] { return .None }
+            previous = end
+            for k in c.col + 1..end {
+                if !divided[k] { continue }
+                // Only an empty cell may have a line through it.
+                if c.tag != ECEL { return .None }
+                for col in c.col..end { if filled.contains((i, col)) { return .None } }
+            }
+            let (l, r) = (columns[c.col] + left, columns[end] + left)
+            if (c.tag == CHED || c.tag == RHED) && !(l <= c.box.center_x() && c.box.center_x() <= r) { return .None }
+            out.push(Slot { box: Box { l, t: heights[i] + top, r, b: heights[i + 1] + top }, ..c })
+        }
+        if previous != cols { return .None }
+    }
+    .Some(out)
+}
+
+/// The cells with better boxes, or as they are.
+fn repair(cells: [Slot], page: docling.pdf.Raster, table: Box, words: [Box]) -> Vec<Slot> {
+    let rows = misordered(cells) ?? return cells.to_vec()
+    from_words(rows, table, words) ?? from_lines(rows, page, table, words) ?? cells.to_vec()
+}

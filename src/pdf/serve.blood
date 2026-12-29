@@ -1,0 +1,121 @@
+/// The reader process: `bloodling --bloodling-pdf-reader LIBRARY FOLDER PARENT`, one for each PDF file or image.
+///
+/// PDFium is C++ and reads hostile files, so it runs apart from the converter. If it crashes, hangs or takes too much
+/// memory, only this file fails, and the models that the converter has loaded stay. The reader opens no files besides the
+/// library, and gets the document and the password over a pipe.
+namespace docling.pdf
+
+pub const READER: str = "--bloodling-pdf-reader"
+
+/// Memory the reader may use, besides the file itself.
+priv const MAX_MEMORY: u64 = 2_147_483_648
+
+/// The bytes of images that stay for a second question. All pages that are in work together need less, and a large page is
+/// alone.
+priv const KEPT: u64 = 67_108_864
+
+priv fn answer(status: u32, body: [u8]) -> bool needs { std.sys.Stdio } {
+    let head = std.bytes.Bytes.new()
+    head.push_u32_le(status)
+    head.push_u64_le(body.len())
+    try {
+        std.sys.Stdio.write_out_or_broken_pipe(head)? && std.sys.Stdio.write_out_or_broken_pipe(body)?
+    } catch { std.sys.IoError { .. } => false }
+}
+
+/// Exit with 3 as soon as the process is too large. PDFium and ONNX Runtime have no limit of their own.
+fn watch_memory(limit: u64) needs { std.sys.Process, std.tasks.Tasks } {
+    while (try std.tasks.sleep(std.time.millis(20))).is_ok() {
+        if (std.perf.rss_bytes() ?? 0) > limit { std.sys.Process.exit(3) }
+    }
+}
+
+/// Read a document from standard input and answer questions about it until the input ends. `library` is the path of PDFium,
+/// or why there is none.
+pub fn serve(library: std.Result<str, docling.Error>) -> u8 needs { Native, std.sys.Stdio, std.sys.Process, std.tasks.Tasks } {
+    let sizes = std.bytes.Bytes.new()
+    if !fill(mut sizes, 16) { return 2 }
+    let length = std.bytes.load_u64_le(sizes, 0)
+    let document = std.bytes.Bytes.with_capacity(length)
+    let password = std.bytes.Bytes.new()
+    if !fill(mut document, length) || !fill(mut password, std.bytes.load_u64_le(sizes, 8)) { return 2 }
+    let limit = MAX_MEMORY + length * 2
+    scope {
+        let watcher = fork { watch_memory(limit) }
+        let done = if docling.image.is_picture(document) { show(document) } else { talk(library, document, password) }
+        std.tasks.Task.cancel(move watcher)
+        if done { 0 } else { 1 }
+    }
+}
+
+priv fn refuse(e: docling.Error) -> bool needs { std.sys.Stdio } {
+    match e { .Malformed { what } => answer(BAD_FILE, what), .Unsupported { what } | .TooLarge { what } => answer(REFUSED, what) }
+}
+
+priv fn talk(library: std.Result<str, docling.Error>, document: [u8], password: [u8]) -> bool needs { Native, std.sys.Stdio } {
+    let path = match library {
+        .Ok(path) => path,
+        .Err(e) => return refuse(e),
+    }
+    let c = open_library(path) ?? return answer(REFUSED, "PDF files, because PDFium does not load. Run: bloodling models download")
+    let file = provide { std.mem.Arena } {
+        let secret = std.ffi.CStr.from_bytes(password) ?? return answer(BAD_PASSWORD, [])
+        Native.load(c.load_document, document, document.len(), secret)
+    }
+    if file == 0 {
+        // 4 is FPDF_ERR_PASSWORD.
+        return answer(if Native.number(c.last_error) == 4 { BAD_PASSWORD } else { BAD_FILE }, [])
+    }
+    let count = std.bytes.Bytes.new()
+    count.push_u32_le(std.num.max(Native.int(c.page_count, file), 0).to_u32())
+    if !answer(OK, count) { return false }
+    let heights = font_heights(document)
+    // The pages to draw at one pixel for each point. Twice the size takes PDFium three times as long.
+    let slow: Vec<u32> = []
+    // The last images of such pages, which are good enough for all questions.
+    let kept: Vec<(u32, Raster)> = []
+    let ask = std.bytes.Bytes.new()
+    while fill(mut ask, 12) {
+        let no = std.bytes.load_u32_le(ask, 4)
+        let scale = f32.from_bits(std.bytes.load_u32_le(ask, 8))
+        let body: Option<std.bytes.Bytes> = match std.bytes.load_u32_le(ask, 0) {
+            ASK_PAGE => read_page(c, file, no, heights, mut slow).map { move p => encode_page(p) },
+            ASK_LAYOUT_IMAGE => {
+                let image = read_layout_image(c, file, no, slow.contains(no))
+                let bytes = if image is .Some(r) { .Some(encode_raster(r)) } else { .None }
+                if slow.contains(no) && image is .Some(r) { keep_image(mut kept, no, move r) }
+                bytes
+            },
+            _ => if kept.find({ k => k.0 == no }) is .Some((_, r)) { .Some(encode_raster(r)) }
+                else { read_raster(c, file, no, if slow.contains(no) { std.f32.min(scale, 1.0) } else { scale }).map { move r => encode_raster(r) } },
+        }
+        let sent = if body is .Some(b) { answer(OK, b) } else { answer(BAD_FILE, []) }
+        if !sent { return false }
+        ask.clear()
+    }
+    keep(document)
+    true
+}
+
+fn keep_image(mut kept: Vec<(u32, Raster)>, no: u32, move image: Raster) {
+    kept.push((no, image))
+    let size: u64 = 0
+    for k in kept { size += k.1.rgb.len() }
+    while size > KEPT && kept.len() > 1 {
+        size -= kept[0].1.rgb.len()
+        let _ = try kept.remove(0)
+    }
+}
+
+/// PDFium reads from this memory until the end.
+priv fn keep(_document: [u8]) {}
+
+priv fn encode_raster(r: Raster) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(r.rgb.len() + 16)
+    out.push_u32_le(r.width)
+    out.push_u32_le(r.height)
+    put_f32(mut out, r.page_width)
+    put_f32(mut out, r.page_height)
+    out.push_bytes(r.rgb)
+    out
+}

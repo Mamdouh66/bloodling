@@ -16,10 +16,10 @@ priv const NO_STDOUT: str = "cannot write to standard output"
 
 /// Convert a file. With `print_now` each output for standard output is printed when it is ready, which only works for
 /// one file at a time. The result has an error text instead of outputs if something went wrong.
-fn one(a: Args, formats: [Wanted], job: Job, to_stdout: bool, print_now: bool, renderer: str, tokenizer: Option<docling.chunk.Tokenizer>) -> Outcome needs { std.sys.Fs, std.sys.Stdio, std.os.Libc, std.sys.Process } {
-    let o = Outcome { error: "", printed: [] }
+fn one(a: Args, formats: [Wanted], job: Job, to_stdout: bool, print_now: bool, renderer: str, tools: PdfTools, tokenizer: Option<docling.chunk.Tokenizer>) -> Outcome needs { std.sys.Fs, std.sys.Stdio, std.os.Libc, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+    let o = Outcome {}
     let input = std.bytes.Bytes.new()
-    o.error = read_input(job, mut input) catch { std.sys.IoError { .. } => "cannot read this file" }
+    o.error = read_input(job, tools.files, mut input) catch { std.sys.IoError { .. } => "cannot read this file" }
     if !o.error.is_empty() { return o }
     let data = input.view_of()
     let format = docling.detect(job.path, data)
@@ -35,7 +35,8 @@ fn one(a: Args, formats: [Wanted], job: Job, to_stdout: bool, print_now: bool, r
     let targets = targets_of(a)
     // One output alone is printed as it is. Several need at least a line end between them.
     let several = !print_now || targets.len() > 1
-    let doc = match try docling.convert_path(data, job.path, format, renderer) {
+    let read = if format is .Pdf | .Image { try read_pdf(a, data, job.path, tools, mut o) } else { try docling.convert_path(data, job.path, format, renderer) }
+    let doc = match move read {
         .Ok(d) => d,
         .Err(e) => {
             o.error = message(e)
@@ -43,10 +44,13 @@ fn one(a: Args, formats: [Wanted], job: Job, to_stdout: bool, print_now: bool, r
         },
     }
     if a.images is .Referenced && !to_stdout {
-        match try save_images(mut doc, base, job.name) {
-            .Ok(_) => {},
-            .Err(_) => {
+        save_images(mut doc, base, job.name, limit(a)) catch {
+            std.sys.IoError { .. } => {
                 o.error = "cannot write images to ${base}_artifacts"
+                return o
+            },
+            e => {
+                o.error = message(e)
                 return o
             },
         }
@@ -145,13 +149,14 @@ priv fn stream_json(d: docling.doc.Doc, path: str, max_bytes: u64) -> str needs 
 }
 
 /// Write the pictures to `<base>_artifacts/` and make the document point to the files.
-priv fn save_images(mut d: docling.doc.Doc, base: str, name: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+priv fn save_images(mut d: docling.doc.Doc, base: str, name: str, max_bytes: u64) needs { std.sys.Fs } fails { std.sys.IoError, docling.Error } {
     if d.images.len() == 0 { return }
     std.sys.Fs.make_dir_all("${base}_artifacts")?
     for i in 0..d.images.len() {
         let blob = d.images[i].blob
         if blob == docling.doc.NONE { continue }
         let png = docling.image.to_png(d.blobs[blob.to_u64()])
+        if png.len() > max_bytes { fail docling.too_long() }
         let file = std.bytes.Bytes.new()
         file.push_str("image_")
         let digits = "$i"

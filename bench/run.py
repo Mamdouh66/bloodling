@@ -9,6 +9,8 @@ parts: formats   one core, one warm process, upstream's test files, format by fo
        cold      a fresh process for one small file
        memory    peak memory of a fresh process
        size      what has to be installed
+       pdf       Docling's test PDFs, and one article as a scan. Not part of a run without arguments, because it needs all of
+                 Docling: BENCH_PDF_PYTHON names a Python with tests/compat/pdf/requirements.txt
        report    results.json and the README's tables from the raw numbers of the parts above
 
 Each part keeps its raw numbers in bench/raw/PART.json, so parts can run at different times.
@@ -140,18 +142,27 @@ def footprint(pid):
         return 0
 
 
-def whole(cmd):
+def below(pid):
+    """The processes that a process started, and those that they started."""
+    rows = [line.split() for line in subprocess.run(["ps", "-axo", "pid=,ppid="], stdout=subprocess.PIPE, text=True).stdout.splitlines()]
+    mine = {str(pid)}
+    for _ in range(3):
+        mine |= {p for p, parent in rows if parent in mine}
+    return mine - {str(pid)}
+
+
+def whole(cmd, code=1, output=subprocess.DEVNULL):
     """Wall time in seconds, processor time in seconds and peak memory in bytes of a command with all its processes."""
     begin = time.perf_counter()
     errors = tempfile.TemporaryFile("w+", dir=LOCAL)
-    p = subprocess.Popen([str(c) for c in cmd], stdout=subprocess.DEVNULL, stderr=errors)
+    p = subprocess.Popen([str(c) for c in cmd], stdout=output, stderr=errors)
     peak, children, looked = 0, [], 0.0
     while True:
         pid, status, usage = os.wait4(p.pid, os.WNOHANG)
         if pid:
             break
         if time.perf_counter() - looked > 0.5:
-            children = subprocess.run(["pgrep", "-P", str(p.pid)], stdout=subprocess.PIPE, text=True).stdout.split()
+            children = below(p.pid)
             looked = time.perf_counter()
         peak = max(peak, sum(footprint(int(c)) for c in [p.pid, *children]))
         time.sleep(0.01)
@@ -159,9 +170,9 @@ def whole(cmd):
     p.returncode = os.waitstatus_to_exitcode(status)
     errors.seek(0)
     said = errors.read().strip().splitlines()
-    if p.returncode != 1:  # some files are damaged, and both commands say so
-        sys.exit(f"exit code {p.returncode}: {cmd}")
-    return {"wall": took, "cpu": usage.ru_utime + usage.ru_stime, "memory": peak, "said": said[-1]}
+    if p.returncode != code:
+        sys.exit(f"exit code {p.returncode}: {cmd} {said[-3:]}")
+    return {"wall": took, "cpu": usage.ru_utime + usage.ru_stime, "memory": peak, "said": said[-1] if said else ""}
 
 
 def folder():
@@ -175,7 +186,7 @@ def folder():
     for side, cmd in sides.items():
         for run in range(RUNS + 1):  # the first one fills the file cache and doesn't count
             shutil.rmtree(out, ignore_errors=True)
-            r = whole(cmd)
+            r = whole(cmd)  # exit code 1: some files are damaged, and both commands say so
             print(f"  {side:6} {r['wall']:7.2f} s wall, {r['cpu']:7.1f} s processor, {r['memory'] / 1e6:7.0f} MB, {r['said']}", flush=True)
             if run:
                 data[side].append(r)
@@ -249,6 +260,37 @@ def size():
     return out
 
 
+def pdf():
+    """Whole commands of bloodling against a Docling that has loaded its models already."""
+    python, sources = os.environ.get("BENCH_PDF_PYTHON"), ROOT / ".upstream" / "tests" / "data" / "pdf" / "sources"
+    if not python:
+        sys.exit("BENCH_PDF_PYTHON is not set")
+    out = {}
+    with tempfile.TemporaryDirectory(dir=LOCAL) as t:
+        scan, answers = Path(t) / "scan.tiff", Path(t) / "answers"
+        # An office scanner: 200 dots per inch, black and white.
+        subprocess.run([python, "-c", "import sys, pypdfium2\n"
+                        "a, *b = [p.render(scale=200 / 72).to_pil().convert('1') for p in pypdfium2.PdfDocument(sys.argv[1])]\n"
+                        "a.save(sys.argv[2], save_all=True, append_images=b, compression='group4', dpi=(200, 200))",
+                        str(sources / "2206.01062.pdf"), str(scan)], check=True)
+        for name, files, runs in [("files", sorted(sources.glob("*.pdf")), 3), ("scan", [scan], RUNS), ("one", [sources / "2305.03393v1-pg9.pdf"], 0)]:
+            d = {"files": len(files)}
+            for engine in ("default", "rapidocr") if name == "scan" else ("default",):
+                rows, memory = [], []
+                for _ in range(1 if runs else RUNS):
+                    with answers.open("w") as f:
+                        r = whole([python, ROOT / "bench" / "upstream_pdf.py", engine, runs, *files], 0, f)
+                    memory.append(r["memory"])
+                    rows += map(json.loads, answers.read_text().splitlines()) if runs else [r]
+                d[engine] = {"wall": [r["wall"] for r in rows], "cpu": [r["cpu"] for r in rows], "memory": memory}
+                d["pages"] = json.loads(answers.read_text().splitlines()[-1])["pages"]
+            rows = [whole([CLI, *files, "--output", t, "-q"], 0) for _ in range((runs or RUNS) + 1)][1:]
+            d["after"] = {k: [r[k] for r in rows] for k in ("wall", "cpu", "memory")}
+            out[name] = d
+            print(f"{name}: {d['pages']} pages,", ", ".join(f"{k} {statistics.median(d[k]['wall']):.2f} s {max(d[k]['memory']) / 1e6:.0f} MB" for k in ("default", "rapidocr", "after") if k in d), flush=True)
+    return out
+
+
 def metric(id, label, unit, before, after, higher, how, headline=False):
     """One entry of results.json. `before` and `after` are lists with one value per run."""
     def spread(xs):
@@ -314,13 +356,27 @@ def report():
            "machine": info["machine"], "blood": info["blood"], "commit": info["commit"], "date": info["date"],
            "metrics": m, "parity": notes["parity"], "works": notes["works"], "missing": notes["missing"], "caveats": notes["caveats"]}
     (ROOT / "bench" / "results.json").write_text(json.dumps(out, indent=2, ensure_ascii=False) + "\n")
-    tables = readme_tables(m)
+    into_readme("benchmark", readme_tables(m))
+
+
+def into_readme(name, tables):
     readme = ROOT / "README.md"
-    text = readme.read_text()
-    begin, end = "<!-- benchmark: written by bench/run.py -->\n", "<!-- end of benchmark -->"
-    head, rest = text.split(begin)
+    begin, end = f"<!-- {name}: written by bench/run.py -->\n", f"<!-- end of {name} -->"
+    head, rest = readme.read_text().split(begin)
     readme.write_text(head + begin + tables + end + rest.split(end)[1])
     print(tables)
+
+
+def pdf_table():
+    """The table for PDF files. It has numbers of its own build, while `report` wants all other parts from one build."""
+    data = json.loads((RAW / "pdf.json").read_text())["data"]
+    out = "| | Docling | Docling with RapidOCR | Bloodling |\n|---|---:|---:|---:|\n"
+    for name, label in [("files", "{files} PDF files, {pages} pages"), ("scan", "Scan, {pages} pages"), ("one", "Cold start, one page")]:
+        d = data[name]
+        for key, unit, scale in (("wall", "s", 1), ("memory", "MB", 1e6)):
+            cells = [f"{number(statistics.median(d[side][key]) / scale)} {unit}" if side in d else "–" for side in ("default", "rapidocr", "after")]
+            out += f"| {label.format(**d) if key == 'wall' else 'Its memory, all processes'} | {' | '.join(cells)} |\n"
+    into_readme("pdf benchmark", out + "\n")
 
 
 def number(x):
@@ -392,6 +448,8 @@ def main():
             "date": datetime.date.today().isoformat(), "commit": commit, "machine": machine(),
             "docling": importlib.metadata.version("docling-slim"), "runtime": f"Python {platform.python_version()}",
             "blood": re.search(r'toolchain: "([^"]+)"', (ROOT / "package.blood").read_text())[1], "data": data}, indent=1) + "\n")
+        if part == "pdf":
+            pdf_table()
 
 
 if __name__ == "__main__":

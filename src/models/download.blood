@@ -1,0 +1,130 @@
+/// `bloodling models download`, the only part of the program that opens a network connection. The system's `curl` does
+/// that, because Blood's own TLS has had no audit.
+namespace docling.models
+
+/// Why a download stopped.
+pub struct DownloadError { pub what: str }
+
+/// The largest archive when it is unpacked.
+priv const MAX_UNPACKED: u64 = 1_073_741_824
+
+/// Put every file that is missing or damaged into `dir`, and tell about each one on standard error. The models that read
+/// text in most languages always come, and those for `languages` too.
+pub fn download(dir: str, languages: [str], fast_tables: bool) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.os.Libc } fails { docling.Error, DownloadError } {
+    let files: Vec<File> = [ONNX_RUNTIME.file()?, PDFIUM.file()?, LAYOUT.clone(), TABLES[0].clone()]
+    if fast_tables { files.push(TABLES[1].clone()) }
+    let wanted: Vec<str> = [""]
+    for l in languages { wanted.push(l.clone()) }
+    for l in wanted { for f in script_for(l)?.files() { if files.find_index({ g => g.path == f.path }) is .None { files.push(f.clone()) } } }
+    make_folders(dir) catch { std.sys.IoError { .. } => fail DownloadError { what: "$dir: cannot create this folder" } }
+    refuse_open(dir)?
+    // Two downloads at once would write to the same files.
+    let lock = std.sys.Fs.lock_path("$dir/download") catch { std.sys.IoError { .. } => fail DownloadError { what: "$dir: cannot write to this folder" } }
+    defer (move lock).release()
+    for file in files {
+        refuse_open(std.path.parent(std.path.join(dir, file.path)) ?? dir)?
+        if (try checked(dir, file)) is .Ok(map) {
+            let _ = try map.close()
+            std.sys.Stdio.eprintln("${file.what}: already there")
+            continue
+        }
+        std.sys.Stdio.eprintln("${file.what}: ${std.num.max((file.source.size + 500_000) / 1_000_000, 1)} MB from ${file.source.url}")
+        try { fetch(dir, file)? } catch {
+            std.sys.IoError { path, .. } => fail DownloadError { what: "$path: cannot write this file" },
+            DownloadError { what } => fail DownloadError { what },
+        }
+    }
+}
+
+/// Make a folder and the missing ones above it, in which only their owner can write, whatever the usual rights are.
+priv fn make_folders(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if path.is_empty() || (std.sys.Fs.exists(path)?) { return }
+    make_folders(std.path.parent(path) ?? "")?
+    try { std.sys.Fs.create_dir_mode_os(std.path.OsPath.from_str(path), 0o755)? } catch {
+        // Another run made it at the same time.
+        std.sys.IoError { kind: .Exists, .. } => {},
+        _ => ?,
+    }
+}
+
+/// Download into a file next to the final one and rename it at the end. What an interrupted run left there is used.
+priv fn fetch(dir: str, file: File) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.os.Libc } fails { DownloadError, std.sys.IoError } {
+    let path = std.path.join(dir, file.path)
+    let part = "$path.part"
+    make_folders(std.path.parent(path) ?? dir)?
+    // Someone else can have this file open, and write to it after the check.
+    if (try refuse_open(part)).is_err() { std.sys.Fs.remove(part)? }
+    let have = match try std.sys.Fs.stat(part) { .Ok(s) => s.len, .Err(_) => 0 }
+    if have > file.source.size { std.sys.Fs.remove(part)? }
+    if have != file.source.size {
+        // Unlike curl, this never makes a file that every user may change.
+        std.sys.Fs.close(std.sys.Fs.open(part, .Append)?)?
+        curl(file, part)?
+    }
+    let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(part))?
+    let good = has_sum(map.view_of(), file.source.sha256)
+    let inner: Option<Vec<u8>> = if good && !file.source.member.is_empty() { unpack(map.view_of(), file.source.member) } else { .None }
+    let _ = try map.close()
+    // From here on nothing needs the download, unless it is the file itself.
+    if !good || !file.source.member.is_empty() { std.sys.Fs.remove(part)? }
+    if !good {
+        fail DownloadError { what: "${file.what}: the download has a wrong SHA-256 sum and was deleted. Run the command again" }
+    }
+    if file.source.member.is_empty() {
+        std.sys.Fs.rename(part, path)?
+        return
+    }
+    let .Some(data) = inner else { fail DownloadError { what: "${file.what}: the archive has no ${file.source.member}" } }
+    if !has_sum(data, file.sha256) { fail DownloadError { what: "${file.what}: the file in the archive has a wrong SHA-256 sum" } }
+    std.sys.Fs.write_atomic(path, data)?
+}
+
+priv fn curl(file: File, part: str) needs { std.sys.Process, std.sys.Stdio } fails { DownloadError } {
+    let command = std.sys.command("curl")
+    for a in [
+        "--fail", "--location", "--proto", "=https", "--proto-redir", "=https", "--retry", "3", "--connect-timeout", "30",
+        "--speed-limit", "1000", "--speed-time", "60", "--continue-at", "-",
+    ] { command.args.push(a.clone()) }
+    // In a log, the bar is thousands of characters.
+    command.args.push(if std.sys.Stdio.is_tty(2) { "--progress-bar" } else { "-sS" })
+    command.args.push("--max-filesize")
+    command.args.push("${file.source.size}")
+    command.args.push("--output")
+    command.args.push(part.clone())
+    command.args.push(file.source.url.clone())
+    command.stderr = .Inherit
+    let done = std.sys.Process.run_status(command) catch {
+        std.sys.IoError { .. } => fail DownloadError { what: "the download needs the program curl, which is not installed" }
+    }
+    if done.status != (.Code { code: 0 }) {
+        fail DownloadError { what: "${file.what}: cannot download ${file.source.url}. Run the command again to go on from here" }
+    }
+}
+
+/// One file of a `.tar.gz` archive.
+priv fn unpack(archive: [u8], member: str) -> Option<Vec<u8>> {
+    let tar = (try std.compress.gzip.decompress(archive, MAX_UNPACKED)).ok() ?? return .None
+    let at: u64 = 0
+    while at + 512 <= tar.len() {
+        let head = tar.view_of()[at..at + 512]
+        let size = octal(head[124..136]) ?? return .None
+        at += 512
+        if size > tar.len() - at { return .None }
+        let name = head[..100]
+        let end = std.bytes.find_byte_opt(name, 0) ?? 100
+        if std.bytes.eq(name[..end], member) { return .Some(tar.view_of()[at..at + size].to_vec()) }
+        at += (size + 511) / 512 * 512
+    }
+    .None
+}
+
+/// A number in the header of a tar archive. The blocks of zeros at the end count as 0.
+priv fn octal(s: [u8]) -> Option<u64> {
+    let n: u64 = 0
+    for c in s {
+        if c == 0 || c == ' ' { continue }
+        if c < '0' || c > '7' { return .None }
+        n = n * 8 + (c - '0').to_u64()
+    }
+    .Some(n)
+}

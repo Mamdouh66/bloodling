@@ -13,10 +13,19 @@ Compared with docling-slim 2.159.2 and docling-core 2.110.0. What is missing alt
 - **ODS, invalid merged cells.** A covered cell that belongs to no merged range gives an extra empty table.
 - **ODT, comments.** A comment inside a list in a table cell is attached to the list item. Docling puts it at the end of
   the document.
+- **PDF.** The JSON has no images of whole pages. Docling puts one there for each page and prints it only in some
+  formats. Pictures have their image data as in Docling. More is in [pdf.md](pdf.md#differences-from-docling).
+- **Pages that are pictures.** If most text of a page is in pictures, as in a photo of a bill, Markdown, HTML, text and
+  chunks have it after the picture. Docling leaves it out. The JSON is the same. More is in [pdf.md](pdf.md#text-in-pictures).
+- **Scans and images.** Pages that lie on their side or upside down are turned before the models see them, so their text is in
+  the right order. Of an animated GIF, WebP or PNG file only the first picture is a page. Where two parts of a page
+  for text recognition overlap, a line is there once, and not twice as in Docling. Images over 67 million pixels are
+  refused. More is in [pdf.md](pdf.md#differences-from-docling).
 - **PPTX.** A placeholder without an index that is not in a group gets its position from the layout. Docling uses the
   whole slide. This only shows in the JSON.
-- **Pictures.** PNG data has the same pixels but other bytes. ICO, JPEG 2000, WMF and EMF pictures become a
-  placeholder, and so do rarer kinds of TIFF (tiles, 16 bits, CMYK, JPEG inside). EXIF rotation is not applied.
+- **Pictures in documents.** PNG data has the same pixels but other bytes. ICO, JPEG 2000, WMF and EMF pictures become a
+  placeholder, and so do rarer kinds of TIFF (tiles, 16 bits, CMYK, JPEG inside). EXIF rotation is not applied. Image
+  files that are converted themselves are read [in another way](pdf.md#images).
 - **XLSX, charts.** A chart that openpyxl cannot read, for example one with a reference to an external file but no id,
   is missing in Docling's output. Here it is kept.
 - **DOCX.** List and heading levels stop at 64. A list number over one million is written in digits, whatever its format.

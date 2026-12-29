@@ -198,6 +198,8 @@ def run(paths, out):
         return (why[0] if why else f"signal {os.WTERMSIG(status)}: {err[-300:].decode(errors='replace')}"), took, peak
     if os.WEXITSTATUS(status) not in (0, 1):
         return f"exit {os.WEXITSTATUS(status)}: {err[-300:].decode(errors='replace')}", took, peak
+    if b"converter crashed" in err:  # the command goes on after a crash and names the file
+        return "crash", took, peak
     if peak > MEMORY:
         return f"{peak >> 20} MB", took, peak
     return None, took, peak

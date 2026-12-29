@@ -1,0 +1,398 @@
+/// Expected values come from the rules in Docling's comments and tests, or are worked out by hand.
+namespace docling.pdf
+
+priv fn line(text: str, l: f32, t: f32, r: f32, b: f32) -> TextCell { TextCell { rect: Rect { l, t, r, b }, text: text.clone() } }
+
+/// A page of 600 by 800 points. Lines higher than 14 points are bold.
+priv fn page_of(move lines: Vec<TextCell>) -> Page {
+    let styles: Vec<Style> = []
+    for c in lines {
+        let size = c.rect.height()
+        styles.push(Style { font: if size > 14.0 { 1 } else { 0 }, size, uniform: true, hidden: false, turn: 0 })
+    }
+    let fonts: Vec<Font> = [Font { name: "Serif", bold: false, italic: false, fixed: false }, Font { name: "Serif-Bold", bold: true, italic: false, fixed: false }]
+    Page { no: 1, width: 600.0, height: 800.0, lines, styles, words: [], fonts, bitmaps: [], rules: [], shapes: [], links: [] }
+}
+
+priv fn joined_text(texts: [str]) -> str {
+    let lines: Vec<TextCell> = []
+    let ids: Vec<u32> = []
+    for t in texts {
+        ids.push(lines.len().to_u32())
+        lines.push(line(t, 0.0, 0.0, 1.0, 1.0))
+    }
+    join_lines(lines, ids)
+}
+
+priv fn marker(s: str) -> str {
+    match list_marker(s) { .Some((end, start, number)) => "${s[..end]}|${s[start..]}|$number", .None => "" }
+}
+
+priv fn item(id: u32, l: f32, t: f32, r: f32, b: f32) -> Item { Item { id, rect: Rect { l, t, r, b } } }
+
+priv fn part(label: docling.doc.Label, t: f32, b: f32) -> Part {
+    Part {
+        label, page: 1, rect: Rect { l: 0.0, t, r: 100.0, b }, text: "", children: [], inner: [], table: .None, image: [], captions: [], footnotes: [], merged: []
+    }
+}
+
+priv fn found(label: docling.doc.Label, t: f32, b: f32, score: f32) -> Region { Region { label, rect: Rect { l: 40.0, t, r: 310.0, b }, score } }
+
+/// The words of one line. Each character is given with its start and end in points; the letters have a size of 10.
+priv fn words_at(places: [(u32, f32, f32)]) -> str {
+    let pool = std.bytes.Bytes.new()
+    let glyphs: Vec<Glyph> = []
+    for (code, l, r) in places {
+        let from = pool.len().to_u32()
+        let _ = pool.push_scalar(code)
+        let kind = docling.unicode.direction(code)
+        glyphs.push(Glyph {
+            from, to: pool.len().to_u32(), count: 1, rect: Rect { l, t: 0.0, r, b: 10.0 }, base: 8.0, font: 0, size: 10.0, turn: 0, hidden: false
+            right: kind == docling.unicode.BIDI_RIGHT, neutral: kind == docling.unicode.BIDI_NEUTRAL, space: code == ' ', cjk: false, math: false
+        })
+    }
+    let words = page_text(pool, mut glyphs).words
+    std.text.join(words.map { w => w.text.clone() }, "|")
+}
+
+test "the words of a line without spaces come from its gaps" {
+    // `tut: Wir freuen` from newspaper-00.pdf. The gap before the W is 0.12 of the size, less than in most files.
+    let tight: Vec<(u32, f32, f32)> = [
+        ('t', 167.89, 170.96), ('u', 170.68, 175.72), ('t', 175.51, 178.58), (':', 178.38, 180.75), ('W', 181.95, 190.72), ('i', 190.37, 192.90)
+        ('r', 192.69, 196.10), ('f', 197.62, 200.57), ('r', 200.36, 203.76), ('e', 203.34, 207.69), ('u', 207.45, 212.50), ('e', 212.29, 216.64)
+        ('n', 216.43, 221.61), ('u', 223.13, 228.18), ('n', 228.01, 233.19), ('s', 232.98, 236.75)
+    ]
+    assert words_at(tight) == "tut:|Wir|freuen|uns"
+    // Letters that are spaced by the same amount are one word. A gap that is larger still separates.
+    let spaced: Vec<(u32, f32, f32)> = [
+        ('N', 0.0, 7.0), ('E', 8.5, 14.5), ('W', 16.0, 25.0), ('S', 26.5, 32.5), ('A', 38.0, 45.0), ('T', 46.5, 52.5), ('6', 54.0, 59.0)
+    ]
+    assert words_at(spaced) == "NEWS|AT6"
+}
+
+test "beside spaces only a large gap separates words" {
+    let line: Vec<(u32, f32, f32)> = [('a', 0.0, 5.0), (' ', 5.0, 7.0), ('b', 7.0, 12.0), ('c', 13.5, 18.5), ('d', 20.5, 25.5)]
+    assert words_at(line) == "a|bc|d"
+}
+
+test "marks follow their letter, and signs a number in a line that runs to the left" {
+    // The mark is drawn before its letter and takes up no space.
+    assert words_at([(0x64B, 23.0, 23.0), (0x636, 20.0, 28.0), (0x627, 17.0, 20.0)]) == "\u{636}\u{64B}\u{627}"
+    assert words_at([(0x636, 40.0, 48.0), (0x60C, 20.0, 22.0), ('2', 22.0, 27.0), ('3', 27.0, 32.0)]) == "\u{636}|23\u{60C}"
+}
+
+test "the letters of a ligature that runs to the left go in front of each other" {
+    let pool = std.bytes.Bytes.from_vec(std.bytes.of_str("xb"))
+    let glyphs: Vec<Glyph> = [Glyph {
+        from: 1, to: 2, count: 4, rect: NOWHERE, base: 0.0, font: 0, size: 1.0, turn: 0, hidden: false, right: true, neutral: false, space: false, cjk: false, math: false
+    }]
+    let ahead: Vec<u32> = [0x627, 'c', 'd']
+    put_ahead(mut pool, mut glyphs, mut ahead)
+    assert std.bytes.eq(pool, "xdc\u{627}b") && glyphs[0].from == 1 && glyphs[0].to == 6 && ahead.is_empty()
+}
+
+test "a hyphen at the end of a line goes only if it splits a word" {
+    assert joined_text(["algo-", "rithms"]) == "algorithms"
+    assert joined_text(["n-", "octanal"]) == "n-octanal"
+    assert joined_text(["6-methyl-", "5-hepten-2-one"]) == "6-methyl-5-hepten-2-one"
+    assert joined_text(["DNA-", "binding"]) == "DNA-binding"
+    assert joined_text(["non-", "Hodgkin"]) == "non-Hodgkin"
+    assert joined_text(["one -", "two"]) == "one - two"
+    assert joined_text([" one", "  ", "two "]) == "one two"
+}
+
+test "ligatures and typographic characters become plain ones" {
+    assert tidy("\u{FB01} eld \u{201C}a\u{201D}") == "field \"a\""
+    assert tidy("\u{0132} is") == "IJ is"
+    assert tidy("hello\u{F0A0} world") == "hello world"
+}
+
+test "list markers end before a space" {
+    assert marker("1. one") == "1.|one|true"
+    assert marker("(3.a) x") == "(3.a)|x|true"
+    assert marker("1.2.3 x") == "1.2.3|x|true"
+    assert marker("[12] Author") == "[12]|Author|true"
+    assert marker("iv. x") == "iv.|x|true"
+    assert marker("- item") == "-|item|false"
+    for s in ["1.x", "-", "word. x", "(a x", "2013 was", "[1", "1."] { assert marker(s) == "" }
+}
+
+test "a page with two columns is read column by column" {
+    // A heading over both columns, the right column, the left one, and a line of text below both.
+    let items = [item(0, 50.0, 50.0, 550.0, 70.0), item(1, 310.0, 100.0, 550.0, 200.0), item(2, 310.0, 210.0, 550.0, 300.0)
+        item(3, 50.0, 100.0, 290.0, 180.0), item(4, 50.0, 190.0, 290.0, 300.0), item(5, 50.0, 400.0, 550.0, 420.0)]
+    assert read_order(items, [], 600.0, 800.0) == [0, 3, 4, 1, 2, 5]
+}
+
+test "a caption goes to the nearer picture, but gives way to one without a choice" {
+    let one: Vec<Part> = [part(.Picture, 0.0, 100.0), part(.Caption, 130.0, 140.0), part(.Picture, 145.0, 200.0)]
+    pair_captions(mut one, [0, 1, 2])
+    assert one[0].captions.is_empty() && one[2].captions == [1] && one[1].taken
+    // Both captions are nearest to the second picture, and the last one can reach no other.
+    let two: Vec<Part> = [part(.Picture, 0.0, 100.0), part(.Caption, 130.0, 140.0), part(.Picture, 145.0, 200.0), part(.Caption, 201.0, 210.0)]
+    pair_captions(mut two, [0, 1, 2, 3])
+    assert two[0].captions == [1] && two[2].captions == [3]
+}
+
+test "a line belongs to the region that covers most of it, and text outside of all regions stays" {
+    // The second and the third line are printed over each other, as programs do it for a shadow.
+    let page = page_of([line("Title", 50.0, 50.0, 150.0, 66.0), line("Body", 50.0, 98.5, 300.0, 108.5)
+        line("Body", 50.0, 100.0, 300.0, 110.0), line("Lost", 50.0, 300.0, 100.0, 310.0)])
+    // Two regions share the body: the first has all of one line, only the second all of the other. Then the more
+    // certain one takes both. The footnote is not certain enough.
+    let layout = arrange(page, [found(.Title, 45.0, 70.0, 0.9), found(.Text, 95.0, 109.0, 0.6), found(.ListItem, 95.0, 112.0, 0.7), found(.Footnote, 290.0, 320.0, 0.4)])
+    let labels: Vec<docling.doc.Label> = []
+    for id in layout.top { labels.push(layout.clusters[id.to_u64()].label) }
+    assert labels == [.SectionHeader, .ListItem, .Text]
+    let body = layout.clusters[layout.top[1].to_u64()]
+    // Its box grows with the text it gets.
+    assert body.cells == [1, 2] && body.rect.t == 98.5 && body.rect.b == 110.0
+    assert layout.clusters[layout.top[2].to_u64()].cells == [3]
+}
+
+priv fn named(label: docling.doc.Label, l: f32, t: f32, r: f32, b: f32, score: f32) -> Region { Region { label, rect: Rect { l, t, r, b }, score } }
+
+/// The Markdown of a page, after all steps that follow the models.
+priv fn markdown(page: Page, layout: Layout) -> str fails { docling.Error } {
+    let draft = Draft.new()
+    let tables: Vec<Option<Filled>> = []
+    let images: Vec<Vec<u8>> = []
+    for _ in layout.top { tables.push(.None); images.push([]) }
+    draft.add_page(page, layout, tables, images)
+    draft.merge()
+    let doc = draft.build(docling.Info { filename: "a.pdf", dir: "" }, "application/pdf")
+    docling.markdown.write(doc, docling.markdown.Options {})?.into_str_lossy()
+}
+
+test "regions become parts as Docling makes them, on the page of acroform_sample.pdf" {
+    let page = page_of([line("Full name:", 72.0, 88.38, 128.02, 99.48), line("I agree to the terms", 95.0, 140.38, 199.05, 151.48)
+        line("Subscribe to newsletter", 95.0, 170.38, 219.72, 181.48), line("Monthly mail digest", 95.0, 200.38, 197.7, 211.48)
+        line("See example.org for details", 72.0, 220.38, 218.06, 231.48)])
+    // What Docling's layout model found, and what Docling made of it.
+    let layout = arrange(page, [named(.Text, 71.84, 137.7, 219.32, 228.98, 0.842), named(.Text, 72.21, 84.78, 127.91, 96.71, 0.828)
+        named(.SectionHeader, 72.21, 84.78, 127.91, 96.71, 0.486), named(.SectionHeader, 71.84, 137.7, 219.32, 228.98, 0.469)
+        named(.Text, 95.05, 137.79, 199.01, 149.41, 0.322), named(.Text, 94.32, 167.82, 219.69, 179.17, 0.315)])
+    assert layout.top.len() == 2
+    let first = layout.clusters[layout.top[0].to_u64()]
+    let second = layout.clusters[layout.top[1].to_u64()]
+    assert first.label == .Text && first.cells == [0]
+    assert second.label == .Text && second.cells == [1, 2, 3, 4] && second.rect.t == 140.38 && second.rect.r == 219.72
+    assert markdown(page, layout)? == "Full name:\n\nI agree to the terms Subscribe to newsletter Monthly mail digest See example.org for details"
+}
+
+test "OCR text inside a picture stays there, on a part of the page of picture_classification.pdf" {
+    let page = page_of([line("Figures Example", 133.77, 124.92, 252.36, 137.52), line("Lorem ipsum", 133.77, 149.78, 477.48, 158.49)
+        line("Figure 1: This is an example image.", 226.89, 529.24, 384.35, 537.95), line("Dolor sit amet", 133.77, 553.15, 477.48, 561.86)
+        line("1", 303.13, 695.83, 308.11, 704.54)])
+    // The last one touches text of the PDF.
+    merge_ocr(mut page, [line("100", 149.31, 305.32, 166.63, 313.31), line("woodlot", 328.48, 452.1, 365.44, 489.04), line("Lorem", 133.0, 150.0, 160.0, 158.0)])
+    assert page.lines.len() == 7
+    let layout = arrange(page, [named(.Text, 133.35, 148.94, 477.48, 290.2, 0.991), named(.Text, 133.41, 552.58, 477.71, 669.67, 0.99)
+        named(.Picture, 135.01, 304.76, 475.23, 509.48, 0.976), named(.SectionHeader, 133.33, 124.09, 252.34, 137.97, 0.957)
+        named(.Caption, 226.46, 528.49, 384.07, 537.97, 0.926), named(.PageFooter, 303.13, 695.11, 307.72, 704.16, 0.783)])
+    let labels: Vec<docling.doc.Label> = []
+    for id in layout.top { labels.push(layout.clusters[id.to_u64()].label) }
+    assert labels == [.SectionHeader, .Text, .Caption, .Text, .PageFooter, .Picture]
+    assert layout.clusters[layout.top[5].to_u64()].children.len() == 2
+    assert markdown(page, layout)? == "## Figures Example\n\nLorem ipsum\n\nFigure 1: This is an example image.\n\n<!-- image -->\n\nDolor sit amet"
+}
+
+priv fn heights_of(file: [u8], name: str) -> str {
+    match font_heights(file).get_cloned(name) ?? standard_heights(name) {
+        .Font(up, down) => "${(up * 1000.0).round().to_i64()} ${(down * 1000.0).round().to_i64()}",
+        .Shape => "shape",
+        .Unknown => "unknown",
+    }
+}
+
+test "the height of characters comes from the descriptor of their font" {
+    // Fonts of elsevier-00, multi_page, normal_4pages and newspaper-00.pdf. The heights are those of the lines that
+    // docling-parse reads there.
+    let file = std.text.join([
+        "1 0 obj <</Type/FontDescriptor/FontName/DZRLES+CharisSIL/Ascent 1196/Descent -439/CapHeight 671/FontBBox[ -692 -533 1623 1319\r]>> endobj"
+        "<< /FontName /AAAAAC+TimesNewRomanPS-BoldMT /Style <</Panose <0200>>> /FontBBox [-558 -328 2000 1055] /Ascent 891 /Descent -216 /CapHeight\n662 >>"
+        "<</CapHeight 0/Descent -250/Ascent 850/FontName/PGPGPK+KoPubDotumBold>>"
+        "<</FontName/Aktuell/Ascent 0/Descent 0/CapHeight 0/FontBBox[-189 -285 1086 939]>>"
+    ], " ")
+    let bytes = std.bytes.of_str(file)
+    assert heights_of(bytes, "DZRLES+CharisSIL") == "671 246"
+    assert heights_of(bytes, "TimesNewRomanPS-BoldMT") == "662 160"
+    assert heights_of(bytes, "KoPubDotumBold") == "850 250"
+    assert heights_of(bytes, "Aktuell") == "shape"
+    assert heights_of(bytes, "Helvetica") == "718 207" && heights_of(bytes, "Other") == "unknown"
+}
+
+test "descriptors in object streams count, and damaged ones do no harm" {
+    // Without numbers the box of the font counts.
+    let inside = "<</FontName/A/FontBBox[0 -200 900 800]>>"
+    let file = std.bytes.of_str("<</Type/ObjStm/Filter/FlateDecode>>stream\r\n")
+    // The two bytes of zlib, then a block that is not packed.
+    for b in [0x78u8, 0x01, 0x01, inside.len().to_u8(), 0, 255 - inside.len().to_u8(), 255] { file.push(b) }
+    for b in std.bytes.of_str(inside) { file.push(b) }
+    assert heights_of(file, "A") == "800 200"
+    for n in 0..file.len() { let _ = font_heights(file.view_range(0, n)) }
+    // A block of an unknown kind does not hide the next stream.
+    let broken = std.bytes.of_str("<</Type/ObjStm>>stream\n")
+    for b in [0x78u8, 0x01, 0xFF] { broken.push(b) }
+    for b in file { broken.push(b) }
+    assert heights_of(broken, "A") == "800 200"
+    for text in ["/FontName", "<</FontName", "<</FontName>>", "/FontName/A>>", ">>/FontName/A<<", "<</FontName/A/Ascent 7 0 R/FontBBox[1 2>>"] {
+        let _ = font_heights(std.bytes.of_str(text))
+    }
+}
+
+test "a box is the same after a way through the direction of its text" {
+    let r = Rect { l: 1.0, t: 2.0, r: 5.0, b: 9.0 }
+    for turn in 0u8..4 {
+        let same = extent(r, turn).rect(turn)
+        assert same.l == r.l && same.t == r.t && same.r == r.r && same.b == r.b
+    }
+    // Text that runs down the page starts at the top.
+    let down = extent(r, 3)
+    assert extent(r, 0).start == 1.0 && down.start == 2.0 && down.end == 9.0
+}
+
+test "an image is halved, also if a side is odd" {
+    let grey: Vec<u8> = []
+    for v in [10u8, 20, 100, 30, 40, 101, 7, 8, 90] { for _ in 0..3 { grey.push(v) } }
+    let half = Raster { width: 3, height: 3, page_width: 1.5, page_height: 1.5, rgb: grey }.halved()
+    // (10 + 20 + 30 + 40) / 4, then the sides, where the last pixel counts twice.
+    assert half.width == 2 && half.height == 2 && half.page_width == 1.5
+    // An A4 page: Docling has 596 pixels for its 595.32 points.
+    assert side(595.32, PAGE_SCALE) == 1192.0
+    assert half.rgb == [25, 25, 25, 101, 101, 101, 8, 8, 8, 90, 90, 90]
+}
+
+test "drawings that touch, also over others, get one box" {
+    let boxes: Vec<Rect> = [Rect { l: 0.0, t: 0.0, r: 10.0, b: 10.0 }, Rect { l: 50.0, t: 0.0, r: 60.0, b: 10.0 }
+        Rect { l: 20.0, t: 0.0, r: 30.0, b: 10.0 }, Rect { l: 10.0, t: 5.0, r: 20.0, b: 25.0 }]
+    let found = connected(boxes)
+    assert found.len() == 2 && found[0].l == 0.0 && found[0].r == 30.0 && found[0].b == 25.0 && found[1].l == 50.0
+}
+
+test "the simple mode finds headings, columns, paragraphs over a column break, lists and page numbers" {
+    let lines: Vec<TextCell> = [
+        line("A Title", 50.0, 150.0, 200.0, 170.0)
+        line("Left text starts here and", 50.0, 200.0, 280.0, 210.0)
+        line("ends in the mid-", 50.0, 212.0, 280.0, 222.0)
+        line("dle of a word.", 320.0, 200.0, 420.0, 210.0)
+        line("1. First item", 320.0, 230.0, 420.0, 240.0)
+        line("2. Second item", 320.0, 242.0, 420.0, 252.0)
+        line("7", 300.0, 780.0, 306.0, 790.0)
+    ]
+    let pages = [page_of(lines)]
+    let layouts = guess(pages)
+    assert markdown(pages[0], layouts[0])? == "## A Title\n\nLeft text starts here and ends in the middle of a word.\n\n1. First item\n2. Second item"
+}
+
+test "an answer of the reader that is cut short is refused" {
+    let page = page_of([line("Some text", 50.0, 150.0, 200.0, 170.0)])
+    page.links.push(Link { rect: Rect { l: 1.0, t: 2.0, r: 3.0, b: 4.0 }, uri: "https://example.com/" })
+    page.rules.push(Rect { l: 1.0, t: 2.0, r: 3.0, b: 2.0 })
+    let bytes = encode_page(page)
+    let same = decode_page(bytes) ?? page_of([])
+    assert same.lines[0].text == "Some text" && same.links[0].uri == "https://example.com/" && same.rules.len() == 1
+    for n in 0..bytes.len() { assert decode_page(bytes.view_range(0, n)).is_none() }
+    let longer = std.bytes.Bytes.from_vec(bytes.view_of().to_vec())
+    longer.push_byte(0)
+    assert decode_page(longer).is_none()
+}
+
+test "too many pages are an error that names the option for fewer" {
+    let o = Options { program: "", folder: "" }
+    assert count_pages(o, 10_000)? == 10_000
+    match try count_pages(o, 10_001) {
+        .Err(.TooLarge { what }) => { assert what == "10001 pages, more than 10000 at once. Choose some with --page-range, such as 1-10000" },
+        _ => { assert false },
+    }
+    o.first = 9_999
+    o.last = 10_003
+    assert count_pages(o, 200_000)? == 5
+    assert count_pages(o, 10_001)? == 3
+    assert (try count_pages(o, 9_998)) is .Err(.Unsupported { .. })
+}
+
+test "an answer of the reader with impossible positions is refused" {
+    for bad in [1e8f32, std.f32.INFINITY, -std.f32.INFINITY, std.f32.NAN] {
+        let page = page_of([line("a", 0.0, 0.0, 9.0, 9.0)])
+        assert decode_page(encode_page(page)).is_some()
+        page.bitmaps = [Rect { l: 0.0, t: 0.0, r: bad, b: 1.0 }]
+        assert decode_page(encode_page(page)).is_none()
+        page.bitmaps = []
+        page.styles[0].size = bad
+        assert decode_page(encode_page(page)).is_none()
+        page.styles[0].size = 9.0
+        page.width = bad
+        assert decode_page(encode_page(page)).is_none()
+    }
+    let page = page_of([])
+    page.height = 0.0
+    assert decode_page(encode_page(page)).is_none()
+    // Boxes that end before they start, and a line that runs in no direction.
+    for (l, t, size, turn, good) in [(9.0f32, 9.0f32, 9.0f32, 3u8, true), (9.1, 0.0, 9.0, 0, false), (0.0, 9.1, 9.0, 0, false), (0.0, 0.0, -1.0, 0, false), (0.0, 0.0, 9.0, 4, false)] {
+        let page = page_of([line("a", l, t, 9.0, 9.0)])
+        page.styles[0].size = size
+        page.styles[0].turn = turn
+        assert decode_page(encode_page(page)).is_some() == good
+    }
+}
+
+test "a line is a link if one target covers half of it, and there is an end to looking" {
+    provide { std.sys.Host } {
+        let box = Rect { l: 0.0, t: 0.0, r: 100.0, b: 10.0 }
+        // The parts of the box that links cover, from left to right.
+        for (parts, target) in [("55 a", "a"), ("45 a", ""), ("30 a|40 b|30 a", "a"), ("45 a|55 b", "b"), ("50 a|50 b", "a"), ("20 a|20 b|20 c|20 a", "")] {
+            let links: Vec<Link> = []
+            let at: f32 = 0.0
+            for p in std.text.split(parts, "|") {
+                let part: f32 = (std.text.parse_u64(p[..2])?).to_f32()
+                links.push(Link { rect: Rect { l: at, r: at + part, ..box }, uri: p[3..].clone() })
+                at += part
+            }
+            let left = MAX_LINK_CHECKS
+            assert link_over(links, targets_of(links), box, mut left) == target
+        }
+        // Every one of 500 parts can look at 10,000 links. Those after them get none, or a hostile page would take minutes.
+        let links: Vec<Link> = []
+        for i in 0..10_000 { links.push(Link { rect: if i == 9_999 { box } else { Rect { l: 200.0, t: 0.0, r: 300.0, b: 10.0 } }, uri: "https://example.com/$i" }) }
+        let targets = targets_of(links)
+        let left = MAX_LINK_CHECKS
+        for i in 0..502 { assert link_over(links, targets, box, mut left) == (if i < 500 { "https://example.com/9999" } else { "" }) }
+    }
+}
+
+test "an image with fewer pixels than the models want is one of a smaller page" {
+    // 245.04 by 341.52 points at twice the size are 490.08 by 683.04 pixels.
+    let whole = Raster { width: 490, height: 683, page_width: 245.04, page_height: 341.52, rgb: [] }
+    assert whole.fit(PAGE_SCALE) == (1.0, 1.0) && whole.page_height == 341.52
+    let half = Raster { width: 2000, height: 3000, page_width: 2000.0, page_height: 3000.0, rgb: [] }
+    assert half.fit(PAGE_SCALE) == (0.5, 0.5) && half.page_width == 1000.0 && half.page_height == 1500.0
+    // PDFium draws at least two pixels, and one for each point of a page that takes long: 1000 of 3000, and 2 of 3.
+    let flat = Raster { width: 1000, height: 2, page_width: 1000.0, page_height: 1.0, rgb: [] }
+    let share = flat.fit(READING_SCALE)
+    assert (flat.page_width * READING_SCALE - 1000.0).abs() < 0.01 && (flat.page_height * READING_SCALE - 2.0).abs() < 0.01
+    let place = Rect { l: 300.0, t: 0.0, r: 600.0, b: 1.0 }
+    let back = place.scaled(share).scaled_back(share)
+    assert (place.scaled(share).l - 100.0).abs() < 0.01 && (back.l - 300.0).abs() < 0.01 && (back.b - 1.0).abs() < 0.001
+}
+
+test "a line of spaces at the start of a paragraph does no harm in the simple mode" {
+    let layouts = guess([page_of([line("   ", 40.0, 300.0, 200.0, 310.0), line("Some text that goes on", 40.0, 312.0, 200.0, 322.0)])])
+    assert layouts[0].top.len() > 0
+}
+
+test "only in a form does other text end a list" {
+    // As in `readingorder_model.py` of Docling, which starts a new list group there and nowhere else.
+    for (label, lists) in [(docling.doc.Label.Form, 2u64), (.KeyValueRegion, 1)] {
+        let draft = Draft.new()
+        draft.sheets = [Sheet { no: 1, width: 100.0, height: 100.0 }]
+        draft.parts = [part(label, 0.0, 90.0), part(.ListItem, 0.0, 10.0), part(.Picture, 20.0, 30.0), part(.ListItem, 40.0, 50.0)]
+        draft.parts[0].inner = [1, 2, 3]
+        draft.order = [0]
+        let doc = draft.build(docling.Info { filename: "a.pdf", dir: "" }, "application/pdf")
+        assert docling.markdown.write(doc, docling.markdown.Options {})?.len() > 0
+        let count: u64 = 0
+        for n in doc.nodes { if n.label == .List { count += 1 } }
+        assert count == lists
+    }
+}

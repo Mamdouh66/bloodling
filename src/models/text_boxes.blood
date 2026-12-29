@@ -1,0 +1,294 @@
+/// From the picture of a page to its lines of text: the steps of RapidOCR 3.10.1 before and after its detection model.
+namespace docling.models
+
+/// A picture with colors of 8 bits.
+struct Picture {
+    width: u64
+    height: u64
+    rgb: Vec<u8>
+}
+
+/// Corners from the upper left one on, clockwise.
+@derive(Copy)
+struct Quad { corners: [Corner; 4] }
+
+/// The detection model takes sides that are multiples of this.
+priv const GRID: f64 = 32.0
+
+/// Pixels with a lower probability are no text, and neither are boxes with a lower mean.
+priv const TEXT_PIXEL: f32 = 0.3
+priv const TEXT_BOX: f64 = 0.5
+
+/// The model marks the middle of a line. This makes boxes larger.
+priv const GROWTH: f64 = 1.6
+
+/// More boxes than these are noise.
+priv const MAX_BOXES: u64 = 1000
+
+/// Boxes whose tops are closer than this are on the same line.
+priv const SAME_LINE: f32 = 10.0
+
+/// The most pixels for the detection model, which needs about 200 bytes for each one. RapidOCR has no limit. All pictures
+/// that are at most 8 times as long as wide stay below it, and so go through in one piece as they do there.
+const MAX_DETECTION: u64 = 4_400_000
+
+priv fn on_grid(width: u64, height: u64, ratio: f64) -> (u64, u64) { (on_line(width, ratio), on_line(height, ratio)) }
+
+priv fn on_line(side: u64, ratio: f64) -> u64 { (((side.to_f64() * ratio).floor() / GRID).round_ties_even() * GRID).to_u64() }
+
+/// The size of a picture with no side over 2000 pixels, and then with none below 30.
+priv fn shrunk(width: u64, height: u64) -> (u64, u64) {
+    let longer = std.num.max(width, height)
+    if longer > 2000 { on_grid(width, height, 2000.0 / longer.to_f64()) } else { (width, height) }
+}
+
+priv fn enlarged(width: u64, height: u64) -> (u64, u64) {
+    let shorter = std.num.min(width, height)
+    if shorter < 30 && shorter > 0 { on_grid(width, height, 30.0 / shorter.to_f64()) } else { (width, height) }
+}
+
+/// How many black lines to add at the top and at the bottom of a flat picture.
+fn padding(width: u64, height: u64) -> u64 {
+    if height > 30 && width <= height * 8 { return 0 }
+    let wanted = std.num.max(width / 8, 30) * 2
+    (if wanted > height { wanted - height } else { height - wanted }) / 2
+}
+
+/// The size of a picture that has at least 736 pixels at the shorter side.
+priv fn seen_size(width: u64, height: u64) -> (u64, u64) {
+    let shorter = std.num.min(width, height)
+    on_grid(width, height, if shorter < 736 { 736.0 / shorter.to_f64() } else { 1.0 })
+}
+
+/// How many pixels of a picture the detection model would see. It is 0 if a side would vanish on the way.
+fn detection_pixels(width: u64, height: u64) -> u64 {
+    let (w, h) = shrunk(width, height)
+    let (w, h) = enlarged(w, h)
+    if w == 0 || h == 0 { return 0 }
+    let (w, h) = seen_size(w, h + padding(w, h) * 2)
+    w * h
+}
+
+/// Bring a picture to sides between 30 and 2000 pixels.
+fn within_bounds(rgb: [u8], width: u64, height: u64) -> Picture {
+    let (w, h) = shrunk(width, height)
+    let p = Picture { width: w, height: h, rgb: resize_linear(rgb, width, height, w, h) }
+    let (w, h) = enlarged(w, h)
+    if w == p.width && h == p.height { p } else { Picture { width: w, height: h, rgb: resize_linear(p.rgb, p.width, p.height, w, h) } }
+}
+
+/// Add black pixels at the left and at the right, and at the top and at the bottom.
+fn padded(p: Picture, across: u64, down: u64) -> Picture {
+    let out = Picture { width: p.width + across * 2, height: p.height + down * 2, rgb: [] }
+    out.rgb = Vec.filled(out.width * out.height * 3, 0u8)
+    for y in 0..p.height {
+        let to = ((y + down) * out.width + across) * 3
+        out.rgb.copy_from_slice(to, p.rgb, y * p.width * 3, p.width * 3)
+    }
+    out
+}
+
+fn for_detection(p: Picture) -> Picture {
+    let (width, height) = seen_size(p.width, p.height)
+    Picture { width, height, rgb: resize_linear(p.rgb, p.width, p.height, width, height) }
+}
+
+/// The boxes of the lines in a picture of `to_width` by `to_height` pixels, from the probability of text for each pixel
+/// of a map. They come from top to bottom, and from left to right on the same line.
+fn find_boxes(map: [f32], width: u64, height: u64, to_width: u64, to_height: u64) -> Vec<Quad> {
+    // A pixel is black if it, or its neighbor at the left or above, belongs to a text.
+    let ink = Vec.with_capacity<u8>(map.len())
+    for y in 0..height {
+        for x in 0..width {
+            let at = y * width + x
+            let black = map[at] > TEXT_PIXEL || (x > 0 && map[at - 1] > TEXT_PIXEL) || (y > 0 && map[at - width] > TEXT_PIXEL) || (x > 0 && y > 0 && map[at - width - 1] > TEXT_PIXEL)
+            ink.push(if black { 1 } else { 0 })
+        }
+    }
+    let boxes: Vec<Quad> = []
+    let seen: u64 = 0
+    for outline in outlines(ink, width, height) {
+        if seen == MAX_BOXES { break }
+        seen += 1
+        let (inner, short) = smallest_rectangle(outline) ?? continue
+        if short < 3.0 { continue }
+        let core = upright(inner)
+        if mean_inside(map, width, height, core) < TEXT_BOX { continue }
+        let (outer, short) = smallest_rectangle(grow(core, margin(core))) ?? continue
+        if short < 5.0 { continue }
+        let c = upright(outer)
+        for i in 0..4 {
+            c[i] = Corner {
+                x: std.num.clamp((c[i].x / width.to_f32() * to_width.to_f32()).round_ties_even(), 0.0, to_width.to_f32())
+                y: std.num.clamp((c[i].y / height.to_f32() * to_height.to_f32()).round_ties_even(), 0.0, to_height.to_f32())
+            }
+        }
+        c = clockwise(c)
+        for i in 0..4 { c[i] = Corner { x: std.num.min(c[i].x, to_width.to_f32() - 1.0), y: std.num.min(c[i].y, to_height.to_f32() - 1.0) } }
+        if distance(c[0], c[1]).floor() <= 3.0 || distance(c[0], c[3]).floor() <= 3.0 { continue }
+        boxes.push(Quad { corners: c })
+    }
+    let tops = boxes.clone().map { b => b.corners[0] }
+    in_reading_order(tops).map { i => boxes[i] }
+}
+
+fn distance(a: Corner, b: Corner) -> f32 {
+    let (dx, dy) = (a.x - b.x, a.y - b.y)
+    (dx * dx + dy * dy).sqrt()
+}
+
+/// How far to move the sides of a box, from its area and the length of its outline.
+priv fn margin(c: [Corner; 4]) -> f64 {
+    let (area, length) = (0.0f64, 0.0f64)
+    for i in 0..4 {
+        let (a, b, before) = (c[i], c[(i + 1) % 4], c[(i + 3) % 4])
+        area += (a.x.to_f64() - c[0].x.to_f64()) * (before.y.to_f64() - b.y.to_f64())
+        let (dx, dy) = (b.x.to_f64() - a.x.to_f64(), b.y.to_f64() - a.y.to_f64())
+        length += (dx * dx + dy * dy).sqrt()
+    }
+    (area / 2.0).abs() * GROWTH / length
+}
+
+/// The order of two numbers. None of them is ever a NaN.
+fn compare(a: f64, b: f64) -> std.Ordering { if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+
+/// Order the corners of a rectangle: the two at the left first, and of those the upper one.
+priv fn upright(c: [Corner; 4]) -> [Corner; 4] {
+    let p: Vec<Corner> = c.to_vec()
+    p.sort_by { a, b => compare(a.x.to_f64(), b.x.to_f64()) }
+    if !(p[1].y > p[0].y) { p.swap(0, 1) }
+    if !(p[3].y > p[2].y) { p.swap(2, 3) }
+    [p[0], p[2], p[3], p[1]]
+}
+
+/// The same for whole pixels, where the second of two corners at the same height counts as the lower one.
+priv fn clockwise(c: [Corner; 4]) -> [Corner; 4] {
+    let p: Vec<Corner> = c.to_vec()
+    p.sort_by { a, b => compare(a.x.to_f64(), b.x.to_f64()) }
+    if p[1].y < p[0].y { p.swap(0, 1) }
+    if p[3].y < p[2].y { p.swap(2, 3) }
+    [p[0], p[2], p[3], p[1]]
+}
+
+/// The order of boxes from top to bottom, and from left to right on the same line, by their upper left corners.
+fn in_reading_order(corners: [Corner]) -> Vec<u64> {
+    let down: Vec<u64> = []
+    for i in 0..corners.len() { down.push(i) }
+    down.sort_by { i, j => compare(corners[i].y.to_f64(), corners[j].y.to_f64()) }
+    let out: Vec<u64> = []
+    let line: Vec<u64> = []
+    for k in 0..down.len() {
+        if k > 0 && corners[down[k]].y - corners[down[k - 1]].y >= SAME_LINE { end_line(corners, mut line, mut out) }
+        line.push(down[k])
+    }
+    end_line(corners, mut line, mut out)
+    out
+}
+
+priv fn end_line(corners: [Corner], mut line: Vec<u64>, mut out: Vec<u64>) {
+    line.sort_by { i, j => compare(corners[i].x.to_f64(), corners[j].x.to_f64()) }
+    out.append_copy(line)
+    line.clear()
+}
+
+/// The width and the height of a box in pixels.
+fn Quad.size(q: Quad) -> (u64, u64) {
+    let c = q.corners
+    (std.num.max(distance(c[0], c[1]), distance(c[2], c[3])).to_u64(), std.num.max(distance(c[0], c[3]), distance(c[1], c[2])).to_u64())
+}
+
+/// Whether text in a box of this size is taken for a line that runs up or down.
+fn is_tall(width: u64, height: u64) -> bool { height * 2 >= width * 3 }
+
+/// Cut a box out of a picture and turn it so that it lies flat. A box that is much higher than wide holds a line that
+/// goes up or down, and gets a quarter turn to the left.
+fn cut_out(p: Picture, box: Quad) -> Picture {
+    let c = box.corners
+    let (width, height) = box.size()
+    let straight = c[0].x == c[3].x && c[1].x == c[2].x && c[0].y == c[1].y && c[2].y == c[3].y
+    let rgb = if straight { window(p.rgb, p.width, c[0].x.to_u64(), c[0].y.to_u64(), width, height) } else { flatten(p, c, width, height) }
+    let flat = Picture { width, height, rgb }
+    if is_tall(width, height) { quarter_turn(flat) } else { flat }
+}
+
+/// A part of a picture whose lines have `row` pixels.
+fn window(rgb: [u8], row: u64, left: u64, top: u64, width: u64, height: u64) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(width * height * 3)
+    for y in top..top + height { out.push_bytes(rgb[(y * row + left) * 3..(y * row + left + width) * 3]) }
+    out
+}
+
+priv fn quarter_turn(p: Picture) -> Picture {
+    let rgb = Vec.with_capacity<u8>(p.rgb.len())
+    for i in 0..p.width {
+        for y in 0..p.height {
+            let at = (y * p.width + p.width - 1 - i) * 3
+            rgb.push_bytes(p.rgb.view_of()[at..at + 3])
+        }
+    }
+    Picture { width: p.height, height: p.width, rgb }
+}
+
+/// Turn a picture upside down.
+fn half_turn(p: Picture) -> Picture {
+    let rgb = Vec.with_capacity<u8>(p.rgb.len())
+    for i in 1..p.width * p.height + 1 {
+        let at = p.rgb.len() - i * 3
+        rgb.push_bytes(p.rgb.view_of()[at..at + 3])
+    }
+    Picture { width: p.width, height: p.height, rgb }
+}
+
+/// The weights of four pixels in a row for a place `t` between the second and the third.
+priv fn cubic(t: f32) -> [f32; 4] {
+    let a = -0.75f32
+    let rest = 1.0f32 - t
+    let first = a * (t * (rest * rest))
+    let fourth = a * (t * t * rest)
+    let second = t * t * ((a + 2.0) * t - (a + 3.0)) + 1.0
+    [first, second, 1.0 - first - second - fourth, fourth]
+}
+
+/// `warpPerspective` with `INTER_CUBIC` and `BORDER_REPLICATE` from a box to a flat picture, in OpenCV's code for 32-bit
+/// floats. On ARM processors with 16-bit floats it uses those, and some of its values differ from this by one.
+priv fn flatten(p: Picture, c: [Corner; 4], width: u64, height: u64) -> Vec<u8> {
+    // The map from the unit square to the box, then from the flat picture to the unit square.
+    let (x0, y0, x1, y1) = (c[0].x.to_f64(), c[0].y.to_f64(), c[1].x.to_f64(), c[1].y.to_f64())
+    let (x2, y2, x3, y3) = (c[2].x.to_f64(), c[2].y.to_f64(), c[3].x.to_f64(), c[3].y.to_f64())
+    let (sx, sy) = (x0 - x1 + x2 - x3, y0 - y1 + y2 - y3)
+    let over = (x1 - x2) * (y3 - y2) - (x3 - x2) * (y1 - y2)
+    // Four corners on one line have no map. Such a box is too thin to come here.
+    let g = if over == 0.0 { 0.0 } else { (sx * (y3 - y2) - (x3 - x2) * sy) / over }
+    let h = if over == 0.0 { 0.0 } else { ((x1 - x2) * sy - sx * (y1 - y2)) / over }
+    let (w, v) = (width.to_f64(), height.to_f64())
+    let m: [f32; 8] = [
+        ((x1 - x0 + g * x1) / w).to_f32(), ((x3 - x0 + h * x3) / v).to_f32(), x0.to_f32(),
+        ((y1 - y0 + g * y1) / w).to_f32(), ((y3 - y0 + h * y3) / v).to_f32(), y0.to_f32(),
+        (g / w).to_f32(), (h / v).to_f32(),
+    ]
+    let rgb = Vec.with_capacity<u8>(width * height * 3)
+    let (right, bottom) = (p.width.to_i64() - 1, p.height.to_i64() - 1)
+    for y in 0..height {
+        let (mx, my, mz) = (y.to_f32() * m[1] + m[2], y.to_f32() * m[4] + m[5], y.to_f32() * m[7] + 1.0)
+        for x in 0..width {
+            let one = 1.0 / (mz.to_f64() + m[6].to_f64() * x.to_f64())
+            let fx = ((mx.to_f64() + m[0].to_f64() * x.to_f64()) * one).to_f32()
+            let fy = ((my.to_f64() + m[3].to_f64() * x.to_f64()) * one).to_f32()
+            let across = cubic(fx - fx.floor())
+            let down = cubic(fy - fy.floor())
+            let (left, top) = (fx.floor().to_i64() - 1, fy.floor().to_i64() - 1)
+            let sums: [f32; 3] = [0.0, 0.0, 0.0]
+            for j in 0..4 {
+                let line = std.num.clamp(top + j.to_i64(), 0, bottom).to_u64() * p.width
+                let mixed: [f32; 3] = [0.0, 0.0, 0.0]
+                for i in 0..4 {
+                    let at = (line + std.num.clamp(left + i.to_i64(), 0, right).to_u64()) * 3
+                    for k in 0..3 { mixed[k] += p.rgb[at + k].to_f32() * across[i] }
+                }
+                for k in 0..3 { sums[k] += mixed[k] * down[j] }
+            }
+            for k in 0..3 { rgb.push(std.num.clamp(sums[k].round_ties_even(), 0.0, 255.0).to_u8()) }
+        }
+    }
+    rgb
+}

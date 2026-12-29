@@ -1,0 +1,190 @@
+/// The calculation of TableFormer, from `docling_ibm_models/tableformer/models/table04_rs`. The two variants differ only
+/// in their number of layers.
+///
+/// It has three parts. The first turns the picture into what the other two look at. The second gives the next tag of the
+/// structure, one at a time. The third gives the boxes of the cells.
+///
+/// Upstream calculates the keys and values of all earlier tags again for each tag. They never change, so here they stay
+/// in the cache instead.
+namespace docling.models
+
+const WIDTH: u64 = 512
+/// The first part makes 28 by 28 features from 448 by 448 pixels.
+const FEATURES: i64 = 784
+priv const HEADS: i64 = 8
+priv const HEAD: i64 = 64
+
+/// Names for the keys and values of each layer.
+const PICTURE_NAMES: [(std.ffi.CStr, std.ffi.CStr); 6] = [(c"pk0", c"pv0"), (c"pk1", c"pv1"), (c"pk2", c"pv2"), (c"pk3", c"pv3"), (c"pk4", c"pv4"), (c"pk5", c"pv5")]
+const TAG_NAMES: [(std.ffi.CStr, std.ffi.CStr); 6] = [(c"tk0", c"tv0"), (c"tk1", c"tv1"), (c"tk2", c"tv2"), (c"tk3", c"tv3"), (c"tk4", c"tv4"), (c"tk5", c"tv5")]
+const NEXT_NAMES: [(std.ffi.CStr, std.ffi.CStr); 6] = [(c"nk0", c"nv0"), (c"nk1", c"nv1"), (c"nk2", c"nv2"), (c"nk3", c"nv3"), (c"nk4", c"nv4"), (c"nk5", c"nv5")]
+
+priv fn text_of(name: std.ffi.CStr) -> str { name.to_str() ?? "" }
+
+/// A fully connected layer for the rows of `x`.
+priv fn Graph.linear(mut g: Graph, x: Value, name: str) -> Value fails { docling.Error } {
+    g.op("Gemm", [x, g.weight("$name.weight")?, g.weight("$name.bias")?], [.Int("transB", 1)])
+}
+
+priv fn Graph.conv(mut g: Graph, x: Value, conv: str, norm: str, size: i64, stride: i64) -> Value fails { docling.Error } {
+    let pad = size / 2
+    let y = g.op("Conv", [x, g.weight("$conv.weight")?], [.Ints("strides", [stride, stride]), .Ints("pads", [pad, pad, pad, pad])])
+    g.op("BatchNormalization", [y, g.weight("$norm.weight")?, g.weight("$norm.bias")?, g.weight("$norm.running_mean")?, g.weight("$norm.running_var")?], [])
+}
+
+/// Two residual blocks of a ResNet-18. The first can change the size.
+priv fn Graph.blocks(mut g: Graph, x: Value, name: str, stride: i64, resized: bool) -> Value fails { docling.Error } {
+    let x = x
+    for i in 0i64..2 {
+        let block = "$name.$i"
+        let first = i == 0 && resized
+        let y = g.conv(x, "$block.conv1", "$block.bn1", 3, if first { stride } else { 1 })?
+        let y = g.conv(g.op("Relu", [y], []), "$block.conv2", "$block.bn2", 3, 1)?
+        let short = if first { g.conv(x, "$block.downsample.0", "$block.downsample.1", 1, stride)? } else { x }
+        x = g.op("Relu", [g.op("Add", [y, short], [])], [])
+    }
+    x
+}
+
+/// Split rows into heads: rows by width becomes heads by rows by the width of a head.
+priv fn Graph.heads(mut g: Graph, x: Value) -> Value {
+    let split = g.op("Reshape", [x, g.longs([-1, HEADS, HEAD])], [])
+    g.op("Transpose", [split], [.Ints("perm", [1, 0, 2])])
+}
+
+/// Queries, keys or values: a third of the weights of an attention layer. They lie in this order.
+priv fn Graph.projection(mut g: Graph, x: Value, name: str, third: u64) -> Value fails { docling.Error } {
+    let weight = g.part("$name.in_proj_weight", [WIDTH, WIDTH], third * WIDTH)?
+    let bias = g.part("$name.in_proj_bias", [WIDTH], third * WIDTH)?
+    g.heads(g.op("Gemm", [x, weight, bias], [.Int("transB", 1)]))
+}
+
+priv fn Graph.attention(mut g: Graph, name: str, queries: Value, keys: Value, values: Value) -> Value fails { docling.Error } {
+    let turned = g.op("Transpose", [keys], [.Ints("perm", [0, 2, 1])])
+    // The root of the width of a head.
+    let scores = g.op("Div", [g.op("MatMul", [queries, turned], []), g.float(8.0)], [])
+    let mixed = g.op("MatMul", [g.op("Softmax", [scores], [.Int("axis", 2)]), values], [])
+    let rows = g.op("Reshape", [g.op("Transpose", [mixed], [.Ints("perm", [1, 0, 2])]), g.longs([-1, WIDTH.to_i64()])], [])
+    g.linear(rows, "$name.out_proj")?
+}
+
+/// Add the result of a layer to its input.
+priv fn Graph.join(mut g: Graph, x: Value, y: Value, norm: str) -> Value fails { docling.Error } {
+    let sum = g.op("Add", [x, y], [])
+    g.op("LayerNormalization", [sum, g.weight("$norm.weight")?, g.weight("$norm.bias")?], [.Int("axis", 1), .Float("epsilon", 0.00001)])
+}
+
+priv fn Graph.feed(mut g: Graph, x: Value, layer: str, norm: str) -> Value fails { docling.Error } {
+    let y = g.linear(g.op("Relu", [g.linear(x, "$layer.linear1")?], []), "$layer.linear2")?
+    g.join(x, y, "$layer.$norm")?
+}
+
+/// Pictures of features as rows, one for each place.
+priv fn Graph.rows(mut g: Graph, x: Value) -> Value {
+    g.op("Transpose", [g.op("Reshape", [x, g.longs([WIDTH.to_i64(), FEATURES])], [])], [.Ints("perm", [1, 0])])
+}
+
+/// The number of layers called `name`.
+fn Safetensors.layers(w: Safetensors, name: str) -> u64 {
+    let n: u64 = 0
+    while w.places.contains_str("$name.$n.linear1.weight") { n += 1 }
+    n
+}
+
+/// `picture`, 1 by 3 by 448 by 448, to what the decoder needs for each layer, and `places`, `seen` and `gate` for the boxes.
+fn picture_part(w: Safetensors) -> std.bytes.Bytes fails { docling.Error } {
+    let g = Graph.new(w)
+    let x = g.input("picture", FLOAT, [1, 3, 448, 448])
+    x = g.op("Relu", [g.conv(x, "_encoder._resnet.0", "_encoder._resnet.1", 7, 2)?], [])
+    x = g.op("MaxPool", [x], [.Ints("kernel_shape", [3, 3]), .Ints("strides", [2, 2]), .Ints("pads", [1, 1, 1, 1])])
+    x = g.blocks(x, "_encoder._resnet.4", 1, false)?
+    x = g.blocks(x, "_encoder._resnet.5", 2, true)?
+    x = g.blocks(x, "_encoder._resnet.6", 2, true)?
+
+    let seen = g.rows(g.blocks(x, "_tag_transformer._input_filter", 1, true)?)
+    for i in 0..w.layers("_tag_transformer._encoder.layers") {
+        let layer = "_tag_transformer._encoder.layers.$i"
+        let self_ = "$layer.self_attn"
+        let y = g.attention(self_, g.projection(seen, self_, 0)?, g.projection(seen, self_, 1)?, g.projection(seen, self_, 2)?)?
+        seen = g.feed(g.join(seen, y, "$layer.norm1")?, layer, "norm2")?
+    }
+    for i in 0..w.layers("_tag_transformer._decoder.layers") {
+        let cross = "_tag_transformer._decoder.layers.$i.multihead_attn"
+        let (keys, values) = PICTURE_NAMES[i]
+        g.output(text_of(keys), g.projection(seen, cross, 1)?, [HEADS, FEATURES, HEAD])
+        g.output(text_of(values), g.projection(seen, cross, 2)?, [HEADS, FEATURES, HEAD])
+    }
+
+    let places = g.rows(g.blocks(x, "_bbox_decoder._input_filter", 1, true)?)
+    let mean = g.op("ReduceMean", [places], [.Ints("axes", [0])])
+    let start = g.linear(mean, "_bbox_decoder._init_h")?
+    let gate = g.op("Sigmoid", [g.linear(start, "_bbox_decoder._f_beta")?], [])
+    let seen = g.op("Add", [g.linear(places, "_bbox_decoder._attention._encoder_att")?, g.linear(start, "_bbox_decoder._attention._language_att")?], [])
+    g.output("places", places, [FEATURES, WIDTH.to_i64()])
+    g.output("seen", seen, [FEATURES, WIDTH.to_i64()])
+    g.output("gate", g.op("Mul", [gate, start], []), [1, WIDTH.to_i64()])
+    (move g).finish()
+}
+
+/// `tag` at place `at` and the caches to `scores` for the next tag, `state` for the boxes, and longer caches.
+fn tag_part(w: Safetensors) -> std.bytes.Bytes fails { docling.Error } {
+    let g = Graph.new(w)
+    let tag = g.input("tag", LONG, [1])
+    let at = g.input("at", LONG, [1])
+    let names = w.places.get_view_str("_tag_transformer._embedding.weight") ?? fail .Malformed { what: "weights without tags" }
+    let tags = names.shape[0]
+    let word = g.op("Gather", [g.weight("_tag_transformer._embedding.weight")?, tag], [])
+    // Upstream keeps a middle dimension of 1.
+    let place = g.op("Gather", [g.part("_tag_transformer._positional_encoding.pe", [MAX_TAGS, WIDTH], 0)?, at], [])
+    let x = g.op("Add", [word, place], [])
+    for i in 0..w.layers("_tag_transformer._decoder.layers") {
+        let layer = "_tag_transformer._decoder.layers.$i"
+        let self_ = "$layer.self_attn"
+        let (keys, values) = TAG_NAMES[i]
+        let old_keys = g.input(text_of(keys), FLOAT, [HEADS, -1, HEAD])
+        let old_values = g.input(text_of(values), FLOAT, [HEADS, -1, HEAD])
+        let new_keys = g.op("Concat", [old_keys, g.projection(x, self_, 1)?], [.Int("axis", 1)])
+        let new_values = g.op("Concat", [old_values, g.projection(x, self_, 2)?], [.Int("axis", 1)])
+        let y = g.attention(self_, g.projection(x, self_, 0)?, new_keys, new_values)?
+        x = g.join(x, y, "$layer.norm1")?
+        let (keys, values) = NEXT_NAMES[i]
+        g.output(text_of(keys), new_keys, [HEADS, -1, HEAD])
+        g.output(text_of(values), new_values, [HEADS, -1, HEAD])
+
+        let cross = "$layer.multihead_attn"
+        let (keys, values) = PICTURE_NAMES[i]
+        let keys = g.input(text_of(keys), FLOAT, [HEADS, FEATURES, HEAD])
+        let values = g.input(text_of(values), FLOAT, [HEADS, FEATURES, HEAD])
+        let y = g.attention(cross, g.projection(x, cross, 0)?, keys, values)?
+        x = g.feed(g.join(x, y, "$layer.norm2")?, layer, "norm3")?
+    }
+    g.output("scores", g.linear(x, "_tag_transformer._fc")?, [1, tags.to_i64()])
+    g.output("state", x, [1, WIDTH.to_i64()])
+    (move g).finish()
+}
+
+/// The `states` of some cells to their `classes`, and `boxes` as center and size, in parts of the picture.
+fn box_part(w: Safetensors) -> std.bytes.Bytes fails { docling.Error } {
+    let g = Graph.new(w)
+    let width = WIDTH.to_i64()
+    let states = g.input("states", FLOAT, [-1, width])
+    let places = g.input("places", FLOAT, [FEATURES, width])
+    let seen = g.input("seen", FLOAT, [FEATURES, width])
+    let gate = g.input("gate", FLOAT, [1, width])
+    let asked = g.op("Reshape", [g.linear(states, "_bbox_decoder._attention._tag_decoder_att")?, g.longs([-1, 1, width])], [])
+    let both = g.op("Reshape", [g.op("Relu", [g.op("Add", [seen, asked], [])], []), g.longs([-1, width])], [])
+    let scores = g.op("Reshape", [g.linear(both, "_bbox_decoder._attention._full_att")?, g.longs([-1, FEATURES])], [])
+    let found = g.op("MatMul", [g.op("Softmax", [scores], [.Int("axis", 1)]), places], [])
+    let h = g.op("Mul", [found, gate], [])
+    g.output("classes", g.linear(h, "_bbox_decoder._class_embed")?, [-1, 3])
+    let x = h
+    for i in 0..3 {
+        if i > 0 { x = g.op("Relu", [x], []) }
+        x = g.linear(x, "_bbox_decoder._bbox_embed.layers.$i")?
+    }
+    g.output("boxes", g.op("Sigmoid", [x], []), [-1, 4])
+    (move g).finish()
+}
+
+/// Upstream gives up after this many tags, and has no more places for them.
+const MAX_TAGS: u64 = 1024

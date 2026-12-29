@@ -1,0 +1,173 @@
+/// Fax compression in TIFF files (ITU-T T.4 and T.6): most scanners write black and white pages this way.
+namespace docling.image
+
+/// The codes for runs of 0 to 63 pixels, then those for 64, 128 and so on up to 1728.
+priv const WHITE_CODES: str = "00110101 000111 0111 1000 1011 1100 1110 1111 10011 10100 00111 01000 001000 000011 110100 110101 101010 101011 0100111 0001100 0001000 0010111 0000011 0000100 0101000 0101011 0010011 0100100 0011000 00000010 00000011 00011010 00011011 00010010 00010011 00010100 00010101 00010110 00010111 00101000 00101001 00101010 00101011 00101100 00101101 00000100 00000101 00001010 00001011 01010010 01010011 01010100 01010101 00100100 00100101 01011000 01011001 01011010 01011011 01001010 01001011 00110010 00110011 00110100 11011 10010 010111 0110111 00110110 00110111 01100100 01100101 01101000 01100111 011001100 011001101 011010010 011010011 011010100 011010101 011010110 011010111 011011000 011011001 011011010 011011011 010011000 010011001 010011010 011000 010011011"
+priv const BLACK_CODES: str = "0000110111 010 11 10 011 0011 0010 00011 000101 000100 0000100 0000101 0000111 00000100 00000111 000011000 0000010111 0000011000 0000001000 00001100111 00001101000 00001101100 00000110111 00000101000 00000010111 00000011000 000011001010 000011001011 000011001100 000011001101 000001101000 000001101001 000001101010 000001101011 000011010010 000011010011 000011010100 000011010101 000011010110 000011010111 000001101100 000001101101 000011011010 000011011011 000001010100 000001010101 000001010110 000001010111 000001100100 000001100101 000001010010 000001010011 000000100100 000000110111 000000111000 000000100111 000000101000 000001011000 000001011001 000000101011 000000101100 000001011010 000001100110 000001100111 0000001111 000011001000 000011001001 000001011011 000000110011 000000110100 000000110101 0000001101100 0000001101101 0000001001010 0000001001011 0000001001100 0000001001101 0000001110010 0000001110011 0000001110100 0000001110101 0000001110110 0000001110111 0000001010010 0000001010011 0000001010100 0000001010101 0000001011010 0000001011011 0000001100100 0000001100101"
+/// Both colors share those from 1792 to 2560.
+priv const LONG_CODES: str = "00000001000 00000001100 00000001101 000000010010 000000010011 000000010100 000000010101 000000010110 000000010111 000000011100 000000011101 000000011110 000000011111"
+
+/// No code is longer.
+priv const CODE_BITS: u64 = 13
+
+/// How a strip is packed.
+@derive(Copy)
+priv enum Fax {
+    /// TIFF's own kind: lines start at a byte and have no codes between them.
+    Plain
+    /// Group 3. `mixed` lines say whether they build on the one above.
+    Three { mixed: bool }
+    /// Group 4: every line builds on the one above.
+    Four
+}
+
+/// For the next `CODE_BITS` bits the length of the code and the run it stands for. A length of 0 is no code.
+priv fn code_table(codes: str) -> Vec<(u8, u16)> {
+    let table: Vec<(u8, u16)> = Vec.filled(1 << CODE_BITS, (0u8, 0u16))
+    for (list, first) in [(codes.clone(), 0u64), (LONG_CODES.clone(), 91)] {
+        let at = first
+        for code in std.text.split(list, " ") {
+            let value: u64 = 0
+            for b in std.bytes.of_str(code) { value = value * 2 + (b - '0').to_u64() }
+            let free = CODE_BITS - code.len()
+            let run = if at < 64 { at } else { (at - 63) * 64 }
+            for k in 0..1u64 << free { table[(value << free) + k] = (code.len().to_u8(), run.to_u16()) }
+            at += 1
+        }
+    }
+    table
+}
+
+priv struct Bits { data: Vec<u8>, at: u64 }
+
+/// The next bits without taking them. Behind the end there are zeros.
+priv fn Bits.peek(b: Bits, count: u64) -> u64 {
+    let v: u64 = 0
+    for i in b.at / 8..b.at / 8 + 4 { v = (v << 8) | (if i < b.data.len() { b.data[i].to_u64() } else { 0 }) }
+    (v >> (32 - b.at % 8 - count)) & ((1 << count) - 1)
+}
+
+priv fn Bits.is_done(b: Bits) -> bool { b.at >= b.data.len() * 8 }
+
+/// Go behind the code for the end of a line: at least eleven zeros and a one.
+priv fn Bits.skip_end(mut b: Bits) {
+    if b.peek(11) != 0 { return }
+    while !b.is_done() && b.peek(1) == 0 { b.at += 1 }
+    b.at += 1
+}
+
+/// The length of a run: any number of codes for multiples of 64, and one for the rest.
+priv fn Bits.run(mut b: Bits, table: [(u8, u16)]) -> Option<u64> {
+    let total: u64 = 0
+    loop {
+        let (length, run) = table[b.peek(CODE_BITS)]
+        if length == 0 || b.is_done() { return .None }
+        b.at += length.to_u64()
+        total += run.to_u64()
+        if run < 64 { return .Some(total) }
+    }
+}
+
+/// Read a line that stands alone. `line` gets the places where its color changes, first from white to black. False if it
+/// is damaged.
+priv fn line_alone(mut b: Bits, width: u64, white: [(u8, u16)], black: [(u8, u16)], mut line: Vec<u64>) -> bool {
+    let at: u64 = 0
+    while at < width {
+        at += b.run(if line.len() % 2 == 0 { white } else { black }) ?? return false
+        if at > width { return false }
+        line.push(at)
+    }
+    true
+}
+
+/// A place where the color of a line changes. Behind the last one that is its end.
+priv fn change(line: [u64], i: u64, width: u64) -> u64 { if i < line.len() { line[i] } else { width } }
+
+/// The code for a change that is at most three pixels away from the one above: its length, and how far. A length of 0 is
+/// no such code.
+priv fn shift(b: Bits) -> (u64, i64) {
+    if b.peek(1) == 1 { return (1, 0) }
+    for (length, by) in [(3u64, 1i64), (6, 2), (7, 3)] {
+        let code = b.peek(length)
+        if code == 3 { return (length, by) }
+        if code == 2 { return (length, -by) }
+    }
+    (0, 0)
+}
+
+/// Read a line that is given by its differences from the one above.
+priv fn line_below(mut b: Bits, above: [u64], width: u64, white: [(u8, u16)], black: [(u8, u16)], mut line: Vec<u64>) -> bool {
+    let at: u64 = 0
+    let first = true
+    // The next change above that is behind `at` and to the other color.
+    let i: u64 = 0
+    while at < width {
+        let is_black = line.len() % 2
+        while i > 0 && above[i - 1] > at { i -= 1 }
+        while i < above.len() && (i % 2 != is_black || !(above[i] > at || (first && above[i] == 0))) { i += 1 }
+        let next = change(above, i, width)
+        let (length, move_by) = shift(b)
+        if length > 0 {
+            let to = next.to_i64() + move_by
+            if to < at.to_i64() || to > width.to_i64() { return false }
+            b.at += length
+            at = to.to_u64()
+            line.push(at)
+        } else if b.peek(3) == 1 {
+            b.at += 3
+            for k in 0..2u64 {
+                at += b.run(if (is_black + k) % 2 == 0 { white } else { black }) ?? return false
+                if at > width { return false }
+                line.push(at)
+            }
+        } else if b.peek(4) == 1 {
+            b.at += 4
+            at = change(above, i + 1, width)
+        } else { return false }
+        first = false
+    }
+    true
+}
+
+/// Set the bits from one place to another.
+priv fn blacken(mut out: Vec<u8>, from: u64, to: u64) {
+    let i = from
+    while i < to {
+        if i % 8 == 0 && i + 8 <= to { out[i / 8] = 255; i += 8; continue }
+        out[i / 8] |= 128 >> (i % 8).to_u8()
+        i += 1
+    }
+}
+
+/// Unpack lines of `width` pixels, eight in a byte, with a 1 for black. After damage the rest stays white. Only in group 3
+/// a line can be found again.
+priv fn unpack_fax(data: [u8], width: u64, rows: u64, kind: Fax, mut out: Vec<u8>) {
+    let white = code_table(WHITE_CODES)
+    let black = code_table(BLACK_CODES)
+    let b = Bits { data: data.to_vec(), at: 0 }
+    let above: Vec<u64> = []
+    let start = out.len()
+    let stride = (width + 7) / 8
+    for _ in 0..stride * rows { out.push(0) }
+    for y in 0..rows {
+        let builds = kind is .Four
+        match kind {
+            .Plain => { b.at = (b.at + 7) / 8 * 8 },
+            .Three { mixed } => {
+                b.skip_end()
+                if mixed { builds = b.peek(1) == 0; b.at += 1 }
+            },
+            .Four => {},
+        }
+        let line: Vec<u64> = []
+        let whole = if builds { line_below(mut b, above, width, white, black, mut line) } else { line_alone(mut b, width, white, black, mut line) }
+        if !whole {
+            if !(kind is .Three { .. }) { return }
+            while !b.is_done() && b.peek(11) != 0 { b.at += 1 }
+        }
+        for k in 0..(line.len() + 1) / 2 {
+            blacken(mut out, (start + y * stride) * 8 + line[2 * k], (start + y * stride) * 8 + change(line, 2 * k + 1, width))
+        }
+        above = line
+    }
+}

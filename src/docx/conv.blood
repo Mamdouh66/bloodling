@@ -74,7 +74,8 @@ struct Conv {
     /// A number for the current part, so that nodes of different parts are not mixed up.
     part_no: u32
     marked: Vec<Marked>
-    deferred: Vec<u32>
+    /// Empty texts to drop at the end, each with the list group that goes on after it.
+    deferred: Map<u32, u32>
     force_code: bool
     blank_code_lines: u64
     /// Images that are in the document already: part name, index in `Doc.images`, spacer.
@@ -156,7 +157,7 @@ pub fn convert(data: [u8], info: docling.Info) -> docling.doc.Doc fails { doclin
     let c = Conv {
         doc, zip, names, t, math_tags, features, styles, styles_dom, nums: numbering, main_rels: Rels.none(),
         lists: Lists.new(), level: 0, last_numid: NO, headings: [-1i64; 12], layer: .Body, layer_around: .None, hides: false,
-        done: [], part_no: 0, marked: [], deferred: [], force_code: false, blank_code_lines: 0, images: [], para: Para.new(),
+        done: [], part_no: 0, marked: [], deferred: Map.new(), force_code: false, blank_code_lines: 0, images: [], para: Para.new(),
     }
     c.main_rels = part.rels.clone()
     c.hides = c.uses_hidden_text(part.dom)?
@@ -178,11 +179,8 @@ pub fn convert(data: [u8], info: docling.Info) -> docling.doc.Doc fails { doclin
     }
     c.notes(part, "footnotes", c.t.footnote)?
     c.notes(part, "endnotes", c.t.endnote)?
-    if c.deferred.len() > 0 {
-        let gone = std.mem.take(mut c.deferred)
-        c.doc.remove_all(gone)
-    }
-    let Conv { doc, .. } = move c
+    let Conv { doc, deferred, .. } = move c
+    if deferred.len() > 0 { doc.remove_all(deferred.keys_view()) }
     doc
 }
 

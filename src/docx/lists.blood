@@ -204,23 +204,20 @@ priv fn Conv.can_reuse(c: Conv, numid: i64, parent: u32) -> bool {
 priv fn Conv.resumes(mut c: Conv, parent: u32) -> bool {
     let i = c.last_child(parent)
     let empty: Vec<u32> = []
-    while i != docling.doc.NONE {
-        let n = c.doc.nodes[i.to_u64()]
-        if n.kind == docling.doc.Kind.Text && docling.text.strip_start(c.doc.get(n.text)) == n.text.len.to_u64() {
-            empty.push(i)
-            i = n.prev
-            continue
+    while i != c.lists.group {
+        if i == docling.doc.NONE { return false }
+        // An earlier item has looked at the texts before this one.
+        if c.deferred.lookup(i) is .Some(group) {
+            if group != c.lists.group { return false }
+            break
         }
-        if i != c.lists.group { return false }
-        for e in empty { c.defer_removal(e) }
-        return true
+        let n = c.doc.nodes[i.to_u64()]
+        if n.kind != docling.doc.Kind.Text || docling.text.strip_start(c.doc.get(n.text)) != n.text.len.to_u64() { return false }
+        empty.push(i)
+        i = n.prev
     }
-    false
-}
-
-priv fn Conv.defer_removal(mut c: Conv, id: u32) {
-    for d in c.deferred { if d == id { return } }
-    c.deferred.push(id)
+    for e in empty { c.deferred.insert(e, c.lists.group) }
+    true
 }
 
 priv fn Conv.list_layer(c: Conv) -> docling.doc.Layer { c.layer_around ?? c.layer }

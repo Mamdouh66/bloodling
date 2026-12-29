@@ -1,0 +1,89 @@
+/// Drawn lines that divide a page into columns or bands. A port of `build_page_separators` in Docling's
+/// `reading_order_rb.py`.
+namespace docling.pdf
+
+/// Shares of the page width and height.
+priv const MIN_HORIZONTAL: f32 = 0.08
+priv const MIN_VERTICAL: f32 = 0.05
+/// The thickest filled box that counts as a line, in points.
+priv const MAX_THICKNESS: f32 = 3.5
+/// Pieces of a line can be this far apart.
+priv const JOINT: f32 = 1.0
+/// A page with more lines is a drawing.
+priv const MAX_LINES: u64 = 5000
+
+/// Horizontal lines have the same `t` and `b`, vertical ones the same `l` and `r`.
+fn separators(page: Page, parts: [Part]) -> Vec<Rect> {
+    let across: Vec<Rect> = []
+    let down: Vec<Rect> = []
+    for r in page.rules { sort_line(page, r, NEAR, mut across, mut down) }
+    for r in page.shapes { sort_line(page, r, MAX_THICKNESS, mut across, mut down) }
+    if across.len() + down.len() > MAX_LINES { return [] }
+    let found: Vec<Rect> = []
+    // Vertical lines are handled as horizontal ones with x and y swapped.
+    for line in joined(across) {
+        if line.width() >= page.width * MIN_HORIZONTAL && divides(line, parts, false) { found.push(line) }
+    }
+    for line in joined(down) {
+        if line.width() >= page.height * MIN_VERTICAL && divides(line, parts, true) { found.push(flip(line)) }
+    }
+    found
+}
+
+priv fn flip(r: Rect) -> Rect { Rect { l: r.t, t: r.l, r: r.b, b: r.r } }
+
+priv fn sort_line(page: Page, r: Rect, thickness: f32, mut across: Vec<Rect>, mut down: Vec<Rect>) {
+    let w = r.width()
+    let h = r.height()
+    if h <= thickness && w > h {
+        let y = (r.t + r.b) / 2.0
+        let line = Rect { l: std.f32.max(0.0, r.l), t: y, r: std.f32.min(page.width, r.r), b: y }
+        if line.l < line.r { across.push(line) }
+    } else if w <= thickness && h > w {
+        let x = (r.l + r.r) / 2.0
+        let line = Rect { l: std.f32.max(0.0, r.t), t: x, r: std.f32.min(page.height, r.b), b: x }
+        if line.l < line.r { down.push(line) }
+    }
+}
+
+/// Join pieces until nothing changes.
+priv fn joined(lines: [Rect]) -> Vec<Rect> {
+    let now = lines.to_vec()
+    while true {
+        now.sort_by { a, b => if a.t != b.t { compare(b.t, a.t) } else { compare(a.l, b.l) } }
+        let kept: Vec<Rect> = []
+        for r in now {
+            let done = false
+            for i in 0..kept.len() {
+                let k = kept[i]
+                if (k.t - r.t).abs() <= JOINT && r.l <= k.r + JOINT && k.l <= r.r + JOINT {
+                    let y = (k.t + r.t) / 2.0
+                    kept[i] = Rect { l: std.f32.min(k.l, r.l), t: y, r: std.f32.max(k.r, r.r), b: y }
+                    done = true
+                    break
+                }
+            }
+            if !done { kept.push(r) }
+        }
+        if kept.len() == now.len() { return kept }
+        now = kept
+    }
+    now
+}
+
+/// Whether a line has content on both sides and neither crosses any nor belongs to a graphic.
+priv fn divides(line: Rect, parts: [Part], flipped: bool) -> bool {
+    let above = false
+    let below = false
+    for p in parts {
+        let graphic = is_graphic(p.label)
+        if !graphic && p.text.is_empty() { continue }
+        let r = if flipped { flip(p.rect) } else { p.rect }
+        let faces = r.l < line.r && line.l < r.r
+        if faces && r.t + NEAR < line.t && line.t < r.b - NEAR { return false }
+        if graphic && r.l - NEAR <= line.l && line.r <= r.r + NEAR && r.t - NEAR <= line.t && line.t <= r.b + NEAR { return false }
+        if faces && r.b <= line.t { above = true }
+        if faces && r.t >= line.t { below = true }
+    }
+    above && below
+}

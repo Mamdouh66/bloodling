@@ -30,7 +30,8 @@ directory the CLI prefers the JSON model. The MiniLM model used by Docling
 is `sentence-transformers/all-MiniLM-L6-v2`. Its tokenizer files are
 sufficient. They are not distributed here.
 
-Byte-level GPT-2 BPE models are also supported as JSON. Use a complete
+Byte-level GPT-2 BPE models are also supported as JSON, among them GPT-2's
+own `tokenizer.json`. Use a complete
 256-byte alphabet, no normalizer and a ByteLevel pre-tokenizer with the GPT-2
 regex and no automatic prefix space. Both string and pair-array merge lists
 are accepted. Dropout, byte fallback, custom prefixes and suffixes, and

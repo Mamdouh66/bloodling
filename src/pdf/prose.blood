@@ -1,0 +1,189 @@
+/// Makes one text from the lines of a part, as Docling's `page_assemble_model.py` and `text_normalization.py` do it.
+namespace docling.pdf
+
+/// The first and the last word of a line, as Python's `\b\w+\b` finds them.
+fn end_words(s: [u8]) -> Option<([u8], [u8])> from { s } {
+    let first: (u64, u64) = (0, 0)
+    let last: (u64, u64) = (0, 0)
+    let start = s.len()
+    let i: u64 = 0
+    while i <= s.len() {
+        let inside = i < s.len() && docling.unicode.is_word(docling.text.char_at(s, i))
+        if inside && start == s.len() { start = i }
+        if !inside && start < s.len() {
+            last = (start, i)
+            if first.1 == 0 { first = last }
+            start = s.len()
+        }
+        if i == s.len() { break }
+        i += docling.text.char_len(s, i)
+    }
+    if last.1 == 0 { return .None }
+    .Some((s[first.0..first.1], s[last.0..last.1]))
+}
+
+/// The code point before `end`.
+fn char_before(s: [u8], end: u64) -> u32 {
+    let i = end - 1
+    while i > 0 && (s[i] & 0xC0) == 0x80 { i -= 1 }
+    docling.text.char_at(s, i)
+}
+
+priv fn lower(c: u32) -> u32 { if std.text.Char.check(c) is .Some(x) { std.text.lower_char(x) } else { c } }
+priv fn upper(c: u32) -> u32 { if std.text.Char.check(c) is .Some(x) { std.text.upper_char(x) } else { c } }
+fn is_lower(c: u32) -> bool { upper(c) != c }
+fn is_upper(c: u32) -> bool { lower(c) != c }
+
+/// Whether the hyphen at the end of `line` only splits a word. It does not after a single letter, after an abbreviation
+/// ("DNA-binding"), before a digit and before a name ("non-Hodgkin").
+priv fn splits_word(line: [u8], next: [u8]) -> bool {
+    let (_, last) = end_words(line) ?? return false
+    let (first, _) = end_words(next) ?? return false
+    if docling.text.count_chars(last) < 2 || std.bytes.find_byte_opt(last, '_').is_some() || std.bytes.find_byte_opt(first, '_').is_some() { return false }
+    let start = docling.text.char_at(first, 0)
+    if docling.unicode.is_decimal(start) { return false }
+    if is_upper(char_before(last, last.len())) && is_lower(start) { return false }
+    let small = true
+    let i: u64 = 0
+    while i < last.len() {
+        if is_upper(docling.text.char_at(last, i)) { small = false }
+        i += docling.text.char_len(last, i)
+    }
+    !(small && is_upper(start))
+}
+
+/// The lines that `ids` names, without space around them and without empty ones.
+priv fn stripped(lines: [TextCell], ids: [u32]) -> Vec<[u8]> from { lines } {
+    let kept: Vec<[u8]> = []
+    for id in ids {
+        let s = docling.text.strip(lines[id.to_u64()].text)
+        if s.len() > 0 { kept.push(s) }
+    }
+    kept
+}
+
+/// The text of a paragraph. Lines join with a space, or without the hyphen that splits a word between them.
+fn join_lines(lines: [TextCell], ids: [u32]) -> str {
+    let parts = stripped(lines, ids)
+    let out = std.bytes.Bytes.new()
+    for i in 0..parts.len() {
+        let s = parts[i]
+        if i + 1 == parts.len() { out.push_bytes(s); break }
+        if s[s.len() - 1] != '-' {
+            out.push_bytes(s)
+            out.push_byte(' ')
+            continue
+        }
+        let attached = s.len() > 1 && docling.unicode.is_alnum(char_before(s, s.len() - 1))
+        out.push_bytes(if attached && splits_word(s, parts[i + 1]) { s[..s.len() - 1] } else { s })
+        if !attached { out.push_byte(' ') }
+    }
+    tidy(out)
+}
+
+/// The text of a part inside a table or a picture.
+fn join_plain(lines: [TextCell], ids: [u32]) -> str {
+    let out = std.bytes.Bytes.new()
+    for s in stripped(lines, ids) {
+        if out.len() > 0 { out.push_byte(' ') }
+        out.push_bytes(s)
+    }
+    tidy(out)
+}
+
+/// Replace typographic characters and ligatures by plain ones.
+fn tidy(s: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        let c = docling.text.char_at(s, i)
+        let n = docling.text.char_len(s, i)
+        let plain = match c {
+            0x2044 => "/",
+            0x2018 | 0x2019 => "'",
+            0x201C | 0x201D => "\"",
+            0x2022 => "·",
+            0xFB00 => "ff",
+            0xFB01 => "fi",
+            0xFB02 => "fl",
+            0xFB03 => "ffi",
+            0xFB04 => "ffl",
+            0xFB05 | 0xFB06 => "st",
+            0x0132 => "IJ",
+            0x0133 => "ij",
+            _ => "",
+        }
+        // Some fonts have an invisible glyph with this code.
+        if plain.is_empty() && c != 0xF0A0 { out.push_bytes(s[i..i + n]) } else { out.push_str(plain) }
+        i += n
+        // Some files have a gap after a ligature in the middle of a word.
+        if c >= 0xFB00 && c <= 0xFB06 && i + 1 < s.len() && s[i] == ' ' && docling.unicode.is_word(docling.text.char_at(s, i + 1)) { i += 1 }
+    }
+    std.text.from_utf8_lossy(docling.text.strip(out))
+}
+
+/// Where the marker of a list item ends and its text starts, and whether the marker is a number. A port of Docling's
+/// `list_marker_processor.py`.
+fn list_marker(s: [u8]) -> Option<(u64, u64, bool)> {
+    if s.len() == 0 { return .None }
+    let n = docling.text.char_len(s, 0)
+    let bullet = is_bullet(docling.text.char_at(s, 0))
+    let end = if bullet { n } else { number_end(s) ?? return .None }
+    if end >= s.len() || !docling.text.is_space(docling.text.char_at(s, end)) { return .None }
+    let text = end + docling.text.char_len(s, end)
+    if text >= s.len() { return .None }
+    .Some((end, text, !bullet))
+}
+
+fn is_bullet(c: u32) -> bool {
+    match c {
+        '-' | '*' | '+' | 0xB7 | 0x2022 | 0x2023 | 0x2043 | 0x204C | 0x204D | 0x2219 | 0x25AA | 0x25AB | 0x25B6 | 0x25B8 | 0x25BA
+        | 0x25CB | 0x25CF | 0x25E6 | 0x2713 | 0x2714 | 0x2717 | 0x2718 | 0x27A2 | 0x27A4 => true,
+        // Bullets of the fonts Symbol and Wingdings.
+        0xF06E | 0xF076 | 0xF0A7 | 0xF0A8 | 0xF0B7 | 0xF0D8 | 0xF0E0 | 0xF0FC => true,
+        _ => false,
+    }
+}
+
+priv fn digits(s: [u8], from: u64) -> u64 {
+    let i = from
+    while i < s.len() && docling.unicode.is_decimal(docling.text.char_at(s, i)) { i += docling.text.char_len(s, i) }
+    i
+}
+
+/// The end of a marker like `1.`, `2)`, `(3)`, `[4]`, `1.2.3`, `9a.`, `iv.` or `b)`.
+priv fn number_end(s: [u8]) -> Option<u64> {
+    let open = s[0]
+    let from: u64 = if open == '(' || open == '[' { 1 } else { 0 }
+    let i = digits(s, from)
+    if i == from {
+        if from == 1 { return .None }
+        let k: u64 = 0
+        while k < s.len() && std.text.is_ascii_alpha(s[k]) { k += 1 }
+        if k == 0 || k == s.len() { return .None }
+        if s[k] == '.' && (k == 1 || only_of(s[..k], "ivxlcdm") || only_of(s[..k], "IVXLCDM")) { return .Some(k + 1) }
+        return if s[k] == ')' && k == 1 { .Some(2) } else { .None }
+    }
+    if i == s.len() { return .None }
+    if open == '[' { return if s[i] == ']' { .Some(i + 1) } else { .None } }
+    if from == 0 && s[i] == '.' {
+        // An outline number like `1.2.3`, with or without a point at its end.
+        let k = i
+        while k < s.len() && s[k] == '.' && digits(s, k + 1) > k + 1 { k = digits(s, k + 1) }
+        if k > i {
+            let after = if k < s.len() && s[k] == '.' { k + 1 } else { k }
+            if after < s.len() && docling.text.is_space(docling.text.char_at(s, after)) { return .Some(after) }
+        }
+    }
+    let letter = if s[i] == '.' { i + 1 } else { i }
+    if letter + 1 < s.len() && std.text.is_ascii_alpha(s[letter]) {
+        if s[letter + 1] == ')' || (from == 0 && s[letter + 1] == '.') { return .Some(letter + 2) }
+    }
+    if s[i] == ')' || (from == 0 && s[i] == '.') { return .Some(i + 1) }
+    .None
+}
+
+fn only_of(s: [u8], letters: [u8]) -> bool {
+    for c in s { if std.bytes.find_byte_opt(letters, c).is_none() { return false } }
+    true
+}

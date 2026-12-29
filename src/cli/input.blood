@@ -6,12 +6,7 @@ priv struct Omitted {
     images: u64 = 0
 }
 
-priv fn image_extension(ext: str) -> bool {
-    match ext {
-        "png" | "jpg" | "jpeg" | "tif" | "tiff" | "bmp" | "webp" | "gif" => true,
-        _ => false,
-    }
-}
+priv fn image_extension(ext: str) -> bool { docling.by_extension(ext) is .Image }
 
 priv fn summary(done: u64, failed: u64, left: Omitted) -> str {
     let total = done + failed
@@ -40,13 +35,16 @@ priv fn accepts(wanted: [Wanted], format: docling.Format, path: str, data: [u8])
 }
 
 /// The same for a file in a folder. The start of the file decides, because `.txt`, `.xml` and ZIP files can be several
-/// things. A file that cannot be read is judged by its name.
-priv fn may_accept(wanted: [Wanted], path: str) -> bool needs { std.sys.Fs } {
-    let named = docling.by_extension(docling.extension(path))
-    if named is .Unknown { return false }
-    if wanted.len() == 0 { return true }
-    let head = file_head(path) ?? return accepts(wanted, named, path, [])
-    accepts(wanted, docling.detect(path, head), path, head)
+/// things. A file that cannot be read is judged by its name. PDF files and images only count if `can_read` says so.
+priv fn may_accept(wanted: [Wanted], path: str, can_read: (docling.Format) -> bool) -> bool needs { std.sys.Fs } {
+    let format = docling.by_extension(docling.extension(path))
+    if format is .Unknown { return false }
+    let head = std.bytes.Bytes.new()
+    if wanted.len() > 0 && (try file_head(path)) is .Ok(bytes) {
+        head = bytes
+        format = docling.detect(path, head)
+    }
+    accepts(wanted, format, path, head) && (!(format is .Pdf | .Image) || can_read(format))
 }
 
 priv fn file_head(path: str) -> std.bytes.Bytes needs { std.sys.Fs } fails { std.sys.IoError } {
@@ -59,27 +57,34 @@ priv fn file_head(path: str) -> std.bytes.Bytes needs { std.sys.Fs } fails { std
     head
 }
 
-priv const PDF_ERROR: str = "bloodling cannot read PDFs, but Docling can."
-priv const IMAGE_ERROR: str = "bloodling cannot read images, but Docling can."
+priv const PDF_ERROR: str = "reading PDF files needs models and libraries. Run: bloodling models download"
+priv const PDF_NAME: str = "this is a PDF file. Give it the extension .pdf"
+priv const IMAGE_ERROR: str = "reading images needs models and libraries. Run: bloodling models download"
 priv const UNKNOWN_ERROR: str = "bloodling cannot read this type of file."
 
 /// Keep the descriptor open after checking the header. Only reserve space for a supported file.
-priv fn read_input(job: Job, mut data: std.bytes.Bytes) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+priv fn read_input(job: Job, files: PdfFiles, mut data: std.bytes.Bytes) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
     let ext = docling.extension(job.path)
-    if ext == "pdf" { return PDF_ERROR }
-    if image_extension(ext) { return IMAGE_ERROR }
+    if ext == "pdf" && !files.has_library { return PDF_ERROR }
+    if image_extension(ext) && !files.has_models { return IMAGE_ERROR }
     let fd = std.sys.Fs.open(job.path, .ReadNonBlock)?
     defer { let _ = try std.sys.Fs.close(move fd) }
     if !(std.sys.Fs.stat_fd(fd)?.kind is .File) { return "cannot read this file" }
     while data.len() < 5 {
         if std.sys.Fs.read_some_max(fd, mut data, 5 - data.len())? == 0 { break }
     }
-    if data.view_of().starts_with("%PDF-") { return PDF_ERROR }
-    if docling.by_extension(ext) is .Unknown {
+    let unknown = docling.by_extension(ext) is .Unknown
+    if data.view_of().starts_with("%PDF-") && ext != "pdf" {
+        if !unknown { return PDF_NAME }
+        if !files.has_library { return PDF_ERROR }
+    }
+    if unknown {
         while data.len() < 8192 {
             if std.sys.Fs.read_some_max(fd, mut data, 8192 - data.len())? == 0 { break }
         }
-        if docling.detect(job.path, data.view_of()) is .Unknown { return UNKNOWN_ERROR }
+        let format = docling.detect(job.path, data.view_of())
+        if format is .Unknown { return UNKNOWN_ERROR }
+        if format is .Image && !files.has_models { return IMAGE_ERROR }
     }
     if job.size <= MAX_INPUT && job.size > data.len() { data.reserve(job.size - data.len()) }
     while job.size <= MAX_INPUT && data.len() <= MAX_INPUT {

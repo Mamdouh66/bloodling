@@ -1,0 +1,272 @@
+/// Text in pictures of pages, as RapidOCR 3.10.1 reads it with the settings that Docling gives it: PaddleOCR's models find
+/// the lines, turn those that are upside down, and read them.
+namespace docling.models
+
+struct Reader {
+    script: Script
+    boxes: Session
+    direction: Session
+    text: Session
+    /// What the numbers from the last model mean, from 1 on.
+    letters: Vec<str>
+}
+
+/// Pixels of the page image for each point: 216 dpi.
+const READ_SCALE: f64 = 3.0
+
+/// Lines with a lower mean of the scores of their letters are no text.
+priv const READ_SCORE: f64 = 0.5
+
+/// A line is upside down only if the model is as sure as this.
+priv const TURN_SCORE: f32 = 0.9
+
+/// The height of a line for the last two models, and its width for the one that sees which way up it is.
+priv const LINE_HEIGHT: u64 = 48
+priv const DIRECTION_WIDTH: u64 = 192
+
+/// RapidOCR reads this many lines together, and all get the width of the longest one. That changes their scores a little.
+priv const TOGETHER: u64 = 6
+
+/// The lines that are read at the same time have at most this many pixels in a row, which takes 200 MB.
+priv const MAX_LINES_WIDTH: u64 = 24_000
+
+/// `sessions` are the ones of `Script.files`.
+fn load_reader(rt: Runtime, script: Script, sessions: [Session]) -> Reader needs { Native, std.Unsafe } fails { docling.Error } {
+    let text = sessions[2]
+    let r = Reader { script: script.clone(), boxes: sessions[0], direction: sessions[1], text, letters: [] }
+    let list = rt.detail(text, c"character")?
+    for letter in list.split("\n") { r.letters.push("$letter") }
+    if list.ends_with("\n") { r.letters.truncate(r.letters.len() - 1) }
+    r.letters.push(" ")
+    r
+}
+
+/// An area of a page: its upper left corner in points, and its pixels from the first ones to the ones after the last.
+struct Area { left: f32, top: f32, l: u64, t: u64, r: u64, b: u64 }
+
+/// The parts of some areas that are on the page, unless nothing is left of them.
+fn areas_on(page: docling.pdf.Raster, areas: [docling.pdf.Rect]) -> Vec<Area> fails { docling.Error } {
+    if (page.height.to_f64() - page.page_height.to_f64() * READ_SCALE).abs() > 2.0 { fail .Unsupported { what: "text in a page image of another size than 216 dpi" } }
+    let out: Vec<Area> = []
+    for a in areas {
+        let (left, top) = (std.num.max(a.l, 0.0), std.num.max(a.t, 0.0))
+        let (l, r) = pixels(left, a.r, page.width.to_u64()) ?? continue
+        let (t, b) = pixels(top, a.b, page.height.to_u64()) ?? continue
+        out.push(Area { left, top, l, t, r, b })
+    }
+    out
+}
+
+/// A line of text whose box is in pixels of an area.
+fn Area.cell(a: Area, l: f64, t: f64, r: f64, b: f64, text: str, score: f32, turn: u8) -> docling.pdf.TextCell {
+    docling.pdf.TextCell { rect: docling.pdf.Rect { l: in_points(a.left, l), t: in_points(a.top, t), r: in_points(a.left, r), b: in_points(a.top, b) }, text: text.clone(), confidence: score, ocr: true, turn }
+}
+
+/// The lines of text in some areas of a page, one area after the other.
+fn read_text(rt: Runtime, reader: Reader, page: docling.pdf.Raster, areas: [docling.pdf.Rect]) -> Vec<docling.pdf.TextCell> needs { Native, std.tasks.Tasks } fails { docling.Error } {
+    let width = page.width.to_u64()
+    let cells: Vec<docling.pdf.TextCell> = []
+    for a in areas_on(page, areas)? {
+        let across = a.r - a.l
+        // Lines that go from edge to edge lie together already, and a copy of a large page is large.
+        let copy = if across == width { [] } else { window(page.rgb, width, a.l, a.t, across, a.b - a.t) }
+        let part = if across == width { page.rgb.view_of()[a.t * width * 3..a.b * width * 3] } else { copy.view_of() }
+        for line in read_lines(rt, reader, part, across, a.b - a.t)? {
+            let b = line.box
+            cells.push(a.cell(b.l.to_f64(), b.t.to_f64(), b.r.to_f64(), b.b.to_f64(), line.text, line.score.to_f32(), line.turn))
+        }
+    }
+    cells
+}
+
+/// The first pixel of an area and the one after its last, in a page that has `size` of them in this direction.
+priv fn pixels(from: f32, to: f32, size: u64) -> Option<(u64, u64)> {
+    let (first, count) = (pixel(from, size), pixel(to - from, size))
+    if count == 0 || first == size { .None } else { .Some((first, std.num.min(first + count, size))) }
+}
+
+priv fn pixel(points: f32, limit: u64) -> u64 { std.num.clamp((points.to_f64() * READ_SCALE).round_ties_even(), 0.0, limit.to_f64()).to_u64() }
+
+priv fn in_points(from: f32, x: f64) -> f32 { (from.to_f64() + x / READ_SCALE).to_f32() }
+
+/// A line of text and its place in the picture.
+priv struct Line {
+    box: docling.pdf.Rect
+    text: str
+    score: f64
+    /// Its direction, see `docling.pdf.TextCell`.
+    turn: u8
+}
+
+priv fn read_lines(rt: Runtime, reader: Reader, rgb: [u8], width: u64, height: u64) -> Vec<Line> needs { Native, std.tasks.Tasks } fails { docling.Error } {
+    if is_whole(width, height) { return read_picture(rt, reader, rgb, width, height)? }
+    if std.num.min(width, height) < LEAST_WIDTH { return [] }
+    let parts = parts_of(rgb, width, height)
+    if parts.len() > MAX_PARTS { fail .TooLarge { what: "text recognition for a strip of $width by $height pixels" } }
+    let found: Vec<Line> = []
+    for (from, to) in parts {
+        let (part, left, top) = cut_part(rgb, width, height, from, to)
+        let (x, y) = if height > width { (0u64, from) } else { (from, 0u64) }
+        for line in read_picture(rt, reader, part.rgb, part.width, part.height)? {
+            let b = line.box
+            found.push(Line {
+                box: docling.pdf.Rect { l: moved(b.l, left, x, width), t: moved(b.t, top, y, height), r: moved(b.r, left, x, width), b: moved(b.b, top, y, height) }
+                text: line.text.clone(), score: line.score, turn: line.turn
+            })
+        }
+    }
+    let corners = found.clone().map { line => Corner { x: line.box.l, y: line.box.t } }
+    in_reading_order(corners).map { i => found[i].clone() }
+}
+
+/// From a place in a part, which has `added` pixels before its first one, to the place in the whole picture.
+priv fn moved(x: f32, added: u64, start: u64, size: u64) -> f32 { std.num.clamp(x - added.to_f32(), 0.0, size.to_f32()) + start.to_f32() }
+
+priv fn read_picture(rt: Runtime, reader: Reader, rgb: [u8], width: u64, height: u64) -> Vec<Line> needs { Native, std.tasks.Tasks } fails { docling.Error } {
+    let inner = within_bounds(rgb, width, height)
+    let (width, height) = (width.to_f64(), height.to_f64())
+    let (across, down) = ((width / inner.width.to_f64()).to_f32(), (height / inner.height.to_f64()).to_f32())
+    let lines = padding(inner.width, inner.height)
+    let picture = if lines > 0 { padded(inner, 0, lines) } else { move inner }
+    let seen = for_detection(picture)
+    let out = show(rt, reader.boxes, reader.script.line_model().out, colors(seen), seen.width, seen.height)?
+    defer rt.free(out)
+    let (_, map) = rt.read_floats(out)?
+    if map.len() != seen.width * seen.height { fail broken("the model for boxes gave a map of another size") }
+
+    let boxes = find_boxes(map, seen.width, seen.height, picture.width, picture.height)
+    let crops: Vec<Picture> = []
+    for b in boxes { crops.push(cut_out(picture, b)) }
+    let over = turn_lines(rt, reader, mut crops)?
+    let texts = read_crops(rt, reader, crops)?
+    let found: Vec<Line> = []
+    for i in 0..boxes.len() {
+        let (text, score) = texts[i]
+        if docling.text.is_blank(text) || score < READ_SCORE { continue }
+        // Docling takes two opposite corners, even if the line is at an angle.
+        let ends: Vec<Corner> = [boxes[i].corners[0], boxes[i].corners[2]]
+        let c = ends.map { c => Corner {
+            x: std.num.clamp(c.x * across, 0.0, width.to_f32())
+            y: std.num.clamp((c.y - lines.to_f32()) * down, 0.0, height.to_f32())
+        } }
+        found.push(Line {
+            box: docling.pdf.Rect { l: std.num.min(c[0].x, c[1].x), t: std.num.min(c[0].y, c[1].y), r: std.num.max(c[0].x, c[1].x), b: std.num.max(c[0].y, c[1].y) }
+            text: if reader.script.name == "arabic" { reading_order(text) } else { text.clone() }, score
+            turn: direction(boxes[i].size(), over[i])
+        })
+    }
+    found
+}
+
+/// What a model makes of the colors of one picture. `result` is the name of that tensor.
+priv fn show(rt: Runtime, model: Session, result: str, colors: [f32], width: u64, height: u64) -> Tensor needs { Native } fails { docling.Error } {
+    let picture = rt.floats([1, 3, height.to_i64(), width.to_i64()], colors)?
+    defer rt.free(picture)
+    provide { std.mem.Arena } { rt.run(model, [(c"x", picture)], [std.ffi.CStr.from_str(result) ?? fail broken("a name has a zero byte")])?[0] }
+}
+
+/// The colors of a picture from -1 to 1: first all red values, then green, then blue. The models were made for the other
+/// order, but this is what Docling shows them.
+priv fn colors(p: Picture) -> Vec<f32> {
+    let out = Vec.with_capacity<f32>(p.rgb.len())
+    for c in 0..3 { for i in 0..p.width * p.height { out.push((p.rgb[i * 3 + c].to_f32() * (1.0f32 / 255.0f32) - 0.5) / 0.5) } }
+    out
+}
+
+/// The width of each crop in the input of the model, with the empty end that it has in RapidOCR.
+priv fn widths(crops: [Picture]) -> Vec<u64> {
+    let order: Vec<u64> = []
+    for i in 0..crops.len() { order.push(i) }
+    order.sort_by { i, j => compare(crops[i].shape(), crops[j].shape()) }
+    let out: Vec<u64> = Vec.filled(crops.len(), 0u64)
+    for at in 0..order.len() {
+        let last = std.num.min(at / TOGETHER * TOGETHER + TOGETHER, order.len()) - 1
+        out[order[at]] = std.num.max((LINE_HEIGHT.to_f64() * crops[order[last]].shape()).to_u64(), 320)
+    }
+    out
+}
+
+priv fn Picture.shape(p: Picture) -> f64 { p.width.to_f64() / p.height.to_f64() }
+
+/// A line as the input of a model, with nothing after its end.
+priv fn line_input(p: Picture, width: u64) -> Vec<f32> {
+    let used = std.num.min((LINE_HEIGHT.to_f64() * p.shape()).ceil().to_u64(), width)
+    let small = resize_linear(p.rgb, p.width, p.height, used, LINE_HEIGHT)
+    let input: Vec<f32> = Vec.filled(3 * LINE_HEIGHT * width, 0.0f32)
+    for c in 0..3 {
+        for y in 0..LINE_HEIGHT {
+            let to = (c * LINE_HEIGHT + y) * width
+            for x in 0..used { input[to + x] = (small[(y * used + x) * 3 + c].to_f32() / 255.0 - 0.5) / 0.5 }
+        }
+    }
+    input
+}
+
+/// The direction of a line in the picture. A tall crop was turned to the left before the model saw it.
+fn direction(size: (u64, u64), over: bool) -> u8 { if is_tall(size.0, size.1) { if over { 1 } else { 3 } } else if over { 2 } else { 0 } }
+
+/// Turn the lines that are upside down, and tell which ones were.
+priv fn turn_lines(rt: Runtime, reader: Reader, mut crops: Vec<Picture>) -> Vec<bool> needs { Native, std.tasks.Tasks } fails { docling.Error } {
+    let (all, model) = (crops.view_of(), reader.direction)
+    let turned = std.tasks.for_n_bounded(all.len(), std.tasks.Tasks.width(), |i| try is_turned(rt, model, all[i]))
+    let over: Vec<bool> = []
+    for i in 0..turned.len() {
+        over.push((turned[i].clone())?)
+        if over[i] { crops[i] = half_turn(crops[i]) }
+    }
+    over
+}
+
+priv fn is_turned(rt: Runtime, model: Session, p: Picture) -> bool needs { Native } fails { docling.Error } {
+    // The middle of a long line is enough.
+    let keep = std.num.min(p.height * DIRECTION_WIDTH / LINE_HEIGHT, p.width)
+    let middle = Picture { width: keep, height: p.height, rgb: window(p.rgb, p.width, (p.width - keep) / 2, 0, keep, p.height) }
+    let out = show(rt, model, DIRECTION.out, line_input(middle, DIRECTION_WIDTH), DIRECTION_WIDTH, LINE_HEIGHT)?
+    defer rt.free(out)
+    let (_, scores) = rt.read_floats(out)?
+    if scores.len() != 2 { fail broken("the model for directions gave other scores") }
+    scores[1] > scores[0] && scores[1] > TURN_SCORE
+}
+
+/// The text of each line and how sure the model is of it. Each line goes through the model alone and on one thread: that
+/// gives the same numbers as six lines on several threads, in less time.
+priv fn read_crops(rt: Runtime, reader: Reader, crops: [Picture]) -> Vec<(str, f64)> needs { Native, std.tasks.Tasks } fails { docling.Error } {
+    let width_of = widths(crops)
+    let order: Vec<u64> = []
+    for i in 0..crops.len() { order.push(i) }
+    // Long lines first, so that no thread is left alone with one at the end.
+    order.sort_by { i, j => compare(width_of[j].to_f64(), width_of[i].to_f64()) }
+    let widest = if order.is_empty() { 1 } else { width_of[order[0]] }
+    let threads = std.num.clamp(MAX_LINES_WIDTH / widest, 1, std.tasks.Tasks.width())
+    let read = std.tasks.for_n_bounded(order.len(), threads, |k| try read_crop(rt, reader, crops[order[k]], width_of[order[k]]))
+    let texts: Vec<(str, f64)> = Vec.filled(crops.len(), ("", 0.0f64))
+    for k in 0..order.len() { texts[order[k]] = (read[k].clone())? }
+    texts
+}
+
+priv fn read_crop(rt: Runtime, reader: Reader, p: Picture, width: u64) -> (str, f64) needs { Native } fails { docling.Error } {
+    let out = show(rt, reader.text, reader.script.model.out, line_input(p, width), width, LINE_HEIGHT)?
+    defer rt.free(out)
+    let (shape, letters) = rt.read_largest(out)?
+    if shape.len() != 3 || shape[0] != 1 || shape[2].to_u64() != reader.letters.len() + 1 { fail broken("the model for text gave other scores") }
+    spell(reader.letters, letters)
+}
+
+/// The model says for each place in a line which letter it sees there. 0 is none, and the same letter at the next place
+/// is still the same one.
+priv fn spell(letters: [str], places: [(u64, f32)]) -> (str, f64) {
+    let text = std.bytes.Bytes.new()
+    let (sum, count) = (0.0f64, 0u64)
+    let before: u64 = 0
+    for (letter, score) in places {
+        if letter != 0 && letter != before {
+            text.push_str(letters[letter - 1])
+            sum += five_places(score.to_f64())
+            count += 1
+        }
+        before = letter
+    }
+    (text.to_str() ?? "", if count == 0 { 0.0 } else { five_places(sum / count.to_f64()) })
+}
+
+priv fn five_places(x: f64) -> f64 { (x * 100_000.0).round_ties_even() / 100_000.0 }
