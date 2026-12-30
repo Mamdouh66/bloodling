@@ -16,8 +16,8 @@ priv struct Outcome {
     printed: Vec<std.bytes.Bytes> = []
     /// What is missing in the outputs, or empty.
     warning: str = ""
-    /// Whether it was a PDF file and the fast mode read it only because there are no models.
-    fallback: bool = false
+    /// What to know about the way it was read, or empty. It is printed once for all files.
+    note: str = ""
 }
 
 pub fn main() -> u8 {
@@ -205,7 +205,7 @@ priv fn run(a: Args, args: [str], given: [Job], renderer: str) -> u8 needs { Sys
         if code != 0 { return code }
     }
     let done: u64 = 0
-    let fallback = false
+    let note = ""
     for k in order {
         let path = jobs[k].path
         if outcomes[k].error.len() > 0 {
@@ -215,12 +215,12 @@ priv fn run(a: Args, args: [str], given: [Job], renderer: str) -> u8 needs { Sys
         }
         done += 1
         if !outcomes[k].warning.is_empty() { say("warning: $path: ${for_folder(a, outcomes[k].warning)}") }
-        fallback = fallback || outcomes[k].fallback
+        if note.is_empty() { note = outcomes[k].note.clone() }
         for out in outcomes[k].printed {
             match try std.sys.Stdio.write_out(out.view_of()) { .Ok(_) => {}, .Err(_) => return 1 }
         }
     }
-    if fallback && !a.quiet { say(for_folder(a, FALLBACK_NOTE)) }
+    if !note.is_empty() && !a.quiet { say("note: ${for_folder(a, note)}") }
     if !a.quiet && !to_stdout && !(done == 0 && failed == 1 && left.total == 0) {
         say(summary(done, failed, left))
     }

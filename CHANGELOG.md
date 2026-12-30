@@ -1,5 +1,27 @@
 # Changelog
 
+## 0.1.0-beta.5
+
+- `bloodling models download --fast` gets only PDFium, 4 MB instead of 420. `--fast` needs nothing else to read PDF files.
+- The full mode reads the text in the figures of articles only for `--to json` and `--to chunks`, because no other output has
+  it. Labels at the edge of a figure no longer interrupt a paragraph.
+- Several PDFium processes can read the pages of one file, up to `--threads` for all files together. This helps files with
+  large pictures and long files with `--fast`.
+- Paragraphs that go on after a figure stay whole if the journal prints a link at the figure. The link used to end up in the
+  middle of the sentence.
+- Notes of a publisher to the author that are invisible in an article are left out. In Docling they are in the middle of the
+  text. The invisible text of a scan stays. See [docs/pdf.md](docs/pdf.md#invisible-text).
+- On a Mac the layout model runs on the graphics processor, as in Docling. The 20 PDF files of Docling's tests take 7.0 seconds
+  on an M4 Pro. They took beta.4 19.3 seconds, and Docling takes 27.8. **If you had beta.4, run `bloodling models download`
+  again**: it compiles the model for that, which takes a few seconds and 330 MB more on the disk. Until then Bloodling uses
+  the processor as before, and a note says so. `--device cpu` leaves it out, there and in a conversion. The output is the
+  same except for the last digits of positions in the JSON. See
+  [docs/models.md](docs/models.md#the-graphics-processor-of-a-mac).
+- We checked PDF files with articles of ten other journals and in five other languages. There the text is as good as Docling's,
+  the levels of headings in English articles are much better, and tables a little worse. beta.4 gets the same scores on these
+  articles, so its better text in the earlier check came from the choice of articles. See
+  [the report](tests/compat/pdf/fresh.md#what-came-out).
+
 ## 0.1.0-beta.4
 
 - Scans and pages with columns are read in the right order more often. Docling's rules, which beta.3 followed, change the

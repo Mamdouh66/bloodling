@@ -40,6 +40,8 @@ fn detect_regions(rt: Runtime, model: Session, page: docling.pdf.Raster) -> Vec<
     let (_, boxes) = rt.read_floats(out[1])?
     let (_, scores) = rt.read_floats(out[2])?
     if labels.len() != scores.len() || boxes.len() != scores.len() * 4 { fail broken("the layout model gave tensors of other sizes") }
+    // A graphics processor that fails can say so in this way.
+    if scores.any({ s => s.is_nan() }) { fail broken("the layout model gave scores that are not numbers") }
     let regions: Vec<docling.pdf.Region> = []
     for i in 0..scores.len() {
         if !(scores[i] > LAYOUT_SCORE) || labels[i] < 0 || labels[i] >= LAYOUT_LABELS.len().to_i64() { continue }

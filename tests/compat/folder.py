@@ -154,7 +154,7 @@ def check(exe, folder, out, good, bad, expected, *flags, readonly=False):
 
 def check_unsupported(exe, root):
     for name, message in [
-        ("scan.PDF", "reading PDF files needs models and libraries. Run: bloodling models download"),
+        ("scan.PDF", "reading PDF files needs models and libraries. Run: bloodling models download. To read them without models, run: bloodling models download --fast"),
         ("scan.md", "this is a PDF file. Give it the extension .pdf"),
         ("scan.JPEG", "reading images needs models and libraries. Run: bloodling models download"),
         ("other.bin", "bloodling cannot read this type of file."),

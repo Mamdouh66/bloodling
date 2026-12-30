@@ -1,4 +1,4 @@
-/// The reader process: `bloodling --bloodling-pdf-reader LIBRARY FOLDER PARENT`, one for each PDF file or image.
+/// The reader process: `bloodling --bloodling-pdf-reader LIBRARY FOLDER PARENT`, one or more for each PDF file or image.
 ///
 /// PDFium is C++ and reads hostile files, so it runs apart from the converter. If it crashes, hangs or takes too much
 /// memory, only this file fails, and the models that the converter has loaded stay. The reader opens no files besides the
@@ -9,10 +9,6 @@ pub const READER: str = "--bloodling-pdf-reader"
 
 /// Memory the reader may use, besides the file itself.
 priv const MAX_MEMORY: u64 = 2_147_483_648
-
-/// The bytes of images that stay for a second question. All pages that are in work together need less, and a large page is
-/// alone.
-priv const KEPT: u64 = 67_108_864
 
 priv fn answer(status: u32, body: [u8]) -> bool needs { std.sys.Stdio } {
     let head = std.bytes.Bytes.new()
@@ -57,7 +53,7 @@ priv fn talk(library: std.Result<str, docling.Error>, document: [u8], password: 
         .Ok(path) => path,
         .Err(e) => return refuse(e),
     }
-    let c = open_library(path) ?? return answer(REFUSED, "PDF files, because PDFium does not load. Run: bloodling models download")
+    let c = open_library(path) ?? return answer(REFUSED, "PDF files, because PDFium does not load. Run: bloodling models download --fast")
     let file = provide { std.mem.Arena } {
         let secret = std.ffi.CStr.from_bytes(password) ?? return answer(BAD_PASSWORD, [])
         Native.load(c.load_document, document, document.len(), secret)
@@ -70,30 +66,21 @@ priv fn talk(library: std.Result<str, docling.Error>, document: [u8], password: 
     count.push_u32_le(std.num.max(Native.int(c.page_count, file), 0).to_u32())
     if !answer(OK, count) { return false }
     let heights = font_heights(document)
-    // The pages to draw at one pixel for each point. Twice the size takes PDFium three times as long.
-    let slow: Vec<u32> = []
-    // The last images of such pages, which are good enough for all questions.
-    let kept: Vec<(u32, Raster)> = []
     let ask = std.bytes.Bytes.new()
     while fill(mut ask, 12) {
         let no = std.bytes.load_u32_le(ask, 4)
         let scale = f32.from_bits(std.bytes.load_u32_le(ask, 8))
         let body: Option<std.bytes.Bytes> = match std.bytes.load_u32_le(ask, 0) {
-            ASK_PAGE => read_page(c, file, no, heights, mut slow).map { move p => encode_page(p) },
-            ASK_LAYOUT_IMAGE => {
-                let image = read_layout_image(c, file, no, slow.contains(no))
-                let bytes = if image is .Some(r) { .Some(encode_raster(r)) } else { .None }
-                if slow.contains(no) && image is .Some(r) { keep_image(mut kept, no, move r) }
-                bytes
-            },
+            ASK_PAGE => read_page(c, file, no, heights).map { move p => encode_page(p) },
+            ASK_LAYOUT_IMAGE => read_layout_image(c, file, no, false).map { move r => encode_raster(r) },
+            ASK_QUICK_IMAGE => read_layout_image(c, file, no, true).map { move r => encode_raster(r) },
             ASK_PART => {
                 let place = std.bytes.Bytes.new()
                 if !fill(mut place, 16) { return false }
                 let part = Rect { l: f32.from_bits(std.bytes.load_u32_le(place, 0)), t: f32.from_bits(std.bytes.load_u32_le(place, 4)), r: f32.from_bits(std.bytes.load_u32_le(place, 8)), b: f32.from_bits(std.bytes.load_u32_le(place, 12)) }
-                read_raster(c, file, no, if slow.contains(no) { std.f32.min(scale, 1.0) } else { scale }, .Some(part)).map { move r => encode_raster(r) }
+                read_raster(c, file, no, scale, .Some(part)).map { move r => encode_raster(r) }
             },
-            _ => if kept.find({ k => k.0 == no }) is .Some((_, r)) { .Some(encode_raster(r)) }
-                else { read_raster(c, file, no, if slow.contains(no) { std.f32.min(scale, 1.0) } else { scale }).map { move r => encode_raster(r) } },
+            _ => read_raster(c, file, no, scale).map { move r => encode_raster(r) },
         }
         let sent = if body is .Some(b) { answer(OK, b) } else { answer(BAD_FILE, []) }
         if !sent { return false }
@@ -101,16 +88,6 @@ priv fn talk(library: std.Result<str, docling.Error>, document: [u8], password: 
     }
     keep(document)
     true
-}
-
-fn keep_image(mut kept: Vec<(u32, Raster)>, no: u32, move image: Raster) {
-    kept.push((no, image))
-    let size: u64 = 0
-    for k in kept { size += k.1.rgb.len() }
-    while size > KEPT && kept.len() > 1 {
-        size -= kept[0].1.rgb.len()
-        let _ = try kept.remove(0)
-    }
 }
 
 /// PDFium reads from this memory until the end.

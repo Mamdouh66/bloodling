@@ -215,6 +215,16 @@ test "headings that a model found get levels, and the name of a part of a figure
     }
 }
 
+test "a link at a figure does not go into the paragraph around it" {
+    let link = "https://doi.org/10.1/a.g005"
+    let page = page_of([line("The sum", 50.0, 50.0, 250.0, 60.0), line("of all", 50.0, 700.0, 250.0, 710.0), line(link, 300.0, 50.0, 450.0, 60.0), line("tracks is one.", 300.0, 220.0, 500.0, 230.0)])
+    for (figure, md) in [(true, "The sum of all tracks is one.\n\n$link\n\n<!-- image -->"), (false, "The sum of all $link\n\ntracks is one.")] {
+        let regions: Vec<Region> = [named(.Text, 50.0, 50.0, 250.0, 710.0, 0.9), named(.Text, 300.0, 50.0, 450.0, 60.0, 0.9), named(.Text, 300.0, 220.0, 500.0, 230.0, 0.9)]
+        if figure { regions.push(named(.Picture, 300.0, 70.0, 500.0, 200.0, 0.9)) }
+        assert markdown(page, arrange(page, regions))? == md
+    }
+}
+
 test "regions become parts as Docling makes them, on the page of acroform_sample.pdf" {
     let page = page_of([line("Full name:", 72.0, 88.38, 128.02, 99.48), line("I agree to the terms", 95.0, 140.38, 199.05, 151.48)
         line("Subscribe to newsletter", 95.0, 170.38, 219.72, 181.48), line("Monthly mail digest", 95.0, 200.38, 197.7, 211.48)

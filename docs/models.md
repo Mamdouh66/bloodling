@@ -5,6 +5,7 @@ repository. This command gets them:
 
 ```sh
 bloodling models download
+bloodling models download --fast   # only PDFium, for PDF files without models
 ```
 
 The other formats need none of this, and Bloodling opens nothing of it before a PDF file or an image arrives.
@@ -51,6 +52,34 @@ Bloodling takes the first of these that is there:
 
 `bloodling models download --output-dir DIR` puts the files somewhere else. Set `BLOODLING_MODELS` to that folder to use
 them. A computer without a network can have a copy of the folder.
+
+## The graphics processor of a Mac
+
+On a Mac the layout model runs on the graphics processor, through Core ML of macOS. The other models stay on the processor.
+Core ML compiles a model before it can run, so `bloodling models download` lets it do that at the end. This takes a few
+seconds and nothing from the network. Bloodling then draws a page, finds its regions in both ways, and keeps the compiled
+model only if they are the same.
+
+| Where | What | Size |
+|---|---|---|
+| `layout-heron/coreml-1.28.3` in the folder of the models | the compiled model | 164 MB |
+| `~/Library/Caches/bloodling/com.apple.e5rt.e5bundlecache` | a copy that macOS makes in its own form | 163 MB |
+
+- `bloodling models download --device cpu` leaves this out. To get rid of it later, delete both folders. The second one can
+  go at any time: macOS makes it again.
+- There is one copy for each folder of models, and for each name that you give the program. If the folder moves, the old copy
+  stays, so they can add up. `bloodling models download` removes all copies under the name of the program and makes the one
+  that it needs.
+- That copy is made for one version of macOS, so the first run after an update makes it again. This took 0.4 to 2.4 seconds
+  on an M4 Pro. The compiled model itself stays.
+- A run with one file of one page takes the processor, because there the model loads faster: such a page takes 0.06 seconds
+  less. Every other run takes the graphics processor for all pages, also a folder of files with one page each. A page
+  needs 0.04 seconds on it instead of 0.17, on an M4 Pro.
+- Bloodling checks the sums of the compiled files before each use. If a file is damaged or missing, if there is no graphics
+  processor, or if the process that uses it ends, the processor does the work from there on, and a note at
+  the end says so. `bloodling models download` tries the compiled model again, and compiles it if it does not work.
+- `--device cpu` in a conversion takes the processor for everything. See [differences.md](differences.md#outputs-that-differ)
+  for what that changes in the output.
 
 ## Safety
 
@@ -133,7 +162,7 @@ Compared with RapidOCR on the same Mac:
 | 52 [held back](pdf.md#against-the-publishers-text): text | 99.3 | 98.7 |
 | words | 98.5 | 98.6 |
 | order | 97.9 | 97.9 |
-| [Scan of nine pages](../README.md#pdf-files-and-scans), seconds | 8.8 | 17.7 |
+| [Scan of nine pages](../README.md#pdf-files-and-scans), seconds | 5.4 | 6.8 |
 | Most memory of the process with the models | 0.6 GB | 1.4 GB |
 
 The words are lower mostly because Vision writes `'` for `’` and `-` for `–`, and `(n=5)` for `(n = 5)`. It also reads

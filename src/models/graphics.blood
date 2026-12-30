@@ -1,0 +1,162 @@
+/// The layout model on the graphics processor of a Mac, through Core ML, which is part of macOS.
+///
+/// Core ML compiles a model before it runs. `bloodling models download` lets it do that once and keeps the result next to the
+/// model. Whatever goes wrong with that later, the processor does the work.
+namespace docling.models
+
+/// The folder of the compiled model. A change to the model, to ONNX Runtime or to the options of the session needs another name.
+priv const COMPILED: str = "layout-heron/coreml-1.28.3"
+
+/// The files in that folder with their SHA-256 sums, as `shasum -a 256` writes them. It is written last, so without it the
+/// folder is not complete.
+priv const SUMS: str = "$COMPILED/sums"
+
+/// A folder like this holds what Core ML needs of one part of the model.
+priv const PART: str = "compiled_model.mlmodelc"
+
+/// What the compiled model takes on the disk in MB, together with the copy that macOS makes in its own form.
+priv const COMPILED_SIZE: u64 = 330
+
+priv const NAME: str = "the layout model for the graphics processor"
+
+/// Whether the compiled model is there.
+pub fn has_graphics(dir: str) -> bool needs { std.sys.Fs } { std.os.target() == .MacOs && is_there(dir, SUMS) }
+
+/// Check the compiled files.
+priv fn check_compiled(dir: str) needs { std.sys.Fs, std.os.Libc } fails { docling.Error } {
+    let sums = std.sys.Fs.read_text(std.path.join(dir, SUMS)) ?? ""
+    if sums.is_empty() { fail .Unsupported { what: "$NAME is not there" } }
+    for line in std.text.lines(sums) {
+        let sum = std.text.split_once(line, "  ") catch { _ => fail .Unsupported { what: "$NAME is damaged" } }
+        let file = File { what: NAME.clone(), path: "$COMPILED/${sum.after}", sha256: sum.before, source: Source { url: "", size: 0, sha256: "", member: "" } }
+        let _ = try checked(dir, file)?.close()
+    }
+}
+
+/// Load the compiled model.
+fn load_compiled(rt: Runtime, dir: str) -> Session needs { Native, std.Unsafe, std.sys.Fs, std.os.Libc, std.tasks.Tasks } fails { docling.Error } {
+    need_graphics_processor()?
+    let (compiled, model) = scope {
+        // Each sum takes 70 ms, and a file with one page would wait for both.
+        let compiled = fork { try check_compiled(dir) }
+        let model = try read_mapped(dir)
+        ((move compiled).join_ok(), model)
+    }
+    compiled?
+    rt.load(model?, rt.graphics_options(std.path.join(dir, COMPILED))?)?
+}
+
+priv fn read_mapped(dir: str) -> std.bytes.Bytes needs { std.sys.Fs, std.os.Libc } fails { docling.Error } {
+    let map = checked(dir, LAYOUT)?
+    let model = try mapped_model(map.view_of(), LAYOUT.path)
+    let _ = try map.close()
+    let bytes = model?
+    put_key(mut bytes)
+    bytes
+}
+
+/// Let Core ML compile the layout model into its folder, which is empty.
+fn compile(rt: Runtime, dir: str) needs { Native, std.Unsafe, std.sys.Fs, std.os.Libc } fails { docling.Error } {
+    need_graphics_processor()?
+    let map = checked(dir, LAYOUT)?
+    // Core ML needs the weights here, and not only their places in the file.
+    let bytes = std.bytes.Bytes.from_vec(map.view_of().to_vec())
+    let _ = try map.close()
+    put_key(mut bytes)
+    let _ = rt.load(bytes, rt.graphics_options(std.path.join(dir, COMPILED))?)?
+}
+
+/// Without a graphics processor, such as in some virtual machines, Core ML would run the model on the processor.
+priv fn need_graphics_processor() needs { Native } fails { docling.Error } {
+    let metal = Native.open(c"/System/Library/Frameworks/Metal.framework/Metal", 2)
+    let find = if metal == 0 { 0u64 } else { Native.symbol(metal, c"MTLCreateSystemDefaultDevice") }
+    if find == 0 || Native.base(find) == 0 { fail .Unsupported { what: "there is no graphics processor" } }
+}
+
+/// macOS keeps a copy of each compiled model that a program has used, in a folder with the name of the program. One stays
+/// behind when the model is compiled again or its folder has moved. So remove them all. The next use makes the one it needs.
+fn remove_copies(program: str) needs { std.sys.Fs, std.sys.Env } {
+    let name = docling.file_name(program)
+    let home = std.sys.Env.var("HOME") ?? ""
+    // Under another name it could be the folder of another program.
+    if home.is_empty() || !name.starts_with("bloodling") { return }
+    let _ = try std.sys.Fs.remove_tree("$home/Library/Caches/$name/com.apple.e5rt.e5bundlecache")
+}
+
+/// Whether the compiled model is complete and works on this Mac.
+fn is_ready(program: str, dir: str) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks, std.os.Libc } {
+    (try { check_compiled(dir)?; try_compiled(program, dir)? }).is_ok()
+}
+
+/// Compile the layout model and see whether it finds the same regions as on the processor.
+fn prepare_graphics(program: str, dir: str) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.tasks.Tasks, std.os.Libc } fails { docling.Error, std.sys.IoError } {
+    let folder = std.path.join(dir, COMPILED)
+    if std.sys.Fs.exists(folder)? { std.sys.Fs.remove_tree(folder)? }
+    make_folders(folder)?
+    errdefer { let _ = try std.sys.Fs.remove_tree(folder) }
+    run_compiler(program, dir)?
+    keep_compiled(folder)?
+    try_compiled(program, dir)?
+}
+
+priv fn run_compiler(program: str, dir: str) needs { std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { docling.Error } {
+    let m = open(program, dir, Options {})
+    defer (move m).close()
+    let pace = docling.pdf.Pace.new()
+    defer (move pace).close()
+    if !m.compile(pace)? { fail .Unsupported { what: "Core ML ended without an answer" } }
+}
+
+/// Find the regions of a page with what is left of the compiled model, and on the processor.
+priv fn try_compiled(program: str, dir: str) needs { std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { docling.Error } {
+    let m = open(program, dir, Options { graphics: true })
+    defer (move m).close()
+    let pace = docling.pdf.Pace.new()
+    defer (move pace).close()
+    let page = sample_page()
+    let quick = m.layout(page, pace)? ?? []
+    let works = m.uses_graphics.swap(false, .Relaxed)
+    let right = m.layout(page, pace)? ?? []
+    if !works || quick.is_empty() || !are_alike(quick, right) || !are_alike(right, quick) { fail .Unsupported { what: "it does not find the same regions as the processor" } }
+}
+
+/// Remove what is only needed to compile, which is as large as the rest, and write the sums.
+priv fn keep_compiled(folder: str) needs { std.sys.Fs, std.os.Libc } fails { std.sys.IoError } {
+    let sums: Vec<str> = []
+    for e in std.fs_ops.walk_dir(folder)? {
+        let parent = std.path.parent(e.path) ?? ""
+        // `model` is the folder of one part.
+        if parent.ends_with("/model") && !e.path.ends_with(PART) { std.sys.Fs.remove_tree(e.path)? }
+    }
+    for e in std.fs_ops.walk_dir(folder)? {
+        if e.is_dir || !e.path.contains(PART) { continue }
+        let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(e.path))?
+        let sum = sum_of(map.view_of())
+        let _ = try map.close()
+        sums.push("$sum  ${e.path[folder.len() + 1..]}\n")
+    }
+    std.sys.Fs.write_atomic(std.path.join(folder, "sums"), std.bytes.of_str(std.text.join(sums, "")))?
+}
+
+/// A page with seven paragraphs that look like text.
+priv fn sample_page() -> docling.pdf.Raster {
+    let rgb: Vec<u8> = Vec.filled(612 * 792 * 3, 255u8)
+    for y in 72..720u64 {
+        let line = y / 12
+        if line % 9 == 0 || y % 12 >= 7 { continue }
+        for x in 72..540u64 {
+            // Words, and strokes in them.
+            if (x + line * 13) % 31 < 5 || (x * 5 + y * 3 + line) % 4 >= 2 { continue }
+            for c in 0..3 { rgb[(y * 612 + x) * 3 + c] = 0 }
+        }
+    }
+    docling.pdf.Raster { width: 612, height: 792, page_width: 612.0, page_height: 792.0, rgb }
+}
+
+/// Whether two answers have the same regions. Those with a low score can be on either side of the limit.
+priv fn are_alike(a: [docling.pdf.Region], b: [docling.pdf.Region]) -> bool {
+    a.all({ r => r.score < 0.5 || b.any({ s => {
+        let sides = [r.rect.l - s.rect.l, r.rect.t - s.rect.t, r.rect.r - s.rect.r, r.rect.b - s.rect.b]
+        s.label == r.label && (r.score - s.score).abs() < 0.01 && sides.all({ d => d.abs() < 1.0 })
+    } }) })
+}

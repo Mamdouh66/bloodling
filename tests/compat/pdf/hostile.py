@@ -24,7 +24,8 @@ ROOT = Path(__file__).resolve().parents[3]
 EXE = Path(os.environ.get("DOCLING_EXE", ROOT / "build" / "bloodling"))
 BATCH = 40
 SECONDS = 90
-MEMORY = 3 << 30
+# A PDFium process may have 2 GB, and the models need up to 1.7 GB meanwhile.
+MEMORY = 4 << 30
 IMAGES = {".tif", ".tiff", ".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif"}
 STREAM = re.compile(rb"(<<(?:[^<>]|<(?!<)|>(?!>)|<<(?:[^<>]|<(?!<)|>(?!>))*>>)*>>)\s*stream\r?\n(.*?)\r?\nendstream", re.S)
 NUMBER = re.compile(rb"(?<![\w.#/])[-+]?\d+(?:\.\d+)?(?![\w.])")
@@ -235,7 +236,8 @@ def memory(pid):
 
 def run(paths, out, readable=False):
     """Convert the files. Returns what went wrong or None, the seconds and the largest memory."""
-    # With four threads there is one model process, so the limit of the memory means the same on every computer.
+    # With four threads there is one model process, and on a Mac one more for the graphics processor. So the limit of the memory
+    # means the same on every computer.
     cmd = [EXE, *paths, "-q", "--threads", "4", "--to", "md", "--to", "json", "--max-output", "50", "--output", out]
     begin, peak, why = time.time(), 0, None
     with tempfile.TemporaryFile() as err:

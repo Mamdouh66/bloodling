@@ -7,7 +7,9 @@ from pathlib import Path
 # Disable usage reporting before Docling imports ONNX Runtime or Hugging Face.
 os.environ["ORT_DISABLE_TELEMETRY"] = "1"
 os.environ["HF_HUB_DISABLE_TELEMETRY"] = "1"
-SETTINGS = ["default", "rapidocr", "no-ocr"]
+# The names that macOS has for the languages of fresh.py.
+VISION = {"zh": "zh-Hans", "fr": "fr-FR", "de": "de-DE", "pt": "pt-BR", "es": "es-ES", "ru": "ru-RU"}
+SETTINGS = ["default", "rapidocr", "no-ocr", *VISION]
 
 
 def dump(x):
@@ -65,6 +67,9 @@ def convert(source, page=None, trace=True, settings="default"):
     if settings == "rapidocr":
         from docling.datamodel.pipeline_options import RapidOcrOptions
         options.ocr_options = RapidOcrOptions()
+    elif settings in VISION:
+        from docling.datamodel.pipeline_options import OcrMacOptions
+        options.ocr_options = OcrMacOptions(lang=[VISION[settings]])
     elif settings == "no-ocr":
         options.do_ocr = False
         trace = False

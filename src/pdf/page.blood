@@ -22,6 +22,14 @@ pub struct Page {
     /// Filled boxes that are as thin as a line. In `shapes` they are part of the box around all that they touch.
     pub bars: Vec<Rect> = []
     pub links: Vec<Link>
+    /// Whether PDFium takes long to draw it.
+    pub slow: bool = false
+}
+
+/// Whether one bitmap covers the page.
+fn Page.is_scan(p: Page) -> bool {
+    let whole = Rect { l: 0.0, t: 0.0, r: p.width, b: p.height }
+    p.bitmaps.any({ b => whole.inside(b) > 0.9 })
 }
 
 /// Text and objects per page that are read at most. Real pages stay far below. The time limit of the reader ends pages
@@ -31,6 +39,8 @@ priv const MAX_OBJECTS: u64 = 1_000_000
 /// Docling does not use the rules of a page with more than 5000 of them.
 priv const MAX_RULES: u64 = 20_000
 priv const MAX_FORM_DEPTH: u32 = 12
+/// Comparisons of hidden characters with bitmaps and drawings.
+priv const MAX_UNDER: u64 = 100_000_000
 /// Points of clip paths. Each object has its own copy of them, so a small file can have very many.
 priv const MAX_CLIP_POINTS: u64 = 5_000_000
 
@@ -187,8 +197,8 @@ priv fn place_of(c: Calls, text: u64, i: i32, f: Frame, ch: Char, rect: Rect, mu
     Place { long: Extent { start, end, high, low }.rect(ch.turn), whole: Extent { high, low, ..whole }.rect(ch.turn), base: origin.low }
 }
 
-/// The characters of a page in the order of the file, with their text in `pool`. `texts` is the order of its text objects.
-priv fn read_glyphs(c: Calls, text: u64, f: Frame, texts: Map<u64, u32>, mut pool: std.bytes.Bytes, mut fonts: Fonts) -> Vec<Glyph> needs { Native } {
+/// The characters of a page in the order of the file, with their text in `pool`.
+priv fn read_glyphs(c: Calls, text: u64, f: Frame, d: Drawings, mut pool: std.bytes.Bytes, mut fonts: Fonts) -> Vec<Glyph> needs { Native } {
     let glyphs: Vec<Glyph> = []
     // The box of the last one from PDFium.
     let whole = Rect { l: 0.0, t: 0.0, r: 0.0, b: 0.0 }
@@ -198,6 +208,7 @@ priv fn read_glyphs(c: Calls, text: u64, f: Frame, texts: Map<u64, u32>, mut poo
     let place: u32 = 0
     let font: u32 = 0
     let hidden = false
+    let clips = false
     let math = false
     let high: u32 = 0
     let leftward = false
@@ -219,10 +230,11 @@ priv fn read_glyphs(c: Calls, text: u64, f: Frame, texts: Map<u64, u32>, mut poo
         let at = Native.handle_at(c.char_object, text, i)
         if at != object || glyphs.len() == 0 {
             object = at
-            place = texts.get_cloned(at) ?? place
+            place = d.texts.get_cloned(at) ?? place
             font = font_of(c, at, mut fonts)
             let mode = if at == 0 { 0 } else { Native.int(c.text_mode, at) }
             hidden = mode == 3 || mode == 7
+            clips = clips || mode == 7
             math = is_math_font(fonts.known[font.to_u64()].name)
         }
         let raw = Native.double_at(c.char_size, text, i).to_f32()
@@ -272,12 +284,41 @@ priv fn read_glyphs(c: Calls, text: u64, f: Frame, texts: Map<u64, u32>, mut poo
         })
     }
     put_ahead(mut pool, mut glyphs, mut ahead)
+    // What shows through letters that clip can be a pattern, which `d` does not have.
+    if !clips { drop_notes(mut glyphs, mut places, d) }
     // PDFium sorts the texts of a line by their position, and brings those that run to the left into reading order.
     if leftward { return glyphs }
     let order: Vec<u64> = []
     for i in 0..glyphs.len() { order.push(i) }
     order.sort_by_key { i => places[i] }
     order.map { i => glyphs[i] }
+}
+
+/// Leave out text that nobody can see, such as the notes of a publisher to the author. The text layer of a scan is hidden in
+/// the same way, and so is that of a drawing with letters. So it all stays if most of the page is hidden, and the
+/// characters between two that can be seen stay if one of them is on a bitmap or a drawing. Lines, as under a link, are no
+/// letters.
+priv fn drop_notes(mut glyphs: Vec<Glyph>, mut places: Vec<u32>, d: Drawings) {
+    let hidden = glyphs.count { g => g.hidden }
+    let under = d.bitmaps.clone()
+    for s in d.shapes { if !is_bar(s) { under.push(s) } }
+    if hidden == 0 || hidden >= glyphs.len() - hidden || d.left == 0 || d.shapes.len() >= MAX_RULES || hidden * under.len() > MAX_UNDER { return }
+    let kept: u64 = 0
+    let at: u64 = 0
+    while at < glyphs.len() {
+        let end = at + 1
+        while end < glyphs.len() && glyphs[end].hidden == glyphs[at].hidden { end += 1 }
+        let is_note = glyphs[at].hidden && glyphs[at..end].all({ g => !under.any({ r => r.touches(g.rect) }) })
+        for i in at..end {
+            if is_note { break }
+            glyphs[kept] = glyphs[i]
+            places[kept] = places[i]
+            kept += 1
+        }
+        at = end
+    }
+    glyphs.truncate(kept)
+    places.truncate(kept)
 }
 
 /// Put letters in front of the text of the last glyph, which ends the pool.
@@ -520,6 +561,8 @@ priv fn read_links(c: Calls, document: u64, page: u64, f: Frame) -> Vec<Link> ne
     links
 }
 
+priv fn is_bar(r: Rect) -> bool { r.width() <= MAX_THICKNESS || r.height() <= MAX_THICKNESS }
+
 /// Whether numbers from a file can be the sides of a page.
 fn is_page_size(width: f32, height: f32) -> bool { width > 0.0 && height > 0.0 && width < 1e6 && height < 1e6 }
 
@@ -527,8 +570,7 @@ fn is_page_size(width: f32, height: f32) -> bool { width > 0.0 && height > 0.0 &
 /// page of Docling's test files has a tenth of it.
 priv const MAX_DRAWN: f32 = 20_000_000.0
 
-/// Read a page, and add its number to `slow` if PDFium takes long to draw it.
-priv fn read_page(c: Calls, document: u64, no: u32, described: std.BTreeMap<str, Heights>, mut slow: Vec<u32>) -> Option<Page> needs { Native } {
+priv fn read_page(c: Calls, document: u64, no: u32, described: std.BTreeMap<str, Heights>) -> Option<Page> needs { Native } {
     let page = Native.handle_at(c.load_page, document, no.to_i32() - 1)
     if page == 0 { return .None }
     defer Native.drop(c.close_page, page)
@@ -543,20 +585,20 @@ priv fn read_page(c: Calls, document: u64, no: u32, described: std.BTreeMap<str,
     }
     if !is_page_size(f.width, f.height) { return .None }
     let d = read_objects(c, page, f)
-    if d.drawn > MAX_DRAWN { slow.push(no) }
     let pool = std.bytes.Bytes.new()
     let fonts = Fonts { described, known: [], handles: [], heights: [], widths: std.BTreeMap.new() }
     let glyphs: Vec<Glyph> = []
     let text = Native.handle(c.load_text, page)
     if text != 0 {
-        glyphs = read_glyphs(c, text, f, d.texts, mut pool, mut fonts)
+        glyphs = read_glyphs(c, text, f, d, mut pool, mut fonts)
         Native.drop(c.close_text, text)
     }
     let t = page_text(pool, mut glyphs)
     let bars: Vec<Rect> = []
-    for r in d.shapes { if (r.width() <= MAX_THICKNESS || r.height() <= MAX_THICKNESS) && bars.len() < MAX_RULES { bars.push(r) } }
+    for r in d.shapes { if is_bar(r) && bars.len() < MAX_RULES { bars.push(r) } }
     .Some(Page {
         no, width: f.width, height: f.height, lines: t.lines, styles: t.styles, words: t.words, fonts: fonts.known
         bitmaps: d.bitmaps, rules: d.rules, shapes: connected(d.shapes), bars, links: read_links(c, document, page, f)
+        slow: d.drawn > MAX_DRAWN
     })
 }

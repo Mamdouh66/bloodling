@@ -5,6 +5,7 @@ usage: python3 tests/compat/pdf_reader.py EXE
 It needs what `bloodling models download` gets. With BLOODLING_PDFIUM and an empty BLOODLING_MODELS folder it checks the
 fast mode.
 """
+import json
 import os
 import pathlib
 import re
@@ -38,12 +39,11 @@ def text(i):
     return b"BT /F1 12 Tf 72 %d Td (This is the text of page number %d.) Tj ET" % (300 + i * 37 % 300, i)
 
 
-def images(exe, document):
-    """Ask the reader process about page 1: its content, its image for the layout model, and its pixels at 144 dpi. Returns
-    the two images as widths and gray rows."""
+def ask(exe, document, *kinds):
+    """The answers of the reader process to questions about page 1, after the one with the number of pages."""
     library = os.environ.get("BLOODLING_PDFIUM", "")
     folder = os.environ.get("BLOODLING_MODELS", os.path.expanduser("~/.cache/bloodling/models"))
-    asks = b"".join(struct.pack("<IIf", kind, 1, 2) for kind in (1, 3, 2))
+    asks = b"".join(struct.pack("<IIf", kind, 1, 2) for kind in kinds)
     p = subprocess.run([exe, "--bloodling-pdf-reader", library, folder, str(os.getpid())], input=struct.pack("<QQ", len(document), 0) + document + asks, capture_output=True, timeout=60)
     answers, at = [], 0
     while at < len(p.stdout):
@@ -51,8 +51,13 @@ def images(exe, document):
         assert status == 0, status
         answers.append(p.stdout[at + 12:at + 12 + size])
         at += 12 + size
+    return answers[1:]
+
+
+def images(exe, document):
+    """The image of page 1 for the layout model, and its pixels at 144 dpi, as widths and gray rows."""
     result = []
-    for a in answers[2:]:
+    for a in ask(exe, document, 3, 2):
         width, height = struct.unpack_from("<II", a)
         # Everything here is black, so one color is enough.
         result.append((width, [a[16 + 3 * width * y:16 + 3 * width * (y + 1)][::3] for y in range(height)]))
@@ -168,10 +173,49 @@ def check_fast(exe):
                 assert out.count(s) == wanted.count(s), (s, out)
 
 
+def check_hidden(exe):
+    """Notes that nobody can see are left out. The hidden text of a scan or a drawing stays."""
+    def hidden(y, s, mode=3):
+        return b"%d Tr\n" % mode + word(72, y, s) + b"0 Tr\n"
+
+    def bitmap(x, y, width, height):
+        return b"q %d 0 0 %d %d %d cm BI /W 1 /H 1 /CS /G /BPC 8 ID \xf0 EI Q\n" % (width, height, x, y)
+
+    prose = b"".join(word(72, 700 - 20 * i, f"Line {i} of the text that a reader can see on this page.") for i in range(8))
+    layer = b"".join(hidden(700 - 20 * i, f"Line {i} of the text layer that OCR has put on this scan.") for i in range(8))
+    strips = b"".join(bitmap(0, y, 612, 90) for y in range(0, 800, 100))
+    cases = [
+        (prose + hidden(300, "Author: please confirm this."), False),
+        (hidden(705, "Author: please confirm this.") + prose, False),
+        (prose + bitmap(60, 280, 300, 60) + hidden(300, "Author: please confirm this."), True),
+        (prose + b"0.9 g 60 280 300 60 re f 0 g\n" + hidden(300, "Author: please confirm this."), True),
+        (prose + b"72 298 m 200 298 l S\n" + hidden(300, "Author: please confirm this."), False),
+        # Whatever is painted through these letters.
+        (prose + b"q " + hidden(300, "Author: please confirm this.", 7) + b"Q\n", True),
+        # A scan in one piece and in strips with gaps between them, also with a stamp, and one without its image.
+        (bitmap(0, 0, 612, 792) + layer, True),
+        (strips + layer, True),
+        (strips + layer + word(400, 760, "Received 2024-06-15"), True),
+        (layer + word(300, 30, "7"), True),
+    ]
+    with tempfile.TemporaryDirectory() as tmp:
+        path = pathlib.Path(tmp) / "a.pdf"
+        for i, (page, stays) in enumerate(cases):
+            # The other page has text that can be seen.
+            path.write_bytes(pdf([word(72, 600, "The first page is an ordinary one, in a file of two pages."), page]))
+            # Markdown has no text of figures.
+            p = subprocess.run([exe, "--fast", "--to", "json", "--output", "-", path], capture_output=True, text=True, timeout=60)
+            texts = "\n".join(t["text"] for t in json.loads(p.stdout or '{"texts": []}')["texts"])
+            want = "Author: please confirm this." if b"Author" in page else "text layer"
+            assert p.returncode == 0 and (want in texts) == stays, (i, texts, p.stderr)
+            assert page.count(b"reader can see") == texts.count("reader can see"), (i, texts)
+
+
 def main():
     exe = str(pathlib.Path(sys.argv[1]).resolve())
     check_drawing(exe)
     check_fast(exe)
+    check_hidden(exe)
     if not os.environ.get("BLOODLING_PDFIUM"):
         check_open_folder(exe)
     with tempfile.TemporaryDirectory() as tmp:
@@ -246,10 +290,10 @@ def main():
                 assert code == 0 and "page number 1." in out and "base64" not in out, (code, err)
                 assert "slow.pdf: --document-timeout ended before all pictures were ready" in err and "other.pdf" not in err, err
 
-        # Drawn at twice the size these lines would take PDFium three times as long.
-        for count, width in (1_000, 1224), (100_000, 612):
+        # Drawn at twice the size these lines would take PDFium three times as long. The last byte of the page says so.
+        for count, slow in (1_000, 0), (100_000, 1):
             document = pdf([b"".join(b"%d 0 m %d 792 l S " % (i % 600, i % 611) for i in range(count))])
-            assert images(exe, document)[1][0] == width, count
+            assert ask(exe, document, 1)[0][-1] == slow, count
     print("ok")
 
 

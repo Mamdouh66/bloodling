@@ -93,13 +93,7 @@ fn Draft.add_page(mut d: Draft, page: Page, layout: Layout, move tables: Vec<Opt
     for k in 0..layout.top.len() {
         let c = layout.clusters[layout.top[k].to_u64()]
         let plain = !(is_table(c.label) || is_container(c.label) || c.label == .Picture)
-        let children: Vec<Child> = []
-        if !plain && !is_container(c.label) {
-            for id in c.children {
-                let child = layout.clusters[id.to_u64()]
-                children.push(Child { label: child.label, rect: child.rect, text: join_plain(page.lines, child.cells) })
-            }
-        }
+        let children: Vec<Child> = if plain || is_container(c.label) { [] } else if c.read.is_empty() { children_of(page, layout, c) } else { c.read.clone() }
         let table: Option<Filled> = .None
         let image: Vec<u8> = []
         std.mem.swap(mut table, mut tables[k])
@@ -117,8 +111,7 @@ fn Draft.add_page(mut d: Draft, page: Page, layout: Layout, move tables: Vec<Opt
     for k in base.to_u64()..d.parts.len() {
         if d.parts[k].label == .SectionHeader && names_part(d.parts[k], d.parts[base.to_u64()..]) { d.parts[k].label = .Text }
     }
-    let whole = Rect { l: 0.0, t: 0.0, r: page.width, b: page.height }
-    d.sheets[d.sheets.len() - 1].legible = reads_pictures(d.parts[base.to_u64()..], page.bitmaps.any({ b => whole.inside(b) > 0.9 }))
+    d.sheets[d.sheets.len() - 1].legible = !layout.article && reads_pictures(d.parts[base.to_u64()..], page.is_scan())
     let lines = separators(page, d.parts[base.to_u64()..])
     let loose: Vec<u32> = []
     let owned = Vec.filled(layout.top.len(), false)
@@ -138,6 +131,16 @@ fn Draft.add_page(mut d: Draft, page: Page, layout: Layout, move tables: Vec<Opt
     pair_captions(mut d.parts, leaves)
     pair_footnotes(mut d.parts, leaves)
     put_into_cells(mut d.parts, base.to_u64())
+}
+
+/// The parts inside a table or a picture.
+fn children_of(page: Page, layout: Layout, c: Cluster) -> Vec<Child> {
+    let children: Vec<Child> = []
+    for id in c.children {
+        let child = layout.clusters[id.to_u64()]
+        children.push(Child { label: child.label, rect: child.rect, text: join_plain(page.lines, child.cells) })
+    }
+    children
 }
 
 /// For each link the first one with the same target.
@@ -298,7 +301,7 @@ priv fn merge_among(mut parts: Vec<Part>, order: [u32]) {
         if parts[first].label != .Text { continue }
         while true {
             let k = at + 1
-            while k < order.len() && stays_between(parts[order[k].to_u64()].label) { k += 1 }
+            while k < order.len() && (stays_between(parts[order[k].to_u64()].label) || is_figure_link(parts, order, k)) { k += 1 }
             if k == order.len() { break }
             let a = parts[order[at].to_u64()]
             let b = parts[order[k].to_u64()]
@@ -314,6 +317,14 @@ priv fn merge_among(mut parts: Vec<Part>, order: [u32]) {
 /// What can stand between the two halves of a paragraph.
 priv fn stays_between(l: docling.doc.Label) -> bool {
     match l { .PageHeader | .PageFooter | .Table | .Picture | .Caption | .Footnote => true, _ => false }
+}
+
+/// Whether a part is nothing but a link next to a figure or a table, as some journals print it there.
+priv fn is_figure_link(parts: [Part], order: [u32], k: u64) -> bool {
+    let text = parts[order[k].to_u64()].text
+    if !text.starts_with("http") || text.contains(" ") { return false }
+    let around = [order[k - 1], order[std.num.min(k + 1, order.len() - 1)]]
+    around.any({ id => match parts[id.to_u64()].label { .Picture | .Table | .Caption => true, _ => false } })
 }
 
 /// Whether a paragraph ends in the middle of a sentence and the next one starts with a letter.

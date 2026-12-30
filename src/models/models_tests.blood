@@ -304,7 +304,7 @@ priv fn grid_back(grid: docling.pdf.Grid) -> bool {
 }
 
 test "models that every user may change are refused, and what a group may change is not" {
-    provide { std.sys.Host, std.os.Libc } {
+    provide { std.sys.Host, std.os.Libc, std.tasks.PoolTasks } {
         let dir = std.r#test.TempDir.with_prefix("models")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let source = Source { url: "", size: 3, sha256: "", member: "" }
@@ -329,7 +329,7 @@ test "models that every user may change are refused, and what a group may change
         }
         // Nothing starts to load into such a folder.
         set_mode(models, "777")?
-        let why = try { download(models, [], false)?; "" } catch { docling.Error.Unsupported { what } => what, _ => "another error" }
+        let why = try { download("", models, [], false, false, false)?; "" } catch { docling.Error.Unsupported { what } => what, _ => "another error" }
         assert why.contains("every user")
     }
 }
@@ -413,10 +413,51 @@ test "a Mac gets models that read text only for the languages that somebody name
     provide { std.sys.Host } {
         // The direction of lines has the same model for all languages.
         for (language, mac, others) in [("ch", 7u64, 7u64), ("ru", 7, 9)] {
-            let files = wanted_files([language.clone()], false, true)?
-            assert files.len() == mac && wanted_files([language.clone()], false, false)?.len() == others
+            let files = wanted_files([language.clone()], false, false, true)?
+            assert files.len() == mac && wanted_files([language.clone()], false, false, false)?.len() == others
             for f in script_for(language)?.files() { assert files.any({ g => g.path == f.path }) }
         }
-        assert wanted_files([], false, true)?.len() == 4 && wanted_files([], false, false)?.len() == 7
+        assert wanted_files([], false, false, true)?.len() == 4 && wanted_files([], false, false, false)?.len() == 7
     }
+}
+
+test "a compiled model counts only when every file of it is right" {
+    provide { std.sys.Host, std.os.Libc } {
+        let dir = std.r#test.TempDir.with_prefix("compiled")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let folder = "${dir.path()}/$COMPILED"
+        let part = "$folder/heron/0_dynamic_mlprogram/model"
+        assert !has_graphics(dir.path())
+        for name in ["$PART/weights/weight.bin", "$PART/model.mil", "Data/weights/weight.bin", "Manifest.json", "tmp/a b"] {
+            std.sys.Fs.make_dir_all(std.path.parent("$part/$name") ?? "")?
+            std.sys.Fs.write("$part/$name", std.bytes.of_str(name))?
+        }
+        assert (try check_compiled(dir.path())).is_err()
+        keep_compiled(folder)?
+        assert has_graphics(dir.path()) == (std.os.target() == .MacOs) && (try check_compiled(dir.path())).is_ok()
+        // Only the compiled model stays.
+        assert std.sys.Fs.list(part)?.map({ e => e.name.clone() }) == [PART.clone()]
+        let sums = std.sys.Fs.read_text("$folder/sums")?
+        for (name, text) in [("sums", "0000"), ("sums", ""), ("heron/0_dynamic_mlprogram/model/$PART/model.mil", "changed")] {
+            let before = std.sys.Fs.read("$folder/$name")?
+            std.sys.Fs.write("$folder/$name", std.bytes.of_str(text))?
+            assert (try check_compiled(dir.path())).is_err()
+            std.sys.Fs.write("$folder/$name", before)?
+            assert (try check_compiled(dir.path())).is_ok()
+        }
+        std.sys.Fs.remove("$part/$PART/weights/weight.bin")?
+        assert (try check_compiled(dir.path())).is_err() && std.text.lines(sums).len() == 2
+    }
+}
+
+priv fn found(score: f32, left: f32, label: docling.doc.Label) -> Vec<docling.pdf.Region> {
+    [docling.pdf.Region { label, score, rect: docling.pdf.Rect { l: left, t: 10.0, r: 90.0, b: 20.0 } }]
+}
+
+test "small differences between two processors are none" {
+    let page = found(0.9, 10.0, .Text)
+    for (other, same) in [(found(0.905, 10.5, .Text), true), (found(0.92, 10.0, .Text), false), (found(0.9, 11.5, .Text), false), (found(0.9, 10.0, .Table), false), ([], false)] {
+        assert are_alike(page, other) == same
+    }
+    assert are_alike(found(0.31, 10.0, .Text), [])
 }

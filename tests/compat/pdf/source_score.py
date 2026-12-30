@@ -20,7 +20,8 @@ BACK = {"references", "acknowledgments", "acknowledgements", "abbreviations",
 
 
 def tokens(text):
-    return re.findall(r"\w+|[^\w\s]", text)
+    """Words and signs. Chinese and Japanese have no spaces, so each of their characters counts as a word."""
+    return re.findall(r"[\u3040-\u30ff\u3400-\u9fff]|[^\W\u3040-\u30ff\u3400-\u9fff]+|[^\w\s]", text)
 
 
 def scope(article, doc):

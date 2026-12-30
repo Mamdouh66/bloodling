@@ -6,6 +6,10 @@ namespace docling.models
 priv const ASK_LAYOUT: u32 = 1
 priv const ASK_TABLE: u32 = 2
 priv const ASK_READ: u32 = 3
+/// The question of `ASK_LAYOUT`, for the graphics processor.
+priv const ASK_GRAPHICS: u32 = 4
+/// Compile the layout model for the graphics processor.
+priv const ASK_COMPILE: u32 = 5
 
 /// Answers. Everything but `OK` is an error, and its text follows.
 priv const OK: u32 = 0

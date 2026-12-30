@@ -28,7 +28,7 @@ priv fn read_reports(bytes: [u8], batch: [u64], mut progress: Vec<Progress>, mut
                 progress[i] = .Started
             },
             WARNING => { results[i].warning = std.text.from_utf8_lossy(payload) },
-            FALLBACK => { results[i].fallback = true },
+            NOTE => { results[i].note = std.text.from_utf8_lossy(payload) },
             FAILED => {
                 results[i].error = std.text.from_utf8_lossy(payload)
                 progress[i] = .Finished

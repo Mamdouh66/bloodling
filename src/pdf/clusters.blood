@@ -13,6 +13,8 @@ struct Cluster {
     children: Vec<u32>
     /// The box that the model gave. `NOWHERE` for a line outside of all regions.
     found: Rect
+    /// The parts of a figure whose text was read last, instead of `children`.
+    read: Vec<Child> = []
 }
 
 priv const NOWHERE: Rect = Rect { l: 0.0, t: 0.0, r: -1.0, b: -1.0 }
@@ -23,6 +25,8 @@ struct Layout {
     top: Vec<u32>
     /// The quarter turns to the right that the page had before, see `turn.blood`.
     turns: u8 = 0
+    /// Whether its pictures are the figures of an article for sure, whatever text is in them.
+    article: bool = false
 }
 
 /// When a part loses against an overlapping one: it is at most `area` times as large, and less certain by `score`.

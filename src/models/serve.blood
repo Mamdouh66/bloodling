@@ -1,4 +1,5 @@
-/// The model process: `bloodling --bloodling-models DIR PARENT`.
+/// The model process: `bloodling --bloodling-models DIR QUESTION PARENT`. It gets that question first, and loads the layout
+/// model for it before it comes.
 ///
 /// ONNX Runtime is C++ and takes a lot of memory, so it runs apart from the converters, which share one such process, and so
 /// does the text recognition of macOS. It opens no files besides the models, and gets the pages over a pipe.
@@ -15,6 +16,8 @@ priv struct Loaded {
     dir: str
     runtime: Option<Runtime> = .None
     layout: Option<Session> = .None
+    /// The layout model on the graphics processor.
+    graphics: Option<Session> = .None
     tables: [Option<TableModel>; 2] = [.None, .None]
     /// The script of the reader, and the reader.
     reader: Option<(str, Reader)> = .None
@@ -35,6 +38,16 @@ priv fn session(mut slot: Option<Session>, rt: Runtime, options: u64, dir: str, 
     let _ = try map.close()
     let s = rt.load(model?, options)?
     slot = .Some(s)
+    s
+}
+
+/// The layout model for this question.
+priv fn Loaded.find_layout(mut l: Loaded, what: u32) -> Session needs { Native, std.Unsafe, std.sys.Fs, std.sys.Env, std.os.Libc, std.tasks.Tasks } fails { docling.Error } {
+    let rt = l.runtime()?
+    if what == ASK_LAYOUT { return session(mut l.layout, rt, rt.options, l.dir, LAYOUT)? }
+    if l.graphics is .Some(s) { return s }
+    let s = load_compiled(rt, l.dir)?
+    l.graphics = .Some(s)
     s
 }
 
@@ -66,11 +79,11 @@ priv fn Loaded.answer(mut l: Loaded, what: u32, move body: std.bytes.Bytes) -> s
     let r = std.bytes.Reader.new(body)
     let out = std.bytes.Bytes.new()
     match what {
-        ASK_LAYOUT => {
+        ASK_LAYOUT | ASK_GRAPHICS => {
             let at = r.pos()
             let page = take_page(move body, at) ?? fail .Malformed { what: "a page image without a proper size" }
             let rt = l.runtime()?
-            let model = session(mut l.layout, rt, rt.options, l.dir, LAYOUT)?
+            let model = l.find_layout(what)?
             put_regions(mut out, detect_regions(rt, model, page)?)
         },
         ASK_TABLE => {
@@ -98,6 +111,7 @@ priv fn Loaded.answer(mut l: Loaded, what: u32, move body: std.bytes.Bytes) -> s
             let (_, reader) = l.reader ?? return out
             put_cells(mut out, read_text(rt, reader, page, areas)?)
         },
+        ASK_COMPILE => compile(l.runtime()?, l.dir)?,
         _ => fail .Unsupported { what: "this question to the model process" },
     }
     out
@@ -106,17 +120,19 @@ priv fn Loaded.answer(mut l: Loaded, what: u32, move body: std.bytes.Bytes) -> s
 priv fn text(s: str) -> std.bytes.Bytes { std.bytes.Bytes.from_vec(std.bytes.of_str(s)) }
 
 /// Answer questions about pages from standard input until it ends.
-pub fn serve(dir: str) -> u8 needs { Native, std.Unsafe, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.os.Libc, std.tasks.Tasks } {
+pub fn serve(dir: str, first: u32) -> u8 needs { Native, std.Unsafe, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.sys.Process, std.os.Libc, std.tasks.Tasks } {
     scope {
         let watcher = fork { docling.pdf.watch_memory(MAX_MEMORY) }
-        let status = answer_all(dir)
+        let status = answer_all(dir, first)
         std.tasks.Task.cancel(move watcher)
         status
     }
 }
 
-priv fn answer_all(dir: str) -> u8 needs { Native, std.Unsafe, std.tasks.Tasks, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc } {
+priv fn answer_all(dir: str, first: u32) -> u8 needs { Native, std.Unsafe, std.tasks.Tasks, std.sys.Fs, std.sys.Env, std.sys.Stdio, std.os.Libc } {
     let l = Loaded { dir: dir.clone() }
+    // What goes wrong here goes wrong again with the question.
+    if first == ASK_LAYOUT || first == ASK_GRAPHICS { let _ = try l.find_layout(first) }
     let head = std.bytes.Bytes.new()
     while docling.pdf.fill(mut head, 12) {
         let size = std.bytes.load_u64_le(head, 4)

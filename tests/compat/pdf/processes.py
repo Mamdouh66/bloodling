@@ -81,7 +81,7 @@ def main():
         left = sum(check(exe, f"one file, {s.name}", [pdf], s) for s in (signal.SIGTERM, signal.SIGINT, signal.SIGKILL))
         left += sum(check(exe, f"two files, {s.name}", [pdf, second], s) for s in (signal.SIGTERM, signal.SIGKILL))
         left += check(exe, "two files, the worker crashes", [pdf, second], signal.SIGSEGV, "--docling-batch-worker")
-    left += check_orphan(exe, "--bloodling-pdf-reader", "", "") + check_orphan(exe, "--bloodling-models", "")
+    left += check_orphan(exe, "--bloodling-pdf-reader", "", "") + check_orphan(exe, "--bloodling-models", "", "0")
     return left > 0
 
 

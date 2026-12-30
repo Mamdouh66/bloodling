@@ -9,9 +9,9 @@ parts: formats   one core, one warm process, upstream's test files, format by fo
        cold      a fresh process for one small file
        memory    peak memory of a fresh process
        size      what has to be installed
-       pdf       Docling's test PDFs, and one article as a scan (or parts of it: pdf:scan, pdf:files.after). Not part of a run without
-                 arguments, because it needs all of Docling: BENCH_PDF_PYTHON names a Python with
-                 tests/compat/pdf/requirements.txt. It waits while other programs keep more than 2.5 cores busy
+       pdf       Docling's test PDFs, and one article as a scan. Not part of a run without arguments, because it needs all of
+                 Docling: BENCH_PDF_PYTHON names a Python with tests/compat/pdf/requirements.txt. A pair of runs doesn't count if
+                 other programs kept more than 2.5 cores busy, or if the Mac saved power. pdf:scan makes only the next pair for the scan
        report    results.json and the README's tables from the raw numbers of the parts above
 
 Each part keeps its raw numbers in bench/raw/PART.json, so parts can run at different times.
@@ -184,24 +184,15 @@ def busy():
     return (ticks[0] + ticks[1] + ticks[3]) / 100
 
 
-def undisturbed(measure, runs):
-    """Runs measure() until `runs` runs count: those during which all other programs together kept less than OTHERS cores busy.
-    Returns all of them, also those that don't count."""
-    out = []
-    while sum(r["others"] < OTHERS for r in out) < runs:
-        begin = busy()
-        time.sleep(2)
-        if busy() - begin < 2 * OTHERS:
-            begin = busy()
-            r = measure()
-            out.append(r | {"others": round((busy() - begin - r["cpu"]) / r["wall"], 2)})
-    return out
-
-
-def side(rows, fields):
-    """The runs that count, field by field, and the others as they were."""
-    return {f: [r[f] for r in rows if r["others"] < OTHERS] for f in fields} | {
-        "repeated": [{f: r[f] for f in fields} for r in rows if r["others"] >= OTHERS]}
+def beside(measure):
+    """What measure() returns, and how many cores all other programs together kept busy meanwhile.
+    That is too coarse for a run of less than a second, so there the two seconds before it count as well."""
+    begin = busy()
+    time.sleep(2)
+    middle = busy()
+    r = measure()
+    short = r["wall"] < 1
+    return r | {"others": round((busy() - (begin if short else middle) - r["cpu"]) / (r["wall"] + 2 * short), 2)}
 
 
 def folder():
@@ -292,48 +283,86 @@ def size():
 PDF_SIDES = {"default": "Docling", "rapidocr": "Docling, RapidOCR", "after": "Bloodling", "after_rapidocr": "Bloodling, RapidOCR", "after_fast": "Bloodling `--fast`"}
 
 
-def pdf(names):
-    """Whole commands of bloodling against a Docling that has loaded its models already. Neither writes pictures."""
-    def ours(cmd, runs):
-        whole(cmd, 0)
-        return undisturbed(lambda: whole(cmd, 0), runs)
+# These runs belong together: each pair has one of each, directly after each other.
+PDF_PAIRS = {"files": ("default", "after", "after_fast"), "pictures": ("default", "after", "after_fast"), "scan": ("default", "after"),
+             "scan_rapidocr": ("rapidocr", "after_rapidocr"), "one": ("default", "after", "after_fast"),
+             "threads": ("after", "after_8", "after_4")}
+PDF_FLAGS = {"after": [], "after_rapidocr": ["--ocr-engine", "rapidocr"], "after_fast": ["--fast"], "after_8": ["--threads", "8"], "after_4": ["--threads", "4"]}
 
+
+def power():
+    """A MacBook that saves power is slower, on battery by default and with low power mode always."""
+    if sys.platform != "darwin":
+        return {"mains": True, "powermode": 0}
+    mode = re.search(r"powermode\s+(\d)", run(["pmset", "-g"]))
+    return {"mains": "'AC Power'" in run(["pmset", "-g", "batt"]), "powermode": int(mode[1]) if mode else 0}
+
+
+def full_power(x):
+    """For the first pairs the mode was not recorded, and the Mac's power log showed later that it was on mains."""
+    return x["mains"] and (x["powermode"] == 0 or x["powermode"] is None and x.get("mains_from") == "power log")
+
+
+def counted(name, row):
+    """The pairs that count: at full power, and other programs kept less than OTHERS cores busy during each of the runs."""
+    return [p for p in row["pairs"] if full_power(p) and all(s in p and p[s]["others"] < OTHERS for s in PDF_PAIRS[name])]
+
+
+def pdf(names):
+    """Whole commands of bloodling against a Docling that has loaded its models already; for one page both are whole commands.
+    Each side has a run before that isn't timed. Docling is first in one pair, bloodling in the next. A pair that doesn't count is
+    made again in the same order. Only `pictures` writes pictures."""
     python, sources = os.environ.get("BENCH_PDF_PYTHON"), ROOT / ".upstream" / "tests" / "data" / "pdf" / "sources"
     if not python:
         sys.exit("BENCH_PDF_PYTHON is not set")
     out = json.loads((RAW / "pdf.json").read_text())["data"] if names else {}
     with tempfile.TemporaryDirectory(dir=LOCAL) as t:
-        scan, answers = Path(t) / "scan.tiff", Path(t) / "answers"
-        # An office scanner: 200 dots per inch, black and white.
-        subprocess.run([python, "-c", "import sys, pypdfium2\n"
-                        "a, *b = [p.render(scale=200 / 72).to_pil().convert('1') for p in pypdfium2.PdfDocument(sys.argv[1])]\n"
-                        "a.save(sys.argv[2], save_all=True, append_images=b, compression='group4', dpi=(200, 200))",
-                        str(sources / "2206.01062.pdf"), str(scan)], check=True)
-        for name, files, runs in [("files", sorted(sources.glob("*.pdf")), 3), ("scan", [scan], 3), ("one", [sources / "2305.03393v1-pg9.pdf"], 0)]:
-            if names and name not in [n.split(".")[0] for n in names]:
-                continue
-            wanted = lambda side: not names or name in names or f"{name}.{side}" in names
-            d = out.get(name, {}) | {"files": len(files)}
-            for engine in ("default", "rapidocr") if name == "scan" else ("default",):
-                if not wanted(engine):
-                    continue
-                cmd = [python, ROOT / "bench" / "upstream_pdf.py", engine, runs, *files]
-                with answers.open("w") as f:
-                    if runs:
-                        memory = [whole(cmd, 0, f)["memory"]]
-                        rows = [json.loads(x) for x in answers.read_text().splitlines()]
-                    else:
-                        rows = undisturbed(lambda: whole(cmd, 0, f), RUNS)
-                        memory = [r["memory"] for r in rows]
-                d[engine] = side(rows, ("wall", "cpu", "others")) | {"memory": memory}
-                d["pages"] = json.loads(answers.read_text().splitlines()[-1])["pages"]
-            for ours_as, flags in {"after": [], "after_rapidocr": ["--ocr-engine", "rapidocr"], "after_fast": ["--fast"]}.items():
-                if (ours_as == "after_rapidocr" and name != "scan") or (ours_as == "after_fast" and name == "scan") or not wanted(ours_as):
-                    continue
-                rows = ours([CLI, *files, *flags, "--image-export-mode", "placeholder", "--output", t, "-q"], runs or RUNS)
-                d[ours_as] = side(rows, ("wall", "cpu", "others", "memory"))
-            out[name] = d
-            print(f"{name}: {d['pages']} pages,", ", ".join(f"{k} {statistics.median(d[k]['wall']):.2f} s {max(d[k]['memory']) / 1e6:.0f} MB" for k in PDF_SIDES if k in d), flush=True)
+        scan, answers, commit = Path(t) / "scan.tiff", Path(t) / "answers", built()
+        if not names or any(n.startswith("scan") for n in names):
+            # An office scanner: 200 dots per inch, black and white.
+            subprocess.run([python, "-c", "import sys, pypdfium2\n"
+                            "a, *b = [p.render(scale=200 / 72).to_pil().convert('1') for p in pypdfium2.PdfDocument(sys.argv[1])]\n"
+                            "a.save(sys.argv[2], save_all=True, append_images=b, compression='group4', dpi=(200, 200))",
+                            str(sources / "2206.01062.pdf"), str(scan)], check=True)
+
+        def once(name, side, files):
+            if side in PDF_FLAGS:
+                mode = "embedded" if name == "pictures" else "placeholder"
+                cmd = [CLI, *files, *PDF_FLAGS[side], "--image-export-mode", mode, "--output", t, "-q"]
+            else:
+                cmd = [python, ROOT / "bench" / "upstream_pdf.py", "pictures" if name == "pictures" else side, int(name != "one"), *files]
+                if name != "one":
+                    with answers.open("w") as f:
+                        memory = whole(cmd, 0, f)["memory"]
+                    return json.loads(answers.read_text()) | {"memory": memory}
+            whole(cmd, 0)
+            return beside(lambda: whole(cmd, 0))
+
+        for name in names or PDF_PAIRS:
+            files = {"scan": [scan], "scan_rapidocr": [scan], "one": [sources / "2305.03393v1-pg9.pdf"]}.get(name) or sorted(sources.glob("*.pdf"))
+            if out.get(name, {}).get("commit") != commit:
+                out[name] = {"commit": commit, "files": len(files), "pairs": []}
+            row, sides, wanted = out[name], PDF_PAIRS[name], RUNS if name == "one" else 3
+            while len(counted(name, row)) < wanted:
+                order = sides if len(counted(name, row)) % 2 == 0 else (*sides[1:], sides[0])
+                pair = {"at": datetime.datetime.now().isoformat(" ", "minutes"), "first": order[0], **power()}
+                row["pairs"].append(pair)
+                for side in order:
+                    r = once(name, side, files)
+                    if "pages" in r:
+                        row["pages"] = r["pages"]
+                    pair[side] = {k: r[k] for k in ("wall", "cpu", "others", "memory")}
+                    if full_power(pair):
+                        pair |= power()
+                    save("pdf", out)
+                    if r["others"] >= OTHERS or not full_power(pair):
+                        break
+                else:
+                    pair["times_as_fast"] = {s: round(pair[sides[0]]["wall"] / pair[s]["wall"], 3) for s in sides[1:]}
+                    save("pdf", out)
+                print(f"{name}: {len(counted(name, row))} of {wanted} pairs, the last one: {pair}", flush=True)
+                if names:
+                    break
     return out
 
 
@@ -417,11 +446,11 @@ def pdf_table():
     """The table for PDF files. It has numbers of its own build, while `report` wants all other parts from one build."""
     data = json.loads((RAW / "pdf.json").read_text())["data"]
     out = f"| | {' | '.join(PDF_SIDES.values())} |\n|---{'|---:' * len(PDF_SIDES)}|\n"
-    for name, label in [("files", "{files} PDF files, {pages} pages"), ("scan", "Scan, {pages} pages"), ("one", "Cold start, one page")]:
-        d = data[name]
+    for name, label in [("files", "{files} PDF files, {pages} pages"), ("pictures", "The same, with their pictures"), ("scan", "Scan, {pages} pages"), ("one", "Cold start, one page")]:
+        runs = {s: [p[s] for p in counted(n, data[n])] for n in (name, f"{name}_rapidocr") if n in data for s in PDF_PAIRS[n]}
         for key, unit, scale in (("wall", "s", 1), ("memory", "MB", 1e6)):
-            cells = [f"{number(statistics.median(d[side][key]) / scale)} {unit}" if side in d else "–" for side in PDF_SIDES]
-            out += f"| {label.format(**d) if key == 'wall' else 'Its memory, all processes'} | {' | '.join(cells)} |\n"
+            cells = [f"{number(statistics.median(r[key] for r in runs[side]) / scale)} {unit}" if side in runs else "–" for side in PDF_SIDES]
+            out += f"| {label.format(**data[name]) if key == 'wall' else 'Its memory, all processes'} | {' | '.join(cells)} |\n"
     into_readme("pdf benchmark", out + "\n")
 
 
@@ -479,22 +508,25 @@ def machine():
     return f"{platform.machine()}, {cores} cores, {mem} GB, {platform.system()}"
 
 
+def save(part, data):
+    (RAW / f"{part}.json").write_text(json.dumps({
+        "date": datetime.date.today().isoformat(), "commit": built(), "machine": machine(),
+        "docling": importlib.metadata.version("docling-slim"), "runtime": f"Python {platform.python_version()}",
+        "blood": re.search(r'toolchain: "([^"]+)"', (ROOT / "package.blood").read_text())[1], "data": data}, indent=1) + "\n")
+
+
 def main():
     parts = sys.argv[1:] or ["formats", "large", "batch", "folder", "cold", "memory", "size", "report"]
     RAW.mkdir(exist_ok=True)
-    commit = built()
+    built()
     for arg in parts:
         part, _, names = arg.partition(":")
         if part == "report":
             report()
             continue
         print(f"== {arg}", flush=True)
-        data = globals()[part]([n for n in names.split(",") if n]) if part in ("large", "pdf") else globals()[part]()
-        (RAW / f"{part}.json").write_text(json.dumps({
-            "date": datetime.date.today().isoformat(), "commit": commit, "machine": machine(),
-            "docling": importlib.metadata.version("docling-slim"), "runtime": f"Python {platform.python_version()}",
-            "blood": re.search(r'toolchain: "([^"]+)"', (ROOT / "package.blood").read_text())[1], "data": data}, indent=1) + "\n")
-        if part == "pdf":
+        save(part, globals()[part]([n for n in names.split(",") if n]) if part in ("large", "pdf") else globals()[part]())
+        if arg == "pdf":
             pdf_table()
 
 

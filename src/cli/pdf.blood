@@ -9,6 +9,10 @@ struct PdfFiles {
     folder: str = ""
     has_library: bool = false
     has_models: bool = false
+    /// Whether the layout model is compiled for the graphics processor of this Mac.
+    has_graphics: bool = false
+    /// Whether `--fast` asks for no models.
+    fast: bool = false
 }
 
 fn find_pdf_files(a: Args) -> PdfFiles needs { std.sys.Fs, std.sys.Env } {
@@ -16,7 +20,7 @@ fn find_pdf_files(a: Args) -> PdfFiles needs { std.sys.Fs, std.sys.Env } {
     // Without a slash the system would look for it in its own folders.
     if !library.is_empty() && !library.contains("/") { library = "./$library" }
     let folder = docling.models.folder(a.artifacts) ?? ""
-    PdfFiles { has_library: !library.is_empty() || docling.models.has_pdfium(folder), has_models: docling.models.has_layout(folder), library, folder }
+    PdfFiles { has_library: !library.is_empty() || docling.models.has_pdfium(folder), has_models: docling.models.has_layout(folder), has_graphics: docling.models.has_graphics(folder), fast: a.fast, library, folder }
 }
 
 /// What all PDF files and images of a run share.
@@ -38,7 +42,7 @@ fn PdfTools.new(a: Args, jobs: [Job]) -> PdfTools needs { System, std.sys.Fs, st
         program = std.sys.Process.self_path() ?? ""
         break
     }
-    let models = docling.models.open(program, files.folder, docling.models.Options { fast_tables: a.table_mode is .Fast, vision: uses_vision(a), rapidocr: !(a.ocr_engine is .OcrMac), languages: (a.ocr_lang ?? "").clone() }, thread_count(a), total_memory())
+    let models = docling.models.open(program, files.folder, docling.models.Options { fast_tables: a.table_mode is .Fast, vision: uses_vision(a), rapidocr: !(a.ocr_engine is .OcrMac), languages: (a.ocr_lang ?? "").clone(), graphics: a.device is .Auto && files.has_graphics, single: jobs.len() == 1 }, thread_count(a), total_memory())
     PdfTools { files, program, models }
 }
 
@@ -90,6 +94,7 @@ fn read_pdf(a: Args, data: [u8], path: str, tools: PdfTools, mut o: Outcome) -> 
         password: (a.pdf_password ?? "").clone(), pictures: !(a.images is .Placeholder), seconds: a.document_timeout
         models: !is_pdf || (!a.fast && tools.files.has_models)
         ocr: if !a.ocr { .Nothing } else if a.force_ocr { .Everything } else { .Gaps }
+        figures: targets_of(a).any({ t => t is .Json | .Chunks })
     }
     if a.page_range is .Some(range) && page_range(range) is .Some((first, last)) {
         options.first = first
@@ -104,7 +109,10 @@ fn read_pdf(a: Args, data: [u8], path: str, tools: PdfTools, mut o: Outcome) -> 
     else if c.without_pictures { warnings.push("--document-timeout ended before all pictures were ready") }
     if !c.unread.is_empty() { warnings.push("hardly any readable text on ${page_list(c.unread)}. ${if tools.files.has_models { "Without --fast the models read pictures" } else { "'bloodling models download' gets models that read pictures" }}") }
     o.warning = std.text.join(warnings, "; ")
-    o.fallback = !tools.files.has_models && !a.fast
+    o.note = if !tools.files.has_models && !a.fast { FALLBACK_NOTE.clone() }
+        else if !options.models || !(a.device is .Auto) || std.os.target() != .MacOs || !tools.models.missed_graphics(c.wanted) { "" }
+        else if tools.files.has_graphics { FAILED_NOTE.clone() }
+        else { MISSING_NOTE.clone() }
     let docling.pdf.Converted { doc: d, .. } = c
     d.set_hash(docling.hash_of(data))
     d
@@ -132,4 +140,8 @@ fn for_folder(a: Args, text: str) -> str {
 }
 
 /// What to know if the fast mode was not asked for.
-priv const FALLBACK_NOTE: str = "note: PDF files were read in the fast mode, because there are no models. 'bloodling models download' gets them, and --fast hides this note."
+priv const FALLBACK_NOTE: str = "PDF files were read in the fast mode, because there are no models. 'bloodling models download' gets them, and --fast hides this note."
+
+/// What to know if the processor did the work of the graphics processor.
+priv const MISSING_NOTE: str = "PDF files and images would be faster on the graphics processor. 'bloodling models download' sets it up, and --device cpu hides this note."
+priv const FAILED_NOTE: str = "the graphics processor failed, so the processor did the rest, which takes longer. If this happens again, 'bloodling models download' repairs damaged files, and --device cpu hides this note."

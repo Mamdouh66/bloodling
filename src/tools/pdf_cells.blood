@@ -37,7 +37,8 @@ pub fn main() -> u8 fails { std.sys.IoError } {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let args = std.os.args()
         let data = std.sys.Fs.read(args[2])?
-        let file = docling.pdf.File.open(docling.pdf.Options { program: args[0].clone(), library: args[1].clone(), folder: "" }, data) catch {
+        let all = docling.pdf.Readers.new(1)
+        let file = docling.pdf.File.open(docling.pdf.Options { program: args[0].clone(), library: args[1].clone(), folder: "" }, data, all) catch {
             docling.pdf.Late {} => return 1
             e => {
                 std.sys.Stdio.eprintln("$e")

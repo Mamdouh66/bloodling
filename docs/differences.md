@@ -15,6 +15,13 @@ Compared with docling-slim 2.159.2 and docling-core 2.110.0. What is missing alt
   the document.
 - **PDF.** The JSON has no images of whole pages. Docling puts one there for each page and prints it only in some
   formats. Pictures have their image data as in Docling. More is in [pdf.md](pdf.md#differences-from-docling).
+- **PDF files and images on a Mac.** The layout model runs on the graphics processor, and on the processor where that is not
+  possible, on Linux, and for a single page. The positions it gives then differ in the last digits. We converted 205 PDF
+  files, scans and pictures in both ways. Markdown, HTML, text and chunks were the same for all of them. The JSON of 184
+  was not: some positions in it differ, by at most 0.005 points. `--device cpu` always takes the processor.
+- **Invisible notes in PDF files.** Some articles still have the notes of the publisher to the author in the file, as text that
+  no reader shows. Docling prints them in the middle of the sentence. Here they are left out. The invisible text of a scan
+  stays. More is in [pdf.md](pdf.md#invisible-text).
 - **Pages that are pictures.** If most text of a page is in pictures, as in a photo of a bill, Markdown, HTML, text and
   chunks have it after the picture. Docling leaves it out. The JSON is the same. More is in [pdf.md](pdf.md#text-in-pictures).
 - **Reading order of PDF files and images.** It has other rules than in Docling. On scans with two columns Docling often

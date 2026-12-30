@@ -47,6 +47,7 @@ priv fn write_program(path: str, script: str) needs { std.sys.Fs, std.sys.Proces
 
 test "broken answers of the reader are errors" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
+        let all = Readers.new(2)
         let dir = std.r#test.TempDir.with_prefix("reader")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let program = "${dir.path()}/reader"
@@ -64,7 +65,7 @@ test "broken answers of the reader are errors" {
         for (reply, right) in cases {
             // The question about the file is 16 bytes and the file, the one about a page 12 bytes.
             write_script(program, [(20, answer_of(4, [1, 0, 0, 0])), (12, reply.clone())])?
-            let f = File.open(Options { program: program.clone(), folder: "" }, "%PDF")?
+            let f = File.open(Options { program: program.clone(), folder: "" }, "%PDF", all)?
             defer (move f).close()
             assert f.pages == 1
             assert (try { let _ = f.raster(1, 1.0)?; true } catch { Late {} => false, _ => false }) == right
@@ -74,18 +75,19 @@ test "broken answers of the reader are errors" {
 
 test "a reader that failed gets no other question" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
+        let all = Readers.new(2)
         let dir = std.r#test.TempDir.with_prefix("reader")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let program = "${dir.path()}/reader"
         let image = picture_of(1, 1, [1, 2, 3])
         // The answer to the first question is damaged, the one to the second is good.
         write_script(program, [(20, answer_of(4, [1, 0, 0, 0])), (12, answer_of(0xFFFF_FFFF_FFFF_FFFF, [])), (12, answer_of(image.len(), image))])?
-        let f = File.open(Options { program: program.clone(), folder: "" }, "%PDF")?
+        let f = File.open(Options { program: program.clone(), folder: "" }, "%PDF", all)?
         defer (move f).close()
         for _ in 0..2 { assert (try { let _ = f.raster(1, 1.0)?; "" } catch { Late {} => "late", docling.Error.Malformed { what } => what, _ => "" }) == CRASHED }
         // Every page of a file that is late is late, even if the reader had to leave a question open.
         write_script(program, [(20, answer_of(4, [1, 0, 0, 0]))])?
-        let f = File.open(Options { program: program.clone(), folder: "", seconds: .Some(3.0) }, "%PDF")?
+        let f = File.open(Options { program: program.clone(), folder: "", seconds: .Some(3.0) }, "%PDF", all)?
         defer (move f).close()
         for _ in 0..2 { assert (try { let _ = f.raster(1, 1.0)?; "" } catch { Late {} => "late", _ => "error" }) == "late" }
     }
@@ -132,6 +134,50 @@ test "broken answers of the model process are errors, and nobody waits for late 
     }
 }
 
+test "after a failure on the graphics processor the processor does the layout of all pages" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("graphics")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let program = "${dir.path()}/server"
+        let page = Raster { width: 1, height: 1, page_width: 1.0, page_height: 1.0, rgb: [1, 2, 3] }
+        // Every process writes down the question that it was started for.
+        let take = "/bin/dd bs=1 count=31 >/dev/null 2>&1; printf"
+        let good = "$take '${octal(answer_of(0, []))}'"
+        let refused = answer_of(2, [97, 98]).view_of().to_vec()
+        refused[0] = 2
+        // A crash, an error, an answer that makes no sense, and one that is right.
+        for (graphics, asked) in [("exit 1", "41"), ("$take '${octal(refused)}'", "41"), ("$take '${octal(answer_of(1, [0]))}'", "41"), ("$good; $good", "4")] {
+            write_program(program, "#!/bin/sh\nprintf $$3 >>${dir.path()}/asked\nif [ $$3 = 4 ]; then $graphics; else $good; $good; fi\nexec /bin/sleep 9\n")?
+            let m = docling.models.open(program, "", docling.models.Options { graphics: true })
+            defer (move m).close()
+            let pace = Pace.new()
+            defer (move pace).close()
+            for _ in 0..2 { assert m.layout(page, pace)?.is_some() }
+            assert std.sys.Fs.read_text("${dir.path()}/asked")? == asked
+            std.sys.Fs.remove("${dir.path()}/asked")?
+        }
+    }
+}
+
+test "one page in a run goes to the processor, and everything else to the graphics processor" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("graphics")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let program = "${dir.path()}/server"
+        let asked = "${dir.path()}/asked"
+        write_program(program, "#!/bin/sh\nprintf $$3 >>$asked\n: >${dir.path()}/ready\nexec /bin/sleep 9\n")?
+        for (graphics, single, pages, question) in [(true, true, 1u32, "1"), (true, true, 2, "4"), (true, false, 1, "4"), (false, false, 2, "1")] {
+            let m = docling.models.open(program, "", docling.models.Options { graphics, single })
+            defer (move m).close()
+            // Only the first file starts a process.
+            for _ in 0..2 { m.prepare(pages) }
+            while !(std.sys.Fs.exists("${dir.path()}/ready")?) { let _ = try std.tasks.sleep(std.time.millis(5)) }
+            assert std.sys.Fs.read_text(asked)? == question
+            for name in ["asked", "ready"] { std.sys.Fs.remove("${dir.path()}/$name")? }
+        }
+    }
+}
+
 test "a helper that writes without end instead of reading is ended at once" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         let command = std.sys.command("cat")
@@ -148,6 +194,7 @@ test "a helper that writes without end instead of reading is ended at once" {
 
 test "table cells that go out of bounds when scaled back are refused" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
+        let all = Readers.new(2)
         let dir = std.r#test.TempDir.with_prefix("table-scale")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let reader = "${dir.path()}/reader"
@@ -164,7 +211,7 @@ test "table cells that go out of bounds when scaled back are refused" {
         let reply = answer_of(body.len(), body)
         for (share, ok) in [((1.0f32, 1.0f32), true), ((0.1, 0.1), false)] {
             write_script(server, [(71, reply.clone())])?
-            let file = File.open(Options { program: reader.clone(), folder: "" }, "%PDF")?
+            let file = File.open(Options { program: reader.clone(), folder: "" }, "%PDF", all)?
             defer (move file).close()
             let models = docling.models.open(server.clone(), "", docling.models.Options {})
             defer (move models).close()

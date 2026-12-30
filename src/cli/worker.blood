@@ -39,16 +39,16 @@ priv fn take_text(mut r: std.bytes.Reader) -> Option<str> {
     (try std.text.from_utf8_slice(r.take(n) ?? return .None)).ok()
 }
 
-/// The states in a record: the job starts, its outputs, its error, what is missing in the outputs, and that a PDF
-/// file was read without models because there are none.
+/// The states in a record: the job starts, its outputs, its error, what is missing in the outputs, and what to know about
+/// the way it was read.
 priv const STARTED: u64 = 0
 priv const DONE: u64 = 1
 priv const FAILED: u64 = 2
 priv const WARNING: u64 = 3
-priv const FALLBACK: u64 = 4
+priv const NOTE: u64 = 4
 priv const STATES: u64 = 5
 
-/// Each record has a job number and a state, and the length of the following error, output or warning.
+/// Each record has a job number and a state, and the length of what follows.
 /// The parent ignores an incomplete last record if the child dies during a write.
 priv fn report(k: u64, result: Option<Outcome>) needs { std.sys.Stdio } fails { std.sys.IoError } {
     let o = match result { .Some(o) => o, .None => { put_header(k, STARTED, 0)?; return } }
@@ -56,7 +56,10 @@ priv fn report(k: u64, result: Option<Outcome>) needs { std.sys.Stdio } fails { 
         put_header(k, WARNING, o.warning.len())?
         std.sys.Stdio.write_out(o.warning)?
     }
-    if o.fallback { put_header(k, FALLBACK, 0)? }
+    if !o.note.is_empty() {
+        put_header(k, NOTE, o.note.len())?
+        std.sys.Stdio.write_out(o.note)?
+    }
     if !o.error.is_empty() {
         put_header(k, FAILED, o.error.len())?
         std.sys.Stdio.write_out(o.error)?
@@ -86,7 +89,9 @@ priv fn worker(a: Args, jobs: [Job], formats: [Wanted], renderer: str, tokenizer
     let pipe = std.sync.Mutex.new(false)
     // All threads share the processes with models.
     let tools = PdfTools.new(a, jobs)
+    tools.models.readers.to_come.store(jobs.len(), .Relaxed)
     let _ = std.tasks.for_n_bounded(jobs.len(), threads, |k| {
+        tools.models.readers.to_come.fetch_sub(1, .Relaxed)
         pipe.with { mut failed =>
             if (try report(k, .None)) is .Err(_) { failed = true }
         }

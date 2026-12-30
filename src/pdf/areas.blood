@@ -13,17 +13,31 @@ priv const GROW_AFTER: f32 = 10.0
 /// Comparisons with words and lines of text on one page. No page of Docling's test files needs a hundredth of them.
 priv const MAX_COMPARISONS: u64 = 300_000_000
 
-/// The areas of a page where text can be missing in the file. `regions` is what the layout model found, before any
+/// The regions of a page where text can be missing in the file. `regions` is what the layout model found, before any
 /// clean-up.
-fn areas_to_read(page: Page, regions: [Region]) -> Vec<Rect> {
+fn regions_to_read(page: Page, regions: [Region]) -> Vec<Region> {
     let seen: Vec<Rect> = []
     let hidden: Vec<Rect> = []
     for i in 0..page.lines.len() { if page.styles[i].hidden { hidden.push(page.lines[i].rect) } else { seen.push(page.lines[i].rect) } }
     let left = MAX_COMPARISONS
     let shapes = join_overlapping(page.shapes, mut left)
-    let wanted: Vec<Rect> = []
-    for r in regions { if needs_reading(r.rect, page, seen, hidden, shapes, mut left) { wanted.push(r.rect) } }
-    join_areas(wanted, page.width, page.height)
+    let wanted: Vec<Region> = []
+    for r in regions { if needs_reading(r.rect, page, seen, hidden, shapes, mut left) { wanted.push(r) } }
+    wanted
+}
+
+/// Whether these regions are parts of the figures of an article, on a page whose exports have no text of its pictures (see
+/// `reads_pictures`). Then only JSON and chunks have the text there. A table in a figure is in all exports.
+fn in_figures(page: Page, regions: [Region], places: [Region]) -> bool {
+    let layout = arrange(page, regions)
+    let figures: Vec<Rect> = []
+    let article = false
+    for id in layout.top {
+        let c = layout.clusters[id.to_u64()]
+        if c.label == .Picture { figures.push(c.rect) }
+        if c.label == .Caption || (c.label == .SectionHeader && !page.is_scan()) { article = true }
+    }
+    article && places.all({ p => !is_table(p.label) && figures.any({ f => p.rect.inside(f) > OVERLAP }) })
 }
 
 /// Join drawings whose boxes overlap, and go on with the box around them. So a frame takes everything that is inside it.

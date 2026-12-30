@@ -12,7 +12,7 @@ An image is a page without any text in the file. A TIFF file can have several.
 |---|---|---|
 | `pdfium`, `page`, `serve` | loads PDFium with `dlopen` and reads pages, in the reader process | |
 | `show` | answers the same questions about an image, without PDFium | `image_backend.py` |
-| `file`, `wire` | the other side: starts the reader and asks it for pages and pixels | |
+| `file`, `wire` | the other side: starts the readers and asks them for pages and pixels | |
 | `pace` | the time that a file has | |
 | `pipe` | sends questions to a helper process and takes the answers, with a time limit | |
 | `cells`, `heights` | words and lines from characters, and how high they are | docling-parse 7.29 |
@@ -35,7 +35,7 @@ The models for layout, tables and text recognition are in `src/models/`. [models
 
 ## With and without models
 
-`bloodling models download` gets PDFium and the models. What is there decides what happens:
+`bloodling models download` gets PDFium and the models, and with `--fast` only PDFium. What is there decides what happens:
 
 | There is | PDF file | Image |
 |---|---|---|
@@ -57,10 +57,15 @@ PDFium. The reasons:
 
 - PDFium is C++ that reads files from anywhere. If it crashes, hangs or takes too much memory, one file fails. The
   other files go on, and so do models that are already loaded.
-- PDFium has one global state and is not made for several threads. With one process for each file, several files can
-  still be read at the same time.
+- PDFium has one global state and is not made for several threads. With several processes, several files can still be
+  read at the same time, and several pages of one file.
 
-The document and its password go through standard input. The environment of the process is empty. The converter doesn't
+A file starts with one reader and gets another one for each 80 milliseconds that it takes, as long as its pages wait.
+In a folder this begins when all files have started. `--threads` limits the readers of all files together. One file has at
+most eight, which together have no more than 256 MB of copies of it in memory. So most files keep one, and a file with large
+pictures gets more. The output is the same with any number of them.
+
+The document and its password go through standard input. The process gets nothing from the environment. The converter doesn't
 trust the answers: it checks every length, position and size, and an answer with anything after its end is an error.
 
 A helper process ends when the process that started it is gone, however that ended. It looks five times a second, also
@@ -72,7 +77,8 @@ typed it. The processes that Bloodling starts itself get it through a pipe.
 
 ## The model processes
 
-The models run in processes of their own, which all files of a run share. There is one for every four threads that
+The models run in processes of their own, which all files of a run share. On a Mac one of them has only the layout model, which
+runs [on the graphics processor](models.md#the-graphics-processor-of-a-mac). Of the others there is one for every four threads that
 `--threads` allows, or for every four cores, but no more than one for each 8 GB of memory in the computer. Each starts only
 when all others are busy. A file has one page more in work than there are such processes, so that PDFium draws the next page
 while the models look at others. The pages come together in their order, and the output is the same as with one page at a
@@ -85,13 +91,13 @@ time.
   a container, so in one with 2 GB this happens. The output is right, but `--threads 4` is faster there.
 - If several pages fail, the error is the one of the first.
 
-On a Mac with Apple silicon a model process needs about 330 MB for the layout and 660 MB from the first table on. For
-the scans we measured it was 0.6 GB with the text recognition of macOS, and up to 1.4 GB with RapidOCR. On a Mac with 14
-cores and 48 GB there are three. All processes together then took 3.0 GB for the 20 PDF files of Docling's tests, 2.3 GB
-with `--threads 8` and 1.3 GB with `--threads 4`. The system may count up to 150 MB more for the weights of the models,
-which are not copied but read from their files. The reader and the converter together stay below 200 MB for ordinary
-pages. They take 500 MB or more for an image without a resolution, such as a photo, because its page image has nearly 40
-million pixels then.
+On a Mac with Apple silicon a model process needs about 330 MB for the layout and 660 MB from the first table on. For the scans
+we measured it was 0.6 GB with the text recognition of macOS, and up to 1.4 GB with RapidOCR. On a Mac with 14 cores and 48 GB
+there are three. All processes together then take 2.6 GB for the 20 PDF files of Docling's tests, 2.0 GB with `--threads 8` and
+1.5 GB with `--threads 4`. The system may count up to 150 MB more for the
+weights of the models, which are not copied but read from their files. The reader and the converter together stay below 200 MB
+for ordinary pages. They take 500 MB or more for an image without a resolution, such as a photo, because its page image has
+nearly 40 million pixels then.
 
 | Limit | Value |
 |---|---|
@@ -99,7 +105,7 @@ million pixels then.
 | Time for a file | none. `--document-timeout SECONDS` sets one |
 | Time for one answer | 60 seconds for the reader, 10 minutes for a model |
 | Size of one answer | 512 MB |
-| Memory of the reader | 2 GB and twice the size of the file |
+| Memory of a reader | 2 GB and twice the size of the file |
 | Characters and objects of a page | 2 million and 1 million, the rest is ignored |
 | Positions on a page | 10 million points. What is further away is left out |
 | Pixels of an image file | 67 million for each page |
@@ -247,6 +253,11 @@ all of this is true:
 - The page has no heading, unless it is a scan or an image file. The model takes some captions for headings.
 - At least half of the lines in the pictures have a letter. In a chart most lines are the numbers of its axes.
 
+On a page with a caption, or with a heading if it is no scan, the pictures are the figures of an article. If the only text
+that is missing in the file is in such figures, it is read only for `--to json` and `--to chunks`, and after everything else
+on the page. So the other outputs are the same whichever formats you ask for, and labels at the edge of a figure don't get
+into the text beside it. A table in a figure is always read.
+
 `--to chunks` has this text too. The JSON is the same as Docling's: the lines are children of the picture. It does not
 tell that they were in the other outputs, so converting the JSON to Markdown leaves them out again.
 
@@ -258,6 +269,20 @@ with the text. Of 61 pages that we drew as pictures, it adds text on two slides 
 The lines keep the order of the file, or that of text recognition, which goes from row to row. So columns beside each other
 in a photo are mixed line by line. The rules for the reading order would keep columns together, but they pull the rows of
 tables apart.
+
+## Invisible text
+
+A PDF file can have text that paints nothing. That is how the text of a searchable scan lies on its image. Some articles have
+the notes of the publisher to the author in the same form, such as "AU: Please confirm that all heading levels are
+represented correctly". Such text is left out if all of this is true:
+
+- It is less than half of the text of its page.
+- Neither it nor the invisible text next to it lies on an image or a drawing. Straight lines don't count.
+- No text of the page is a clip path, which something else can show through.
+
+In doubt it stays, with and without models. 4 of 134 open PDF files had such notes, all from PLOS. We made 48 searchable
+scans with Tesseract, also with the image cut into strips and tiles, with a stamp on it, and between ordinary pages. The
+output was the same with and without this rule for all of them.
 
 ## The fast mode
 
@@ -281,9 +306,9 @@ Everything after the regions is the same code as with models. These files come o
 - Tax forms, slides and cheat sheets with many small boxes keep their text, but often in the wrong groups.
 - Formulas and program code are plain text.
 
-On articles of journals its scores are [as good as those of the full mode](#against-the-publishers-text) or better, because
-the lines of their tables are drawn and their headings are set in bold. Part of the lead in text and order comes from the
-comparison itself: the fast mode calls more of the small print on first pages a footnote, and footnotes don't count there.
+On articles of journals its text is nearly [as good as that of the full mode](#against-the-publishers-text). It finds fewer
+headings and less of the tables. On the articles of six journals that we worked with it was better in most scores, because the
+lines of their tables are drawn and their headings are set in bold. This did not hold for articles of other journals.
 
 ## Differences from Docling
 
@@ -294,6 +319,9 @@ comparison itself: the fast mode calls more of the small print on first pages a 
 - [Headings](#headings) have levels.
 - A table or a picture between two list items ends the list. In Docling the items after it come before it.
 - A caption finds its picture or table also if there is text on the edge of the picture in between, such as a label.
+- [Notes that no reader shows](#invisible-text) are left out.
+- A link on its own next to a figure or a table, as some journals print it, does not go into the paragraph that runs around
+  them. In Docling it does, and the paragraph ends there.
 - Pages that were scanned on their side or upside down [are turned](#turned-pages) before the models see them. Docling has an
   option for that, `detect_orientation`, which is off.
 - Where two parts for OCR overlap, Docling can have a line twice, or once more cut off. Here it is there once.
@@ -357,12 +385,21 @@ The low scores have these reasons:
 
 ### Against the publisher's text
 
-Docling's output is not the truth. So we took 60 articles of six journals, ten from each, with an open license and the XML of
-the publisher: Journal of Open Source Software, Journal of Open Source Education, PLOS ONE, PLOS Computational Biology, BMC
-Public Health and Journal of Medical Case Reports. 30 of them, the open ones, were in view while we worked. The other 30 were
-held back. When the code was final, an agent that had not worked on it converted and scored them once. The tables in the
-[README](../README.md#pdf-files-and-scans) are from this held half. All programs ran with their default options, Docling
-2.159.2 on macOS 26.5.2.
+Docling's output is not the truth. So we compare with the XML of the publishers, too.
+
+**The check of beta.5** took 58 articles of ten other journals and in five other languages than English. The tables are in the
+[README](../README.md#pdf-files-and-scans), and the rule, every group and the reasons in
+[tests/compat/pdf/fresh.md](../tests/compat/pdf/fresh.md). The text of the full mode is as good as Docling's: the difference is
++0.1 points for English articles, and the middle 95 % of new samples go from -0.4 to +0.6. Headings with their level are 31 to
+53 points better in English. In the other languages that is not sure. The grid of English tables is 0.2 to 2.8 points worse. The
+fast mode finds 1 to 9 points fewer headings of the English articles than the full mode, and 2 to 29 points less of the
+text in tables. beta.4 has the same scores as beta.5, except for 0.1 points or less in the text of four articles.
+
+**The check of beta.4**, below, had better results. We took 60 articles of six journals, ten from each, with an open license
+and the XML of the publisher: Journal of Open Source Software, Journal of Open Source Education, PLOS ONE, PLOS Computational
+Biology, BMC Public Health and Journal of Medical Case Reports. 30 of them, the open ones, were in view while we worked. The
+other 30 were held back. When the code was final, an agent that had not worked on it converted and scored them once. All
+programs ran with their default options, Docling 2.159.2 on macOS 26.5.2.
 
 | Open / held articles | Docling | Bloodling | Bloodling `--fast` |
 |---|---:|---:|---:|
@@ -391,16 +428,16 @@ held back. When the code was final, an agent that had not worked on it converted
 - Lists and tables count only for articles that have them. In six of the held articles without lists Docling finds some, and
   the fast mode in one. Docling and the full mode find a table in one article that has none.
 
-How sure is this? We drew new samples from the 30 held articles, over and over, and looked at the middle 95 % of the results.
-Against Docling, the full mode is better by 0.4 to 2.5 points for text, 0.2 to 2.5 for order, 26 to 46 for headings with their
-level, and 2 to 21 for list items. For tables and for headings that are found, the results go both ways or are equal. The
-fast mode is better by 1.5 to 4.3 points for text and finds 1 to 5 points fewer headings. Its lead for tables on the open
-articles did not show again on the held ones. On held scans the full mode is better by 0.2 to 5.4 points for text and by 0
-to 2.9 for order.
+How sure is this? For both checks we drew new samples of the articles, over and over, and looked at the middle 95 % of the
+results. In the check of beta.4 the full mode is better than Docling by 0.4 to 2.5 points for text, 0.2 to 2.5 for order, 26 to
+46 for headings with their level, and 2 to 21 for list items. For tables and for headings that are found, the results go both
+ways or are equal. The fast mode is better by 1.5 to 4.3 points for text and finds 1 to 5 points fewer headings. Its lead for
+tables on the open articles did not show again on the held ones. On held scans the full mode is better by 0.2 to 5.4 points for
+text and by 0 to 2.9 for order.
 
-What this does not show: other kinds of documents, and other languages than English. For 78 more PDF files that we held back,
-such as invoices, forms, slides and papers, there is only Docling's output to compare with, without OCR. The text of the full
-mode agrees with it by 83 of 100, that of the fast mode by 60. Where Docling finds 32 tables in five invoices, the fast mode
+What neither check shows: other kinds of documents. For 78 more PDF files that we held back for beta.4, such as invoices,
+forms, slides and papers, there is only Docling's output to compare with, without OCR. The text of the full mode agrees with
+it by 83 of 100, that of the fast mode by 60. Where Docling finds 32 tables in five invoices, the fast mode
 finds 9, and 10 instead of 32 in five files made of tables. It refuses 8 of the 78 files, and the full mode refuses 1.
 
 The scans are pages of 20 articles of each half, drawn with 200 and 300 dots per inch. Six of the pages are there again,

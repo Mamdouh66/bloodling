@@ -5,6 +5,10 @@ priv fn box(l: f32, t: f32, r: f32, b: f32) -> Rect { Rect { l, t, r, b } }
 
 priv fn shown(boxes: Vec<Rect>) -> str { std.text.join(boxes.map { r => "${r.l.to_i64()},${r.t.to_i64()},${r.r.to_i64()},${r.b.to_i64()}" }, " ") }
 
+priv fn read_boxes(page: Page, regions: [Region]) -> Vec<Rect> { join_areas(regions_to_read(page, regions).map { r => r.rect }, page.width, page.height) }
+
+priv fn read_line(text: str, l: f32, t: f32, r: f32, b: f32) -> TextCell { TextCell { rect: box(l, t, r, b), text: text.clone(), ocr: true } }
+
 test "areas for OCR grow, and those that meet become one" {
     let one = box(40.0, 50.0, 60.0, 60.0)
     assert shown(join_areas([box(40.4, 50.6, 60.5, 70.4)], 200.0, 300.0)) == "31,42,70,80"
@@ -26,7 +30,7 @@ priv fn is_read(lines: Vec<Rect>, move shapes: Vec<Rect>, move bitmaps: Vec<Rect
     page.words = lines.map { r => TextCell { rect: r, text: "text" } }
     page.shapes = shapes
     page.bitmaps = bitmaps
-    !areas_to_read(page, [Region { label: .Text, rect: box(100.0, 100.0, 300.0, 200.0), score: 0.9 }]).is_empty()
+    !read_boxes(page, [Region { label: .Text, rect: box(100.0, 100.0, 300.0, 200.0), score: 0.9 }]).is_empty()
 }
 
 test "a region goes through OCR if the file has no text for what is drawn" {
@@ -65,18 +69,18 @@ test "text that cannot be seen does not keep a region from OCR, and no gap in a 
     page.words = [line("a", 110.0, 110.0, 150.0, 120.0), line("scan", 200.0, 110.0, 290.0, 120.0)]
     let gap = Region { label: .Picture, rect: box(160.0, 105.0, 190.0, 125.0), score: 0.6 }
     let all = Region { label: .Text, rect: box(105.0, 105.0, 295.0, 125.0), score: 0.9 }
-    assert areas_to_read(page, [all]).is_empty()
-    assert shown(areas_to_read(page, [all, gap])) == "151,96,200,135"
+    assert read_boxes(page, [all]).is_empty()
+    assert shown(read_boxes(page, [all, gap])) == "151,96,200,135"
     // A word that cannot be seen lies in the gap.
     page.lines.push(line("of", 165.0, 110.0, 185.0, 120.0))
     page.styles.push(Style { font: 0, size: 10.0, uniform: true, hidden: true, turn: 0 })
     page.words.push(line("of", 165.0, 110.0, 185.0, 120.0))
-    assert shown(areas_to_read(page, [all, gap])) == "151,96,200,135"
+    assert shown(read_boxes(page, [all, gap])) == "151,96,200,135"
     page.styles[1].hidden = false
-    assert areas_to_read(page, [all, gap]).is_empty()
+    assert read_boxes(page, [all, gap]).is_empty()
     page.styles[0].hidden = true
     page.styles[1].hidden = true
-    assert areas_to_read(page, [all]).len() == 1
+    assert read_boxes(page, [all]).len() == 1
 }
 
 test "the text in the picture that fills a photo is in the exports, but not in the JSON as text of the page" {
@@ -91,6 +95,38 @@ test "the text in the picture that fills a photo is in the exports, but not in t
     // With a caption the picture is a figure, also in a scan.
     let captioned = [named(.Caption, 38.0, 18.0, 202.0, 34.0, 0.9), named(.Picture, 10.0, 60.0, 590.0, 790.0, 0.9)]
     assert markdown(page, arrange(page, captioned))? == "Invoice\n\n<!-- image -->"
+}
+
+test "text that is only in the figures of an article is read last and changes nothing else" {
+    let page = page_of([line("Figure 1. Growth", 40.0, 420.0, 200.0, 432.0), line("Years", 200.0, 380.0, 230.0, 392.0)])
+    page.words = page.lines.clone()
+    page.bitmaps = [box(40.0, 100.0, 400.0, 400.0)]
+    let figure = named(.Picture, 40.0, 100.0, 400.0, 400.0, 0.9)
+    let caption = named(.Caption, 38.0, 418.0, 202.0, 434.0, 0.9)
+    let label = named(.Text, 60.0, 120.0, 160.0, 134.0, 0.9)
+    let regions = [figure, caption, label]
+    let places = regions_to_read(page, regions)
+    assert places.len() == 2 && in_figures(page, regions, places)
+    // Without the caption it can be a photo of a bill. The bitmap can also have text beside the figure, and tables in it are in the exports.
+    assert !in_figures(page, [figure, label], places)
+    assert !in_figures(page, regions, [figure, named(.Text, 60.0, 380.0, 400.0, 480.0, 0.9)])
+    assert !in_figures(page, regions, [figure, named(.Table, 60.0, 180.0, 400.0, 280.0, 0.9)])
+    // On a scan a heading is no sign of an article.
+    let headed = [figure, named(.SectionHeader, 38.0, 418.0, 202.0, 434.0, 0.9)]
+    assert in_figures(page, headed, [figure])
+    page.bitmaps = [box(0.0, 0.0, 600.0, 800.0)]
+    assert !in_figures(page, headed, [figure]) && in_figures(page, regions, [figure])
+
+    let before = markdown(page, arrange(page, regions))?
+    let layout = arrange(page, regions)
+    let read = page.clone()
+    // The second line begins in the figure and ends in the margin.
+    merge_ocr(mut read, [read_line("Height", 62.0, 121.0, 158.0, 133.0), read_line("12 cm", 380.0, 200.0, 580.0, 212.0)])
+    put_into_figures(mut layout, read, arrange(read, regions))
+    let texts: Vec<str> = []
+    for c in layout.clusters { for part in c.read { texts.push(part.text.clone()) } }
+    assert std.text.join(texts, "|") == "Years|Height"
+    assert markdown(page, layout)? == before && !before.contains("12 cm")
 }
 
 /// Whether a page with these lines in a picture, and this text beside it, has the lines in the exports.

@@ -9,8 +9,9 @@ pub struct DownloadError { pub what: str }
 priv const MAX_UNPACKED: u64 = 1_073_741_824
 
 /// What to download. The models that read text in most languages always come, but not to a Mac, which can read it without.
-/// Those for `languages` come too.
-priv fn wanted_files(languages: [str], fast_tables: bool, mac: bool) -> Vec<File> needs { std.sys.Env } fails { docling.Error } {
+/// Those for `languages` come too. `no_models` leaves only what the fast mode needs.
+priv fn wanted_files(languages: [str], fast_tables: bool, no_models: bool, mac: bool) -> Vec<File> needs { std.sys.Env } fails { docling.Error } {
+    if no_models { return [PDFIUM.file()?] }
     let files: Vec<File> = [ONNX_RUNTIME.file()?, PDFIUM.file()?, LAYOUT.clone(), TABLES[0].clone()]
     if fast_tables { files.push(TABLES[1].clone()) }
     let wanted: Vec<str> = if mac { [] } else { [""] }
@@ -19,14 +20,18 @@ priv fn wanted_files(languages: [str], fast_tables: bool, mac: bool) -> Vec<File
     files
 }
 
-/// Put every file that is missing or damaged into `dir`, and tell about each one on standard error.
-pub fn download(dir: str, languages: [str], fast_tables: bool) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.os.Libc } fails { docling.Error, DownloadError } {
-    let files = wanted_files(languages, fast_tables, std.os.target() == .MacOs)?
+/// Put every file that is missing or damaged into `dir`, and tell about each one on standard error. With `graphics`, `program`,
+/// which is this one, then compiles the layout model for the graphics processor.
+pub fn download(program: str, dir: str, languages: [str], fast_tables: bool, no_models: bool, graphics: bool) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks, std.os.Libc } fails { docling.Error, DownloadError } {
+    let files = wanted_files(languages, fast_tables, no_models, std.os.target() == .MacOs)?
     make_folders(dir) catch { std.sys.IoError { .. } => fail DownloadError { what: "$dir: cannot create this folder" } }
     refuse_open(dir)?
     // Two downloads at once would write to the same files.
     let lock = std.sys.Fs.lock_path("$dir/download") catch { std.sys.IoError { .. } => fail DownloadError { what: "$dir: cannot write to this folder" } }
     defer (move lock).release()
+    if graphics { remove_copies(program) }
+    let compiles = graphics && !is_ready(program, dir)
+    if compiles { std.sys.Stdio.eprintln("$NAME: comes last and takes $COMPILED_SIZE MB more on the disk. --device cpu leaves it out") }
     for file in files {
         refuse_open(std.path.parent(std.path.join(dir, file.path)) ?? dir)?
         if (try checked(dir, file)) is .Ok(map) {
@@ -38,6 +43,18 @@ pub fn download(dir: str, languages: [str], fast_tables: bool) needs { std.sys.F
         try { fetch(dir, file)? } catch {
             std.sys.IoError { path, .. } => fail DownloadError { what: "$path: cannot write this file" },
             DownloadError { what } => fail DownloadError { what },
+        }
+    }
+    if !graphics { return }
+    if !compiles {
+        std.sys.Stdio.eprintln("$NAME: already there")
+        return
+    }
+    std.sys.Stdio.eprintln("$NAME: Core ML compiles it, which takes some seconds")
+    try { prepare_graphics(program, dir)? } catch {
+        std.sys.IoError { path, .. } => fail DownloadError { what: "$path: cannot write this file" },
+        docling.Error.Malformed { what } | docling.Error.Unsupported { what } | docling.Error.TooLarge { what } => {
+            std.sys.Stdio.eprintln("$NAME: does not work on this Mac, so the processor does its work. The reason: $what")
         }
     }
 }

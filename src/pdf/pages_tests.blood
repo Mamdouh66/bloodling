@@ -12,8 +12,12 @@ ask() {
 }
 if [ "$1" = --bloodling-pdf-reader ]; then
     /bin/dd bs=1 count=20 >/dev/null 2>&1
+    echo >>readers
     /bin/cat count
-    while ask; do /bin/cat "$what-$n"; done
+    while ask; do
+        . ./reading
+        /bin/cat "$what-$n"
+    done
     exit
 fi
 echo >>processes
@@ -45,6 +49,7 @@ priv fn write_pages(dir: str, count: u32, steps: [(u32, str)]) -> Options needs 
     }
     let cases = ""
     for (no, step) in steps { cases = "$cases$no) $step;;\n" }
+    std.sys.Fs.write("$dir/reading", std.bytes.of_str(""))?
     write_program("$dir/program", PROGRAM.replace("DIR", dir).replace("STEPS", cases))?
     Options { program: "$dir/program", folder: "", ocr: .Nothing }
 }
@@ -82,6 +87,50 @@ test "pages come in their order, whichever is ready first" {
 
 /// Say that the page is not supported, for a reason of three letters.
 priv fn failing(why: str) -> str { "printf '\\2\\0\\0\\0\\3\\0\\0\\0\\0\\0\\0\\0$why'; exec /bin/sleep 9" }
+
+test "a file that takes long in the fast mode gets more readers, but only as many as there are threads" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        // The second number is how many files nobody has started to read.
+        for (threads, to_come, crash, want) in [(1u64, 0u64, "", "7 pages"), (3, 0, "", "7 pages"), (3, 1, "", "7 pages"), (3, 0, "[ $$n = 5 ] && exit 1", CRASHED)] {
+            let dir = std.r#test.TempDir.with_prefix("readers")?
+            defer std.r#test.TempDir.close_quiet(move dir)
+            let options = write_pages(dir.path(), 7, [])?
+            options.models = false
+            std.sys.Fs.write("${dir.path()}/reading", std.bytes.of_str("/bin/sleep .1\n$crash"))?
+            let models = docling.models.open("", "", docling.models.Options {}, threads)
+            defer (move models).close()
+            models.readers.to_come.store(to_come, .Relaxed)
+            let got = try {
+                let c = convert("%PDF", docling.Info { filename: "a.pdf", dir: "" }, options, models)?
+                for i in 0..c.doc.pages.len() { assert c.doc.pages[i].no == i.to_u32() + 1 }
+                "${c.pages} pages"
+            } catch { docling.Error.Malformed { what } => what, e => "$e" }
+            assert got == want
+            assert std.sys.Fs.read("${dir.path()}/readers")?.len() == (if to_come > 0 { 1 } else { threads }) && models.readers.spare.available_permits() == threads
+        }
+    }
+}
+
+test "a page that takes long to draw is drawn once, with less care" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let dir = std.r#test.TempDir.with_prefix("slow")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let options = write_pages(dir.path(), 1, [])?
+        let page = page_of([])
+        page.no = 1
+        page.slow = true
+        let bytes = encode_page(page)
+        std.sys.Fs.write("${dir.path()}/1-1", answer_of(bytes.len(), bytes).view_of().to_vec())?
+        let image = picture_of(2, 1, [1, 2, 3, 4, 5, 6])
+        std.sys.Fs.write("${dir.path()}/$ASK_QUICK_IMAGE-1", answer_of(image.len(), image).view_of().to_vec())?
+        let all = Readers.new(1)
+        let f = File.open(options, "%PDF", all)?
+        defer (move f).close()
+        assert f.page(1)?.slow
+        // The reader has no other image.
+        assert f.layout_image(1)?.width == 2 && f.raster(1, 2.0)?.width == 2
+    }
+}
 
 test "a page that fails has the same error as when it is alone, and the first one counts" {
     provide { std.sys.Host, std.tasks.PoolTasks } {

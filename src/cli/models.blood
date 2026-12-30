@@ -14,9 +14,17 @@ priv struct Download {
     languages: Vec<str>,
     @cli.Command(long: "fast-tables", help: "Also get the smaller table model")
     fast_tables: bool,
+    @cli.Command(long: "fast", help: "Get only PDFium, about 4 MB. That is all that --fast needs to read PDF files")
+    fast: bool,
+    @cli.Command(long: "device", value_name: "DEVICE", help: "cpu leaves out the layout model for the graphics processor of a Mac, which takes about 330 MB of disk space", default: "auto")
+    device: Device,
 }
 
-priv fn download(a: Download) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.os.Libc } {
+priv fn download(a: Download) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks, std.os.Libc } {
+    if a.fast && (a.fast_tables || !a.languages.is_empty()) {
+        say("error: --fast gets no models, so it does not go with --fast-tables or --ocr-lang")
+        return 2
+    }
     for l in a.languages {
         if (try docling.models.script_for(l)) is .Err(e) {
             say("error: ${message(e)}")
@@ -25,8 +33,9 @@ priv fn download(a: Download) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Pro
     }
     try {
         let dir = docling.models.folder(a.dir)?
-        docling.models.download(dir, a.languages, a.fast_tables)?
-        say("The models are in $dir")
+        let graphics = a.device is .Auto && std.os.target() == .MacOs && !a.fast
+        docling.models.download(std.sys.Process.self_path() ?? "", dir, a.languages, a.fast_tables, a.fast, graphics)?
+        say("${if a.fast { "PDFium is" } else { "The models are" }} in $dir")
         0
     } catch {
         docling.models.DownloadError { what } => { say("error: $what"); 1 }

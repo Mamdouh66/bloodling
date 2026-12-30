@@ -10,12 +10,13 @@ priv const BAD_PASSWORD: u32 = 2
 /// The answer is a text that says why.
 priv const REFUSED: u32 = 3
 
-/// What the converter asks for: the content of a page, its pixels, its image for the layout model, or the pixels of a part,
-/// with its place after the question.
+/// What the converter asks for: the content of a page, its pixels, its image for the layout model, the same without care for
+/// details, or the pixels of a part, with its place after the question.
 priv const ASK_PAGE: u32 = 1
 priv const ASK_RASTER: u32 = 2
 priv const ASK_LAYOUT_IMAGE: u32 = 3
-priv const ASK_PART: u32 = 4
+priv const ASK_QUICK_IMAGE: u32 = 4
+priv const ASK_PART: u32 = 5
 
 fn put_f32(mut out: std.bytes.Bytes, x: f32) { out.push_u32_le(x.to_bits()) }
 
@@ -74,6 +75,7 @@ fn encode_page(p: Page) -> std.bytes.Bytes {
         put_rect(mut out, l.rect)
         put_text(mut out, l.uri)
     }
+    out.push_byte(if p.slow { 1 } else { 0 })
     out
 }
 
@@ -154,6 +156,7 @@ fn decode_page(bytes: [u8]) -> Option<Page> {
     for _ in 0..take_count(mut r, 20) ?? return .None {
         links.push(Link { rect: take_rect(mut r) ?? return .None, uri: take_text(mut r) ?? return .None })
     }
+    let slow = r.bool() ?? return .None
     if r.remaining() > 0 { return .None }
-    .Some(Page { no, width, height, lines, styles, words, fonts, bitmaps, rules, shapes, bars, links })
+    .Some(Page { no, width, height, lines, styles, words, fonts, bitmaps, rules, shapes, bars, links, slow })
 }

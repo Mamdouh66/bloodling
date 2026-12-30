@@ -21,7 +21,7 @@ priv fn help(args: [str]) -> u8 needs { System, docling.pdf.Native, docling.mode
         // Without a library of its own the reader takes the one in the folder of the models.
         return docling.pdf.serve(if args[1].is_empty() { try docling.models.pdfium(args[2]) } else { .Ok(args[1].clone()) })
     }
-    if args[0] == docling.models.SERVER && args.len() == 3 { return docling.models.serve(args[1]) }
+    if args[0] == docling.models.SERVER && args.len() == 4 { return docling.models.serve(args[1], (std.text.parse_u64(args[2]) ?? 0).to_u32()) }
     if args[0] != WORKER { return 2 }
     let (given, jobs) = receive_jobs(std.sys.Stdio.read_all_bytes(2_147_483_647) ?? return 2) ?? return 2
     run(cli.parse<Args>(given)?, given, jobs, docling.latex.pdf_renderer())

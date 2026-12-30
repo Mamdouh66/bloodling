@@ -25,6 +25,8 @@ pub shareable extern service Native {
     @indirect fn describe_memory(fp: u64, allocator: i32, kind: i32, @ptr mut out: [u64]) -> u64
     @indirect fn register_allocator(fp: u64, env: u64, memory: u64, settings: u64) -> u64
     @indirect fn set_text(fp: u64, object: u64, key: std.ffi.CStr, value: std.ffi.CStr) -> u64
+    @indirect fn set_side(fp: u64, options: u64, name: std.ffi.CStr, value: i64) -> u64
+    @indirect fn add_provider(fp: u64, options: u64, name: std.ffi.CStr, @ptr keys: [u64], @ptr values: [u64], count: u64) -> u64
     @indirect fn create_session(fp: u64, env: u64, @ptr model: [u8], size: u64, options: u64, @ptr mut out: [u64]) -> u64
     @indirect fn create_tensor(fp: u64, allocator: u64, @ptr shape: [i64], rank: u64, kind: i32, @ptr mut out: [u64]) -> u64
     @indirect fn run(fp: u64, session: u64, options: u64, @ptr names: [u64], @ptr inputs: [u64], count: u64, @ptr out_names: [u64], out_count: u64, @ptr mut outputs: [u64]) -> u64
@@ -72,8 +74,10 @@ priv const RELEASE_OPTIONS: u64 = 100
 priv const MODEL_DETAILS: u64 = 111
 priv const FIND_DETAIL: u64 = 116
 priv const RELEASE_DETAILS: u64 = 118
+priv const SET_SIDE: u64 = 124
 priv const SET_CONFIG: u64 = 130
 priv const REGISTER_ALLOCATOR: u64 = 144
+priv const ADD_PROVIDER: u64 = 216
 
 /// Settings of every model that save memory and work, and change no result.
 priv const SETTINGS: [(str, str); 3] = [
@@ -175,6 +179,26 @@ priv fn Runtime.set_up(mut rt: Runtime, dir: str) needs { Native } fails { docli
     }
     rt.check(Native.create(rt.place(DEFAULT_ALLOCATOR), mut out))?
     rt.allocator = out[0]
+}
+
+/// Options for a model that runs on the graphics processor of a Mac. What Core ML makes of the model is in the folder `compiled`.
+fn Runtime.graphics_options(rt: Runtime, compiled: str) -> u64 needs { Native } fails { docling.Error } {
+    let out: [u64; 1] = [0]
+    rt.check(Native.get(rt.place(COPY_OPTIONS), rt.options, mut out))?
+    let options = out[0]
+    let status = provide { std.mem.Arena } {
+        let folder = std.ffi.CStr.from_str(compiled) ?? fail broken("the path has a zero byte")
+        let keys = [c"ModelFormat".as_ptr(), c"MLComputeUnits".as_ptr(), c"ModelCacheDirectory".as_ptr()]
+        let values = [c"MLProgram".as_ptr(), c"CPUAndGPU".as_ptr(), folder.as_ptr()]
+        // One page at a time. Core ML needs to know that before.
+        let status = Native.set_side(rt.place(SET_SIDE), options, c"batch", 1)
+        if status == 0 { status = Native.add_provider(rt.place(ADD_PROVIDER), options, c"CoreML", keys, values, 3) }
+        status
+    }
+    rt.check(status)?
+    // The fused form keeps its weights in another order, and Core ML would write them down as text.
+    provide { std.mem.Arena } { rt.set(options, "optimization.disable_specified_optimizers", "MatMulAddFusion")? }
+    options
 }
 
 /// The address of a function of the runtime.

@@ -1,89 +1,177 @@
-/// A file as the converter sees it: pages and pixels, fetched from the reader process. Several pages can ask for them at
-/// the same time.
+/// A file as the converter sees it: pages and pixels, fetched from reader processes. Several pages can ask for them at the
+/// same time.
 namespace docling.pdf
 
+/// What the files of a run share.
+pub struct Readers {
+    /// How many more readers there can be.
+    spare: std.sync.Semaphore
+    /// How many files nobody has started to read. Until they are, no file gets a second reader.
+    pub to_come: std.sync.Atomic<u64>
+}
+
+pub fn Readers.new(most: u64) -> Readers { Readers { spare: std.sync.Semaphore.new(most), to_come: std.sync.Atomic.new(0u64) } }
+
+priv fn Readers.are_all_started(r: Readers) -> bool { r.to_come.load(.Relaxed) == 0 }
+
 pub struct File {
-    priv reader: std.sync.Mutex<Reader>
+    /// To start another reader with.
+    priv options: view Options
+    priv document: view [u8]
+    priv all: view Readers
+    /// The readers without a question, and how many there are.
+    priv idle: std.sync.Mutex<Vec<Reader>>
+    priv free: std.sync.Semaphore
+    /// All readers of this file, how many there can be, and when the first one started.
+    priv started: std.sync.Atomic<u64>
+    priv most: u64
+    priv since: u64
+    priv drawn: std.sync.Mutex<Drawn>
     pub pages: u32
     pace: Pace
 }
 
-/// The process, and why it gave no proper answer. It must not get another question then, because its late answer could be
+/// A process, and why it gave no proper answer. It must not get another question then, because its late answer could be
 /// taken for the one to that.
-priv struct Reader { child: std.sys.IoChild, broken: Option<docling.Error> }
+priv struct Reader {
+    child: std.sys.IoChild
+    broken: Option<docling.Error> = .None
+    /// The last page that it had a question about. It may still know something about it.
+    page: u32 = 0
+}
+
+/// Pages that PDFium draws slowly.
+priv struct Drawn {
+    /// They have one pixel for each point. Twice the size takes three times as long.
+    slow: Vec<u32>
+    /// The last images of such pages, which are good enough for all questions.
+    kept: Vec<(u32, Raster)>
+}
 
 /// Seconds that the reader may take to open a file, and for each page.
 priv const PATIENCE: u64 = 60
 /// The largest answer: a page image of the largest size, or a page of dense text.
 priv const MAX_ANSWER: u64 = 536_870_912
+/// The bytes of images that stay for a second question. All pages that are in work together need less, and a large page is
+/// alone.
+priv const KEPT: u64 = 67_108_864
+/// Another reader takes 10 milliseconds to start, and reads the fonts of the file again. So there is one more for each time
+/// that the file takes this long, and none for most files.
+priv const WORTH: u64 = 80_000_000
+/// The most readers of a file. With more it is hardly done sooner.
+priv const MAX_READERS: u64 = 8
+/// Each reader has the file in memory. All those of a file may have this many bytes.
+priv const MAX_COPIES: u64 = 268_435_456
 
 priv const CRASHED: str = "the process that reads it crashed, or needs too much memory"
 
 /// The time that `Options.seconds` gives is over.
 pub struct Late {}
 
-/// Start a reader for a document.
-pub fn File.open(o: Options, data: [u8]) -> File needs { std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { docling.Error, Late } {
-    let until = match o.seconds { .Some(s) => std.sys.Clock.now() + (s * 1e9).to_u64(), .None => NEVER }
+/// Start a reader for a document, or wait until there can be one.
+pub fn File.open(o: Options, data: [u8], all: Readers) -> File from { o, data, all } needs { std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { docling.Error, Late } {
+    all.spare.acquire(1)
+    let since = std.sys.Clock.now()
+    let until = match o.seconds { .Some(s) => since + (s * 1e9).to_u64(), .None => NEVER }
+    let pace = Pace.new(until)
+    let (reader, pages) = start_reader(o, data, pace) catch {
+        e => {
+            (move pace).close()
+            all.spare.release(1)
+            fail e
+        }
+    }
+    File {
+        options: o, document: data, all, idle: std.sync.Mutex.new([reader]), free: std.sync.Semaphore.new(1), started: std.sync.Atomic.new(1u64), most: std.num.min(MAX_COPIES / (data.len() + 1), MAX_READERS), since
+        drawn: std.sync.Mutex.new(Drawn { slow: [], kept: [] }), pages, pace
+    }
+}
+
+/// A process that has read the document, and the number of pages.
+priv fn start_reader(o: Options, data: [u8], pace: Pace) -> (Reader, u32) needs { std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { docling.Error, Late } {
     let command = std.sys.command(o.program)
     command.args.push(READER.clone())
     command.args.push(o.library.clone())
     command.args.push(o.folder.clone())
     command.args.push("${std.sys.Process.pid()}")
-    // It needs nothing from the environment, not even the variables that change how libraries load.
-    command.env = .Some([])
+    // It needs nothing from the environment, not even the variables that change how libraries load. This one stops macOS
+    // from keeping large blocks of memory after they are free. A reader uses each of them for one page.
+    command.env = .Some(["MallocLargeCache=0"])
     let child = std.sys.spawn_io(command, std.sys.SpawnOptions {
         stdin: .Pipe, stdout: .Capture, stderr: .Null, own_group: false, reset_sigpipe: true
     }) catch { std.sys.IoError { .. } => fail docling.Error.Unsupported { what: "this file, because the process that reads it does not start" } }
-    let f = File { reader: std.sync.Mutex.new(Reader { child, broken: .None }), pages: 0, pace: Pace.new(until) }
+    let r = Reader { child }
+    errdefer (move r).close()
     let head = std.bytes.Bytes.new()
     head.push_u64_le(data.len())
     head.push_u64_le(o.password.len())
-    f.pages = f.count_pages([head.view_of(), data, o.password]) catch {
-        Late {} => {
-            (move f).close()
-            fail Late {}
-        }
-        e => {
-            (move f).close()
-            fail e
-        }
-    }
-    f
+    let answer = r.ask([head.view_of(), data, o.password], pace)?
+    if answer.len() != 4 { fail docling.Error.Malformed { what: CRASHED } }
+    (r, std.bytes.load_u32_le(answer, 0))
 }
 
-priv fn File.count_pages(f: File, document: [[u8]]) -> u32 needs { std.sys.Clock, std.tasks.Tasks } fails { docling.Error, Late } {
-    let body = f.ask(document)?
-    if body.len() != 4 { fail docling.Error.Malformed { what: CRASHED } }
-    std.bytes.load_u32_le(body, 0)
+priv fn Reader.close(move r: Reader) needs { std.sys.Process } {
+    let Reader { child, .. } = move r
+    (move child).abort()
 }
 
 pub fn File.close(move f: File) needs { std.sys.Process } {
-    let File { reader, pace, .. } = move f
-    let Reader { child, .. } = std.sync.Mutex.into_inner(move reader)
-    (move child).abort()
+    let File { idle, pace, all, started, drawn, .. } = move f
+    let readers = std.sync.Mutex.into_inner(move idle)
+    for r in move readers { (move r).close() }
+    let _ = std.sync.Mutex.into_inner(move drawn)
+    all.spare.release(std.sync.Atomic.into_inner(move started))
     (move pace).close()
 }
 
+/// A reader for a question about this page. While all are busy, start another one, or wait.
+priv fn File.take(f: File, no: u32) -> Option<Reader> needs { std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+    while !f.free.acquire_timeout(1, std.time.nanos(WORTH)) {
+        let count = f.started.fetch_add(1, .Relaxed)
+        if f.all.are_all_started() && count < f.most && std.sys.Clock.now() - f.since > count * WORTH && f.all.spare.try_acquire(1) {
+            let other: Option<(Reader, u32)> = try start_reader(f.options, f.document, f.pace)
+            if move other is .Some((r, _)) { return .Some(r) }
+            f.all.spare.release(1)
+        }
+        f.started.fetch_sub(1, .Relaxed)
+    }
+    f.idle.with { mut idle =>
+        let at: u64 = 0
+        for i in 0..idle.len() { if idle[i].page == no { at = i } }
+        idle.try_remove(at)
+    }
+}
+
+priv fn File.ask(f: File, no: u32, question: [[u8]]) -> std.bytes.Bytes needs { std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { docling.Error, Late } {
+    // `free` counts those that are idle, so there is one.
+    let r = f.take(no) ?? fail docling.Error.Malformed { what: CRASHED }
+    defer f.put(move r)
+    r.page = no
+    r.ask(question, f.pace)?
+}
+
+priv fn File.put(f: File, move r: Reader) {
+    f.idle.with { mut idle => idle.push(r) }
+    f.free.release(1)
+}
+
 /// Send a question in parts and return the answer.
-priv fn File.ask(f: File, question: [[u8]]) -> std.bytes.Bytes needs { std.sys.Clock, std.tasks.Tasks } fails { docling.Error, Late } {
-    let (status, bytes) = f.reader.with { mut r =>
-        if f.pace.is_over() { fail Late {} }
-        if r.broken is .Some(e) { fail e.clone() }
-        let until = std.num.min(std.sys.Clock.now() + PATIENCE * 1_000_000_000, f.pace.until())
-        try {
-            for part in question { send(mut r.child, part, until)? }
-            receive(mut r.child, MAX_ANSWER, until)?
-        } catch {
-            std.sys.IoError { kind, .. } => {
-                let late = kind is .TimedOut
-                let e = if late { docling.Error.TooLarge { what: "a page takes over a minute to read" } }
-                    else if needs_newer_processor(mut r.child) { docling.Error.Unsupported { what: "PDF files on this processor, because PDFium needs instructions that it does not have" } }
-                    else { docling.Error.Malformed { what: CRASHED } }
-                r.broken = .Some(e.clone())
-                if late && f.pace.is_over() { fail Late {} }
-                fail e
-            }
+priv fn Reader.ask(mut r: Reader, question: [[u8]], pace: Pace) -> std.bytes.Bytes needs { std.sys.Clock, std.tasks.Tasks } fails { docling.Error, Late } {
+    if pace.is_over() { fail Late {} }
+    if r.broken is .Some(e) { fail e.clone() }
+    let until = std.num.min(std.sys.Clock.now() + PATIENCE * 1_000_000_000, pace.until())
+    let (status, bytes) = try {
+        for part in question { send(mut r.child, part, until)? }
+        receive(mut r.child, MAX_ANSWER, until)?
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            let late = kind is .TimedOut
+            let e = if late { docling.Error.TooLarge { what: "a page takes over a minute to read" } }
+                else if needs_newer_processor(mut r.child) { docling.Error.Unsupported { what: "PDF files on this processor, because PDFium needs instructions that it does not have" } }
+                else { docling.Error.Malformed { what: CRASHED } }
+            r.broken = .Some(e.clone())
+            if late && pace.is_over() { fail Late {} }
+            fail e
         }
     }
     if status == BAD_PASSWORD { fail docling.Error.Unsupported { what: "this PDF needs a password, or another one than --pdf-password gives" } }
@@ -92,34 +180,56 @@ priv fn File.ask(f: File, question: [[u8]]) -> std.bytes.Bytes needs { std.sys.C
     bytes
 }
 
-priv fn File.ask_page(f: File, what: u32, no: u32, scale: f32, part: Option<Rect> = .None) -> std.bytes.Bytes needs { std.sys.Clock, std.tasks.Tasks } fails { docling.Error, Late } {
+priv fn File.ask_page(f: File, what: u32, no: u32, scale: f32, part: Option<Rect> = .None) -> std.bytes.Bytes needs { std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { docling.Error, Late } {
     let question = std.bytes.Bytes.new()
     question.push_u32_le(what)
     question.push_u32_le(no)
     put_f32(mut question, scale)
     if part is .Some(r) { put_rect(mut question, r) }
-    f.ask([question.view_of()])?
+    f.ask(no, [question.view_of()])?
 }
 
 /// Text, drawings and links of a page. The first page is 1.
-pub fn File.page(f: File, no: u32) -> Page needs { std.sys.Clock, std.tasks.Tasks } fails { docling.Error, Late } {
+pub fn File.page(f: File, no: u32) -> Page needs { std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { docling.Error, Late } {
     let page = decode_page(f.ask_page(ASK_PAGE, no, 0.0)?) ?? fail docling.Error.Malformed { what: CRASHED }
     if page.no != no { fail docling.Error.Malformed { what: CRASHED } }
+    if page.slow { f.drawn.with { mut d => d.slow.push(no) } }
     page
 }
 
+priv fn File.is_slow(f: File, no: u32) -> bool { f.drawn.with { mut d => d.slow.contains(no) } }
+
+/// The scale to draw a page at, if this one is wanted.
+priv fn File.scale(f: File, no: u32, wanted: f32) -> f32 { if f.is_slow(no) { std.f32.min(wanted, 1.0) } else { wanted } }
+
 /// The pixels of a page.
-pub fn File.raster(f: File, no: u32, scale: f32) -> Raster needs { std.sys.Clock, std.tasks.Tasks } fails { docling.Error, Late } {
-    f.ask_raster(ASK_RASTER, no, scale)?
+pub fn File.raster(f: File, no: u32, scale: f32) -> Raster needs { std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { docling.Error, Late } {
+    let kept: Option<Raster> = f.drawn.with { mut d => if d.kept.find({ k => k.0 == no }) is .Some((_, r)) { .Some(r.clone()) } else { .None } }
+    match move kept { .Some(r) => r, .None => f.ask_raster(ASK_RASTER, no, f.scale(no, scale))? }
 }
 
 /// The pixels of a part of a page.
-pub fn File.part(f: File, no: u32, scale: f32, part: Rect) -> Raster needs { std.sys.Clock, std.tasks.Tasks } fails { docling.Error, Late } { f.ask_raster(ASK_PART, no, scale, .Some(part))? }
+pub fn File.part(f: File, no: u32, scale: f32, part: Rect) -> Raster needs { std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { docling.Error, Late } { f.ask_raster(ASK_PART, no, f.scale(no, scale), .Some(part))? }
 
 /// The image of a page for the layout model.
-pub fn File.layout_image(f: File, no: u32) -> Raster needs { std.sys.Clock, std.tasks.Tasks } fails { docling.Error, Late } { f.ask_raster(ASK_LAYOUT_IMAGE, no, 1.0)? }
+pub fn File.layout_image(f: File, no: u32) -> Raster needs { std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { docling.Error, Late } {
+    let slow = f.is_slow(no)
+    let image = f.ask_raster(if slow { ASK_QUICK_IMAGE } else { ASK_LAYOUT_IMAGE }, no, 1.0)?
+    if slow { f.drawn.with { mut d => keep_image(mut d.kept, no, image.clone()) } }
+    image
+}
 
-priv fn File.ask_raster(f: File, what: u32, no: u32, scale: f32, part: Option<Rect> = .None) -> Raster needs { std.sys.Clock, std.tasks.Tasks } fails { docling.Error, Late } {
+fn keep_image(mut kept: Vec<(u32, Raster)>, no: u32, move image: Raster) {
+    kept.push((no, image))
+    let size: u64 = 0
+    for k in kept { size += k.1.rgb.len() }
+    while size > KEPT && kept.len() > 1 {
+        size -= kept[0].1.rgb.len()
+        let _ = try kept.remove(0)
+    }
+}
+
+priv fn File.ask_raster(f: File, what: u32, no: u32, scale: f32, part: Option<Rect> = .None) -> Raster needs { std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { docling.Error, Late } {
     let bytes = f.ask_page(what, no, scale, part)?
     if bytes.len() < 16 { fail docling.Error.Malformed { what: CRASHED } }
     let width = std.bytes.load_u32_le(bytes, 0)

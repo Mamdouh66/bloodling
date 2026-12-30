@@ -1,589 +1,1403 @@
 {
  "date": "2026-12-30",
- "commit": "f7f3b20",
+ "commit": "4513d91",
  "machine": "Apple M4 Pro, 14 cores, 48 GB, macOS",
  "docling": "2.159.2",
  "runtime": "Python 3.12.13",
  "blood": "0.0.25",
  "data": {
   "files": {
+   "commit": "4513d91",
    "files": 20,
-   "default": {
-    "wall": [
-     28.183403624920174,
-     28.253201167099178,
-     28.537945959018543
-    ],
-    "cpu": [
-     69.25280800000002,
-     69.35807699999998,
-     70.45426000000003
-    ],
-    "others": [
-     2.14,
-     2.3,
-     2.3
-    ],
-    "repeated": [
-     {
-      "wall": 28.780024125007913,
-      "cpu": 69.84907000000001,
-      "others": 3.02
+   "pairs": [
+    {
+     "at": "2026-12-30 23:06",
+     "first": "default",
+     "mains": true,
+     "powermode": 0,
+     "default": {
+      "wall": 28.35666458401829,
+      "cpu": 69.069308,
+      "others": 2.39,
+      "memory": 4231385480
      },
-     {
-      "wall": 29.356355874799192,
-      "cpu": 71.21619199999998,
-      "others": 3.71
-     },
-     {
-      "wall": 28.663332249969244,
-      "cpu": 69.546942,
-      "others": 3.0
-     },
-     {
-      "wall": 28.184935291996226,
-      "cpu": 69.65648499999998,
-      "others": 2.69
+     "after": {
+      "wall": 7.053352790884674,
+      "cpu": 51.166247,
+      "others": 2.55,
+      "memory": 2640635552
      }
-    ],
-    "memory": [
-     4337259224
-    ]
-   },
-   "pages": 105,
-   "after": {
-    "wall": [
-     19.418119333917275,
-     18.749800541903824,
-     19.25677204108797
-    ],
-    "cpu": [
-     140.45434,
-     142.955993,
-     141.1033
-    ],
-    "others": [
-     2.18,
-     2.2,
-     2.33
-    ],
-    "memory": [
-     3096624488,
-     3009131528,
-     3010708160
-    ],
-    "repeated": [
-     {
-      "wall": 18.876290125073865,
-      "cpu": 137.913011,
-      "others": 4.61,
-      "memory": 2955965256
+    },
+    {
+     "at": "2026-12-30 23:07",
+     "first": "default",
+     "mains": true,
+     "powermode": 0,
+     "default": {
+      "wall": 28.62047087494284,
+      "cpu": 71.466748,
+      "others": 2.09,
+      "memory": 4277358936
      },
-     {
-      "wall": 18.21729095792398,
-      "cpu": 135.218394,
-      "others": 4.14,
-      "memory": 2965794792
-     },
-     {
-      "wall": 21.504070499911904,
-      "cpu": 136.374729,
-      "others": 5.05,
-      "memory": 3074014400
-     },
-     {
-      "wall": 19.486300416989252,
-      "cpu": 134.265066,
-      "others": 5.46,
-      "memory": 3140826408
-     },
-     {
-      "wall": 18.86777508398518,
-      "cpu": 139.63831,
-      "others": 2.88,
-      "memory": 3034724800
-     },
-     {
-      "wall": 18.800436834106222,
-      "cpu": 136.391842,
-      "others": 4.55,
-      "memory": 3265445368
-     },
-     {
-      "wall": 17.861477207858115,
-      "cpu": 142.127193,
-      "others": 2.75,
-      "memory": 3074733088
-     },
-     {
-      "wall": 18.458306374959648,
-      "cpu": 138.134105,
-      "others": 2.92,
-      "memory": 3021799288
-     },
-     {
-      "wall": 17.543093708110973,
-      "cpu": 140.718619,
-      "others": 2.95,
-      "memory": 3110892552
-     },
-     {
-      "wall": 18.204622375080362,
-      "cpu": 137.514813,
-      "others": 3.95,
-      "memory": 2987061104
-     },
-     {
-      "wall": 18.202633790904656,
-      "cpu": 139.258587,
-      "others": 2.7,
-      "memory": 3066408432
+     "after": {
+      "wall": 7.3241621248889714,
+      "cpu": 50.7823,
+      "others": 2.9,
+      "memory": 2564303264
      }
-    ]
-   },
-   "after_fast": {
-    "wall": [
-     0.14291999978013337,
-     0.1451148339547217,
-     0.1427843749988824
-    ],
-    "cpu": [
-     0.659899,
-     0.650219,
-     0.686727
-    ],
-    "others": [
-     2.38,
-     2.48,
-     2.19
-    ],
-    "memory": [
-     52773704,
-     51561312,
-     51561312
-    ],
-    "repeated": [
-     {
-      "wall": 0.15110808284953237,
-      "cpu": 0.7633869999999999,
-      "others": 3.09,
-      "memory": 51462984
+    },
+    {
+     "at": "2026-12-30 23:09",
+     "first": "default",
+     "mains": true,
+     "powermode": 0,
+     "default": {
+      "wall": 28.474335291888565,
+      "cpu": 69.77637,
+      "others": 2.71,
+      "memory": 4260925712
      }
-    ]
-   }
+    },
+    {
+     "at": "2026-12-30 23:12",
+     "first": "default",
+     "mains": true,
+     "powermode": 0,
+     "default": {
+      "wall": 28.095858999993652,
+      "cpu": 68.70990599999999,
+      "others": 2.29,
+      "memory": 4243345992
+     },
+     "after": {
+      "wall": 6.986610749969259,
+      "cpu": 51.48077,
+      "others": 2.73,
+      "memory": 2642326488
+     }
+    },
+    {
+     "at": "2026-12-30 23:14",
+     "first": "default",
+     "mains": true,
+     "powermode": 0,
+     "default": {
+      "wall": 27.752710833912715,
+      "cpu": 67.92179700000001,
+      "others": 1.95,
+      "memory": 4276785472
+     },
+     "after": {
+      "wall": 7.01436816714704,
+      "cpu": 51.824839999999995,
+      "others": 2.27,
+      "memory": 2709875584
+     },
+     "after_fast": {
+      "wall": 0.16582045797258615,
+      "cpu": 0.768313,
+      "others": 2.05,
+      "memory": 57001184
+     },
+     "times_as_fast": {
+      "after": 3.957,
+      "after_fast": 167.366
+     }
+    },
+    {
+     "at": "2026-12-30 23:15",
+     "first": "after",
+     "mains": true,
+     "powermode": 0,
+     "after": {
+      "wall": 7.359558749943972,
+      "cpu": 52.438296,
+      "others": 2.34,
+      "memory": 2560567616
+     },
+     "after_fast": {
+      "wall": 0.17183579201810062,
+      "cpu": 0.79036,
+      "others": 2.03,
+      "memory": 56853776
+     },
+     "default": {
+      "wall": 27.878634792054072,
+      "cpu": 70.084815,
+      "others": 1.87,
+      "memory": 4252979544
+     },
+     "times_as_fast": {
+      "after": 3.788,
+      "after_fast": 162.24
+     }
+    },
+    {
+     "at": "2026-12-30 23:18",
+     "first": "default",
+     "mains": true,
+     "powermode": 0,
+     "default": {
+      "wall": 28.000186250079423,
+      "cpu": 68.77633699999998,
+      "others": 1.93,
+      "memory": 4275491136
+     },
+     "after": {
+      "wall": 7.44682616693899,
+      "cpu": 50.94519,
+      "others": 2.79,
+      "memory": 2617060248
+     }
+    },
+    {
+     "at": "2026-12-30 23:19",
+     "first": "default",
+     "mains": true,
+     "powermode": 0,
+     "default": {
+      "wall": 27.810048874933273,
+      "cpu": 70.72985200000001,
+      "others": 1.46,
+      "memory": 4259336488
+     },
+     "after": {
+      "wall": 6.772300958167762,
+      "cpu": 52.831604,
+      "others": 1.86,
+      "memory": 2611620136
+     },
+     "after_fast": {
+      "wall": 0.17138941609300673,
+      "cpu": 0.766037,
+      "others": 1.6,
+      "memory": 56444080
+     },
+     "times_as_fast": {
+      "after": 4.106,
+      "after_fast": 162.262
+     }
+    }
+   ],
+   "pages": 105
   },
   "scan": {
+   "commit": "4513d91",
    "files": 1,
-   "default": {
-    "wall": [
-     15.902729709167033,
-     15.763489458011463,
-     15.62799358391203
-    ],
-    "cpu": [
-     34.71554099999997,
-     35.08583600000003,
-     33.941929000000016
-    ],
-    "others": [
-     2.19,
-     1.92,
-     1.91
-    ],
-    "repeated": [
-     {
-      "wall": 16.094721582951024,
-      "cpu": 35.188806,
-      "others": 2.55
-     },
-     {
-      "wall": 16.297097916947678,
-      "cpu": 35.158016,
-      "others": 3.16
-     },
-     {
-      "wall": 18.199495167005807,
-      "cpu": 36.296446999999986,
-      "others": 4.48
-     },
-     {
-      "wall": 16.764467166969553,
-      "cpu": 35.282370000000014,
-      "others": 3.23
-     },
-     {
-      "wall": 16.040265958057716,
-      "cpu": 35.32027599999998,
-      "others": 2.72
-     },
-     {
-      "wall": 16.59714891691692,
-      "cpu": 36.44779299999999,
-      "others": 4.31
-     },
-     {
-      "wall": 16.11970741697587,
-      "cpu": 35.21646800000002,
-      "others": 2.72
+   "pairs": [
+    {
+     "at": "2026-12-30 17:11",
+     "first": "default",
+     "mains": true,
+     "mains_from": "power log",
+     "powermode": null,
+     "default": {
+      "wall": 11.88850299990736,
+      "cpu": 26.914113999999998,
+      "others": 2.56,
+      "memory": 3675131120
      }
-    ],
-    "memory": [
-     3784690952
-    ]
-   },
-   "pages": 9,
-   "rapidocr": {
-    "wall": [
-     34.21158191701397,
-     33.752243499970064,
-     34.0998850830365
-    ],
-    "cpu": [
-     131.66364000000002,
-     130.924932,
-     131.636029
-    ],
-    "others": [
-     2.08,
-     1.98,
-     2.32
-    ],
-    "repeated": [
-     {
-      "wall": 34.4915359581355,
-      "cpu": 132.46820000000002,
-      "others": 3.4
-     },
-     {
-      "wall": 34.24286091700196,
-      "cpu": 132.321867,
-      "others": 3.62
-     },
-     {
-      "wall": 34.70689637493342,
-      "cpu": 133.251621,
-      "others": 4.7
+    },
+    {
+     "at": "2026-12-30 17:11",
+     "first": "default",
+     "mains": true,
+     "mains_from": "power log",
+     "powermode": null,
+     "default": {
+      "wall": 12.66525391698815,
+      "cpu": 27.519132,
+      "others": 4.84,
+      "memory": 3695594664
      }
-    ],
-    "memory": [
-     6446011312
-    ]
-   },
-   "after": {
-    "wall": [
-     8.815138249890879,
-     8.756817125016823,
-     8.689063291065395
-    ],
-    "cpu": [
-     51.134994,
-     51.140928,
-     50.24821
-    ],
-    "others": [
-     2.25,
-     2.21,
-     2.37
-    ],
-    "memory": [
-     1729025664,
-     1690900144,
-     1882003672
-    ],
-    "repeated": [
-     {
-      "wall": 9.24105375004001,
-      "cpu": 52.300547,
-      "others": 3.73,
-      "memory": 1884067792
+    },
+    {
+     "at": "2026-12-30 17:12",
+     "first": "default",
+     "mains": true,
+     "mains_from": "power log",
+     "powermode": null,
+     "default": {
+      "wall": 14.096919459057972,
+      "cpu": 27.622435000000003,
+      "others": 7.77,
+      "memory": 3719138472
      },
-     {
-      "wall": 10.000716167036444,
-      "cpu": 52.760417,
-      "others": 4.01,
-      "memory": 1691457128
-     },
-     {
-      "wall": 10.202098083915189,
-      "cpu": 55.175512999999995,
-      "others": 4.41,
-      "memory": 1698780776
-     },
-     {
-      "wall": 9.062186209019274,
-      "cpu": 51.752107,
-      "others": 3.33,
-      "memory": 1867798768
+     "stopped": "after 30 s with 8.9 busy cores"
+    },
+    {
+     "at": "2026-12-30 17:40",
+     "first": "default",
+     "mains": true,
+     "mains_from": "power log",
+     "powermode": null,
+     "default": {
+      "wall": 11.90784166706726,
+      "cpu": 26.458921999999998,
+      "others": 3.15,
+      "memory": 3662482600
      }
-    ]
-   },
-   "after_rapidocr": {
-    "wall": [
-     17.21208104188554,
-     17.83353995787911,
-     17.709883542032912
-    ],
-    "cpu": [
-     116.711795,
-     117.388167,
-     116.63808499999999
-    ],
-    "others": [
-     2.15,
-     2.32,
-     2.41
-    ],
-    "memory": [
-     3744520720,
-     3931872048,
-     3931331352
-    ],
-    "repeated": [
-     {
-      "wall": 19.002244249917567,
-      "cpu": 116.569629,
-      "others": 3.45,
-      "memory": 3740719728
+    },
+    {
+     "at": "2026-12-30 17:40",
+     "first": "default",
+     "mains": true,
+     "mains_from": "power log",
+     "powermode": null,
+     "default": {
+      "wall": 11.635389792034402,
+      "cpu": 25.844238,
+      "others": 2.26,
+      "memory": 3667053760
      },
-     {
-      "wall": 18.964270791970193,
-      "cpu": 117.52787699999999,
-      "others": 3.3,
-      "memory": 3981810576
+     "after": {
+      "wall": 6.465385374845937,
+      "cpu": 28.101539000000002,
+      "others": 8.66,
+      "memory": 1795153096
      },
-     {
-      "wall": 19.1762639998924,
-      "cpu": 117.57451400000001,
-      "others": 3.29,
-      "memory": 3988954144
+     "stopped": "after 30 s with 7.1 busy cores"
+    },
+    {
+     "at": "2026-12-30 18:46",
+     "first": "default",
+     "mains": true,
+     "mains_from": "power log",
+     "powermode": null,
+     "default": {
+      "wall": 12.26530904113315,
+      "cpu": 27.31803,
+      "others": 4.19,
+      "memory": 3688959144
      },
-     {
-      "wall": 18.85493570799008,
-      "cpu": 118.43144600000001,
-      "others": 2.98,
-      "memory": 3899562800
-     },
-     {
-      "wall": 19.73886483395472,
-      "cpu": 116.79307,
-      "others": 3.49,
-      "memory": 3894762264
-     },
-     {
-      "wall": 22.081284542102367,
-      "cpu": 117.173052,
-      "others": 4.71,
-      "memory": 3732199976
-     },
-     {
-      "wall": 18.734377749962732,
-      "cpu": 117.98974199999999,
-      "others": 2.98,
-      "memory": 3961347080
-     },
-     {
-      "wall": 18.30423720809631,
-      "cpu": 118.09565599999999,
-      "others": 2.61,
-      "memory": 3755186776
-     },
-     {
-      "wall": 18.21358387498185,
-      "cpu": 117.627454,
-      "others": 2.68,
-      "memory": 3810925216
-     },
-     {
-      "wall": 18.588618875015527,
-      "cpu": 116.546183,
-      "others": 2.95,
-      "memory": 3929414520
-     },
-     {
-      "wall": 17.189731999998912,
-      "cpu": 114.46845499999999,
-      "others": 2.63,
-      "memory": 3870694192
-     },
-     {
-      "wall": 18.42992891697213,
-      "cpu": 118.037922,
-      "others": 2.71,
-      "memory": 3973667824
-     },
-     {
-      "wall": 19.37447304208763,
-      "cpu": 116.513943,
-      "others": 3.09,
-      "memory": 3754384080
-     },
-     {
-      "wall": 19.23267833306454,
-      "cpu": 120.38484199999999,
-      "others": 3.13,
-      "memory": 3988855768
-     },
-     {
-      "wall": 18.29558716714382,
-      "cpu": 117.03506,
-      "others": 2.62,
-      "memory": 3915242240
-     },
-     {
-      "wall": 20.917017583036795,
-      "cpu": 117.13664299999999,
-      "others": 4.12,
-      "memory": 3783449344
-     },
-     {
-      "wall": 18.42182204220444,
-      "cpu": 116.307648,
-      "others": 2.61,
-      "memory": 3752630992
-     },
-     {
-      "wall": 18.201179457828403,
-      "cpu": 118.94894099999999,
-      "others": 2.5,
-      "memory": 3960953984
-     },
-     {
-      "wall": 18.25442170794122,
-      "cpu": 118.383593,
-      "others": 2.83,
-      "memory": 3976895472
+     "stopped": "after 30 s with 7.2 busy cores"
+    },
+    {
+     "at": "2026-12-30 18:49",
+     "first": "default",
+     "mains": true,
+     "mains_from": "power log",
+     "powermode": null,
+     "default": {
+      "wall": 11.708566291956231,
+      "cpu": 26.102535000000003,
+      "others": 3.47,
+      "memory": 3704065288
      }
-    ]
-   }
+    },
+    {
+     "at": "2026-12-30 18:49",
+     "first": "default",
+     "mains": true,
+     "mains_from": "power log",
+     "powermode": null,
+     "default": {
+      "wall": 11.389754249947146,
+      "cpu": 25.107380999999997,
+      "others": 2.0,
+      "memory": 3679456472
+     },
+     "after": {
+      "wall": 5.193054792005569,
+      "cpu": 27.820642,
+      "others": 1.89,
+      "memory": 1878711088
+     },
+     "times_as_fast": {
+      "after": 2.193
+     }
+    },
+    {
+     "at": "2026-12-30 18:50",
+     "first": "after",
+     "mains": true,
+     "mains_from": "power log",
+     "powermode": null,
+     "after": {
+      "wall": 5.401536874938756,
+      "cpu": 29.212027000000003,
+      "others": 2.03,
+      "memory": 2095668208
+     },
+     "default": {
+      "wall": 11.462995250010863,
+      "cpu": 25.1464,
+      "others": 1.81,
+      "memory": 3660418288
+     },
+     "times_as_fast": {
+      "after": 2.122
+     }
+    },
+    {
+     "at": "2026-12-30 18:51",
+     "first": "default",
+     "mains": true,
+     "mains_from": "power log",
+     "powermode": null,
+     "default": {
+      "wall": 12.535848999861628,
+      "cpu": 26.948408,
+      "others": 5.59,
+      "memory": 3739552960
+     }
+    },
+    {
+     "at": "2026-12-30 18:51",
+     "first": "default",
+     "mains": true,
+     "mains_from": "power log",
+     "powermode": null,
+     "default": {
+      "wall": 14.247173459036276,
+      "cpu": 27.915438,
+      "others": 8.94,
+      "memory": 3685223640
+     },
+     "stopped": "after 30 s with 9.6 busy cores"
+    },
+    {
+     "at": "2026-12-30 19:13",
+     "first": "default",
+     "mains": false,
+     "mains_from": "power log",
+     "powermode": null,
+     "default": {
+      "wall": 16.276824958855286,
+      "cpu": 35.287127,
+      "others": 2.42,
+      "memory": 3669380312
+     },
+     "after": {
+      "wall": 7.9640072921756655,
+      "cpu": 43.428388,
+      "others": 2.32,
+      "memory": 1610947424
+     },
+     "times_as_fast": {
+      "after": 2.044
+     }
+    },
+    {
+     "at": "2026-12-30 23:05",
+     "first": "default",
+     "mains": true,
+     "powermode": 0,
+     "default": {
+      "wall": 11.226271583000198,
+      "cpu": 24.834033,
+      "others": 1.9,
+      "memory": 3706572040
+     },
+     "after": {
+      "wall": 5.682213084073737,
+      "cpu": 29.589573,
+      "others": 2.27,
+      "memory": 1889803272
+     },
+     "times_as_fast": {
+      "after": 1.976
+     }
+    }
+   ],
+   "pages": 9
   },
   "one": {
+   "commit": "4513d91",
    "files": 1,
-   "default": {
-    "wall": [
-     6.892389582935721,
-     4.061398125020787,
-     4.024121250025928,
-     4.0446576660033315,
-     4.063121207989752
-    ],
-    "cpu": [
-     4.823552,
-     4.318669,
-     4.276755,
-     4.30215,
-     4.323785
-    ],
-    "others": [
-     2.3,
-     1.84,
-     1.64,
-     1.77,
-     1.66
-    ],
-    "repeated": [],
-    "memory": [
-     2292402576,
-     2291894576,
-     2288585128,
-     2290534800,
-     2290469240
-    ]
-   },
-   "pages": 1,
-   "after": {
-    "wall": [
-     0.8461601671297103,
-     0.8105588329490274,
-     0.8443272500298917,
-     0.804041082970798,
-     0.8367775420192629
-    ],
-    "cpu": [
-     1.355153,
-     1.336733,
-     1.350939,
-     1.313311,
-     1.333762
-    ],
-    "others": [
-     2.3,
-     1.42,
-     1.88,
-     1.96,
-     1.78
-    ],
-    "memory": [
-     539068600,
-     531155104,
-     530909344,
-     539445408,
-     530679992
-    ],
-    "repeated": [
-     {
-      "wall": 0.8572145828511566,
-      "cpu": 1.36691,
-      "others": 2.62,
-      "memory": 531220640
+   "pairs": [
+    {
+     "at": "2026-12-30 16:45",
+     "first": "default",
+     "mains": true,
+     "mains_from": "power log",
+     "powermode": null,
+     "default": {
+      "wall": 3.9849632089026272,
+      "cpu": 4.227903,
+      "others": 1.57,
+      "memory": 2287634784
      },
-     {
-      "wall": 0.8601206250023097,
-      "cpu": 1.377267,
-      "others": 2.61,
-      "memory": 539822240
+     "after": {
+      "wall": 0.7914478331804276,
+      "cpu": 1.332215,
+      "others": 1.87,
+      "memory": 524585096
      },
-     {
-      "wall": 0.8676210839767009,
-      "cpu": 1.393345,
-      "others": 4.0,
-      "memory": 540428448
+     "after_fast": {
+      "wall": 0.04902191716246307,
+      "cpu": 0.031048,
+      "others": 1.76,
+      "memory": 6783864
+     },
+     "times_as_fast": {
+      "after": 5.035,
+      "after_fast": 81.289
      }
-    ]
-   },
-   "after_fast": {
-    "wall": [
-     0.04447437496855855,
-     0.04702595807611942,
-     0.04625420807860792,
-     0.04247520910575986,
-     0.03812041599303484
-    ],
-    "cpu": [
-     0.030993,
-     0.028492999999999997,
-     0.032307999999999996,
-     0.028314,
-     0.024907
-    ],
-    "others": [
-     2.23,
-     -0.61,
-     1.9,
-     2.16,
-     2.23
-    ],
-    "memory": [
-     7291816,
-     6702016,
-     6652840,
-     6538176,
-     6800320
-    ],
-    "repeated": [
-     {
-      "wall": 0.04616637504659593,
-      "cpu": 0.031717,
-      "others": 3.0,
-      "memory": 6603664
+    },
+    {
+     "at": "2026-12-30 16:45",
+     "first": "after",
+     "mains": true,
+     "mains_from": "power log",
+     "powermode": null,
+     "after": {
+      "wall": 0.819220625096932,
+      "cpu": 1.355913,
+      "others": 2.08,
+      "memory": 525224072
      },
-     {
-      "wall": 0.029130708891898394,
-      "cpu": 0.015934999999999998,
-      "others": 2.54,
-      "memory": 6652864
+     "after_fast": {
+      "wall": 0.04903104109689593,
+      "cpu": 0.031222,
+      "others": 1.95,
+      "memory": 6079352
+     },
+     "default": {
+      "wall": 3.984729415969923,
+      "cpu": 4.230668,
+      "others": 1.55,
+      "memory": 2293713320
+     },
+     "times_as_fast": {
+      "after": 4.864,
+      "after_fast": 81.27
      }
-    ]
-   }
+    },
+    {
+     "at": "2026-12-30 16:45",
+     "first": "default",
+     "mains": true,
+     "mains_from": "power log",
+     "powermode": null,
+     "default": {
+      "wall": 4.035641749855131,
+      "cpu": 4.27118,
+      "others": 2.08,
+      "memory": 2289764656
+     },
+     "after": {
+      "wall": 0.8372797500342131,
+      "cpu": 1.3695460000000002,
+      "others": 2.13,
+      "memory": 524109912
+     },
+     "after_fast": {
+      "wall": 0.047809582902118564,
+      "cpu": 0.030917,
+      "others": 1.83,
+      "memory": 6423416
+     },
+     "times_as_fast": {
+      "after": 4.82,
+      "after_fast": 84.411
+     }
+    },
+    {
+     "at": "2026-12-30 16:46",
+     "first": "after",
+     "mains": true,
+     "mains_from": "power log",
+     "powermode": null,
+     "after": {
+      "wall": 0.812106000026688,
+      "cpu": 1.359428,
+      "others": 1.67,
+      "memory": 516262000
+     },
+     "after_fast": {
+      "wall": 0.04360720911063254,
+      "cpu": 0.031054,
+      "others": 2.08,
+      "memory": 6144912
+     },
+     "default": {
+      "wall": 4.1070452919229865,
+      "cpu": 4.351496,
+      "others": 1.98,
+      "memory": 2287995280
+     },
+     "times_as_fast": {
+      "after": 5.057,
+      "after_fast": 94.183
+     }
+    },
+    {
+     "at": "2026-12-30 16:46",
+     "first": "default",
+     "mains": true,
+     "mains_from": "power log",
+     "powermode": null,
+     "default": {
+      "wall": 4.731410291977227,
+      "cpu": 4.9093789999999995,
+      "others": 5.89,
+      "memory": 2290895272
+     }
+    },
+    {
+     "at": "2026-12-30 16:46",
+     "first": "default",
+     "mains": true,
+     "mains_from": "power log",
+     "powermode": null,
+     "default": {
+      "wall": 4.618231000145897,
+      "cpu": 4.861821,
+      "others": 4.99,
+      "memory": 2290993600
+     }
+    },
+    {
+     "at": "2026-12-30 16:46",
+     "first": "default",
+     "mains": true,
+     "mains_from": "power log",
+     "powermode": null,
+     "default": {
+      "wall": 4.133081999840215,
+      "cpu": 4.407068,
+      "others": 2.21,
+      "memory": 2293713272
+     },
+     "after": {
+      "wall": 0.8443987499922514,
+      "cpu": 1.375257,
+      "others": 4.1,
+      "memory": 517916784
+     }
+    },
+    {
+     "at": "2026-12-30 16:46",
+     "first": "default",
+     "mains": true,
+     "mains_from": "power log",
+     "powermode": null,
+     "default": {
+      "wall": 4.449936874909326,
+      "cpu": 4.672834,
+      "others": 3.96,
+      "memory": 2291141056
+     }
+    },
+    {
+     "at": "2026-12-30 16:47",
+     "first": "default",
+     "mains": true,
+     "mains_from": "power log",
+     "powermode": null,
+     "default": {
+      "wall": 4.652544375043362,
+      "cpu": 4.880611,
+      "others": 4.85,
+      "memory": 2289437048
+     }
+    },
+    {
+     "at": "2026-12-30 16:47",
+     "first": "default",
+     "mains": true,
+     "mains_from": "power log",
+     "powermode": null,
+     "default": {
+      "wall": 4.433993124868721,
+      "cpu": 4.714861,
+      "others": 3.98,
+      "memory": 2287323488
+     }
+    },
+    {
+     "at": "2026-12-30 16:47",
+     "first": "default",
+     "mains": true,
+     "mains_from": "power log",
+     "powermode": null,
+     "default": {
+      "wall": 5.046094167046249,
+      "cpu": 5.023399,
+      "others": 8.54,
+      "memory": 2292222400
+     }
+    },
+    {
+     "at": "2026-12-30 16:47",
+     "first": "default",
+     "mains": true,
+     "mains_from": "power log",
+     "powermode": null,
+     "default": {
+      "wall": 5.0999594170134515,
+      "cpu": 4.903468999999999,
+      "others": 7.11,
+      "memory": 2291698064
+     }
+    },
+    {
+     "at": "2026-12-30 16:47",
+     "first": "default",
+     "mains": true,
+     "mains_from": "power log",
+     "powermode": null,
+     "default": {
+      "wall": 4.57211933308281,
+      "cpu": 4.871627,
+      "others": 4.25,
+      "memory": 2294253920
+     }
+    },
+    {
+     "at": "2026-12-30 16:48",
+     "first": "default",
+     "mains": true,
+     "mains_from": "power log",
+     "powermode": null,
+     "default": {
+      "wall": 4.501804749947041,
+      "cpu": 4.778868,
+      "others": 4.07,
+      "memory": 2292468088
+     }
+    },
+    {
+     "at": "2026-12-30 16:48",
+     "first": "default",
+     "mains": true,
+     "mains_from": "power log",
+     "powermode": null,
+     "default": {
+      "wall": 4.471246582921594,
+      "cpu": 4.521375,
+      "others": 3.57,
+      "memory": 2287274360
+     }
+    },
+    {
+     "at": "2026-12-30 16:50",
+     "first": "default",
+     "mains": true,
+     "mains_from": "power log",
+     "powermode": null,
+     "default": {
+      "wall": 4.663412667112425,
+      "cpu": 4.833373999999999,
+      "others": 5.13,
+      "memory": 2293959080
+     }
+    },
+    {
+     "at": "2026-12-30 16:50",
+     "first": "default",
+     "mains": true,
+     "mains_from": "power log",
+     "powermode": null,
+     "default": {
+      "wall": 4.568405875004828,
+      "cpu": 4.815803,
+      "others": 4.52,
+      "memory": 2287438152
+     }
+    },
+    {
+     "at": "2026-12-30 16:50",
+     "first": "default",
+     "mains": true,
+     "mains_from": "power log",
+     "powermode": null,
+     "default": {
+      "wall": 4.595780042000115,
+      "cpu": 4.88102,
+      "others": 5.38,
+      "memory": 2292271480
+     }
+    },
+    {
+     "at": "2026-12-30 16:50",
+     "first": "default",
+     "mains": true,
+     "mains_from": "power log",
+     "powermode": null,
+     "default": {
+      "wall": 4.700652374885976,
+      "cpu": 4.8449409999999995,
+      "others": 5.5,
+      "memory": 2284587408
+     }
+    },
+    {
+     "at": "2026-12-30 16:50",
+     "first": "default",
+     "mains": true,
+     "mains_from": "power log",
+     "powermode": null,
+     "default": {
+      "wall": 7.424011874943972,
+      "cpu": 6.105483,
+      "others": 11.59,
+      "memory": 2278492536
+     }
+    },
+    {
+     "at": "2026-12-30 16:51",
+     "first": "default",
+     "mains": true,
+     "mains_from": "power log",
+     "powermode": null,
+     "default": {
+      "wall": 6.106829208089039,
+      "cpu": 5.469628,
+      "others": 11.16,
+      "memory": 2287290768
+     }
+    },
+    {
+     "at": "2026-12-30 16:51",
+     "first": "default",
+     "mains": true,
+     "mains_from": "power log",
+     "powermode": null,
+     "default": {
+      "wall": 5.512369374977425,
+      "cpu": 5.64839,
+      "others": 10.45,
+      "memory": 2295499176
+     }
+    },
+    {
+     "at": "2026-12-30 16:51",
+     "first": "default",
+     "mains": true,
+     "mains_from": "power log",
+     "powermode": null,
+     "default": {
+      "wall": 5.173189416993409,
+      "cpu": 5.448144,
+      "others": 9.81,
+      "memory": 2293369208
+     }
+    },
+    {
+     "at": "2026-12-30 16:51",
+     "first": "default",
+     "mains": true,
+     "mains_from": "power log",
+     "powermode": null,
+     "default": {
+      "wall": 5.273115291958675,
+      "cpu": 5.481535,
+      "others": 9.86,
+      "memory": 2286471520
+     }
+    },
+    {
+     "at": "2026-12-30 16:52",
+     "first": "default",
+     "mains": true,
+     "mains_from": "power log",
+     "powermode": null,
+     "default": {
+      "wall": 6.7527044580783695,
+      "cpu": 5.996467999999999,
+      "others": 12.57,
+      "memory": 2290158016
+     }
+    },
+    {
+     "at": "2026-12-30 16:52",
+     "first": "default",
+     "mains": true,
+     "mains_from": "power log",
+     "powermode": null,
+     "default": {
+      "wall": 6.288594542071223,
+      "cpu": 5.662475,
+      "others": 11.83,
+      "memory": 2286520720
+     }
+    },
+    {
+     "at": "2026-12-30 16:52",
+     "first": "default",
+     "mains": true,
+     "mains_from": "power log",
+     "powermode": null,
+     "default": {
+      "wall": 5.366175375180319,
+      "cpu": 5.45575,
+      "others": 9.44,
+      "memory": 2286258600
+     }
+    },
+    {
+     "at": "2026-12-30 16:52",
+     "first": "default",
+     "mains": true,
+     "mains_from": "power log",
+     "powermode": null,
+     "default": {
+      "wall": 5.072037583915517,
+      "cpu": 5.354472,
+      "others": 8.14,
+      "memory": 2293762400
+     }
+    },
+    {
+     "at": "2026-12-30 16:53",
+     "first": "default",
+     "mains": true,
+     "mains_from": "power log",
+     "powermode": null,
+     "default": {
+      "wall": 5.228189625078812,
+      "cpu": 5.417268,
+      "others": 9.52,
+      "memory": 2285504936
+     }
+    },
+    {
+     "at": "2026-12-30 16:53",
+     "first": "default",
+     "mains": true,
+     "mains_from": "power log",
+     "powermode": null,
+     "default": {
+      "wall": 4.38322062487714,
+      "cpu": 4.576283999999999,
+      "others": 3.46,
+      "memory": 2290289040
+     }
+    },
+    {
+     "at": "2026-12-30 17:04",
+     "first": "default",
+     "mains": true,
+     "mains_from": "power log",
+     "powermode": null,
+     "default": {
+      "wall": 4.7744813750032336,
+      "cpu": 5.096472,
+      "others": 6.28,
+      "memory": 2286242192
+     }
+    },
+    {
+     "at": "2026-12-30 17:04",
+     "first": "default",
+     "mains": true,
+     "mains_from": "power log",
+     "powermode": null,
+     "default": {
+      "wall": 4.683851332869381,
+      "cpu": 4.9846319999999995,
+      "others": 6.03,
+      "memory": 2288830864
+     }
+    },
+    {
+     "at": "2026-12-30 17:04",
+     "first": "default",
+     "mains": true,
+     "mains_from": "power log",
+     "powermode": null,
+     "default": {
+      "wall": 4.143241584068164,
+      "cpu": 4.332317,
+      "others": 1.77,
+      "memory": 2291992832
+     },
+     "after": {
+      "wall": 0.8305378330405802,
+      "cpu": 1.38054,
+      "others": 1.76,
+      "memory": 516442224
+     },
+     "after_fast": {
+      "wall": 0.03277120809070766,
+      "cpu": 0.016952,
+      "others": 2.51,
+      "memory": 5997432
+     }
+    },
+    {
+     "at": "2026-12-30 17:04",
+     "first": "default",
+     "mains": true,
+     "mains_from": "power log",
+     "powermode": null,
+     "default": {
+      "wall": 4.748226166935638,
+      "cpu": 4.9393590000000005,
+      "others": 5.04,
+      "memory": 2289551784
+     }
+    },
+    {
+     "at": "2026-12-30 17:05",
+     "first": "default",
+     "mains": true,
+     "mains_from": "power log",
+     "powermode": null,
+     "default": {
+      "wall": 4.6750235829968005,
+      "cpu": 4.925857,
+      "others": 5.09,
+      "memory": 2290092432
+     }
+    },
+    {
+     "at": "2026-12-30 17:05",
+     "first": "default",
+     "mains": true,
+     "mains_from": "power log",
+     "powermode": null,
+     "default": {
+      "wall": 4.385694917058572,
+      "cpu": 4.664083,
+      "others": 3.41,
+      "memory": 2288585080
+     }
+    },
+    {
+     "at": "2026-12-30 17:05",
+     "first": "default",
+     "mains": true,
+     "mains_from": "power log",
+     "powermode": null,
+     "default": {
+      "wall": 4.53738470794633,
+      "cpu": 4.820911,
+      "others": 4.3,
+      "memory": 2292124048
+     }
+    },
+    {
+     "at": "2026-12-30 17:05",
+     "first": "default",
+     "mains": true,
+     "mains_from": "power log",
+     "powermode": null,
+     "default": {
+      "wall": 4.759790416108444,
+      "cpu": 4.875384,
+      "others": 5.05,
+      "memory": 2290338192
+     }
+    },
+    {
+     "at": "2026-12-30 17:05",
+     "first": "default",
+     "mains": true,
+     "mains_from": "power log",
+     "powermode": null,
+     "default": {
+      "wall": 4.643079665955156,
+      "cpu": 4.914231999999999,
+      "others": 4.61,
+      "memory": 2287028624
+     }
+    },
+    {
+     "at": "2026-12-30 17:06",
+     "first": "default",
+     "mains": true,
+     "mains_from": "power log",
+     "powermode": null,
+     "default": {
+      "wall": 4.365978499874473,
+      "cpu": 4.617349,
+      "others": 2.95,
+      "memory": 2287946008
+     }
+    },
+    {
+     "at": "2026-12-30 17:06",
+     "first": "default",
+     "mains": true,
+     "mains_from": "power log",
+     "powermode": null,
+     "default": {
+      "wall": 5.1008724588900805,
+      "cpu": 5.2163,
+      "others": 8.01,
+      "memory": 2287782288
+     }
+    },
+    {
+     "at": "2026-12-30 17:06",
+     "first": "default",
+     "mains": true,
+     "mains_from": "power log",
+     "powermode": null,
+     "default": {
+      "wall": 5.060003041988239,
+      "cpu": 5.323412,
+      "others": 8.38,
+      "memory": 2284997008
+     }
+    },
+    {
+     "at": "2026-12-30 17:06",
+     "first": "default",
+     "mains": true,
+     "mains_from": "power log",
+     "powermode": null,
+     "default": {
+      "wall": 5.052000666037202,
+      "cpu": 5.181102999999999,
+      "others": 8.19,
+      "memory": 2283850128
+     }
+    },
+    {
+     "at": "2026-12-30 17:06",
+     "first": "default",
+     "mains": true,
+     "mains_from": "power log",
+     "powermode": null,
+     "default": {
+      "wall": 5.167437041876838,
+      "cpu": 5.420725,
+      "others": 8.02,
+      "memory": 2289453480
+     }
+    },
+    {
+     "at": "2026-12-30 17:07",
+     "first": "default",
+     "mains": true,
+     "mains_from": "power log",
+     "powermode": null,
+     "default": {
+      "wall": 5.336217541946098,
+      "cpu": 5.436271,
+      "others": 9.17,
+      "memory": 2292238784
+     }
+    },
+    {
+     "at": "2026-12-30 17:07",
+     "first": "default",
+     "mains": true,
+     "mains_from": "power log",
+     "powermode": null,
+     "default": {
+      "wall": 5.470819665817544,
+      "cpu": 5.416202,
+      "others": 9.16,
+      "memory": 2287094160
+     }
+    },
+    {
+     "at": "2026-12-30 17:10",
+     "first": "default",
+     "mains": true,
+     "mains_from": "power log",
+     "powermode": null,
+     "default": {
+      "wall": 4.072968708118424,
+      "cpu": 4.327496,
+      "others": 2.85,
+      "memory": 2288306600
+     }
+    },
+    {
+     "at": "2026-12-30 17:10",
+     "first": "default",
+     "mains": true,
+     "mains_from": "power log",
+     "powermode": null,
+     "default": {
+      "wall": 4.022267041960731,
+      "cpu": 4.2553339999999995,
+      "others": 1.62,
+      "memory": 2285750528
+     },
+     "after": {
+      "wall": 0.7778620419558138,
+      "cpu": 1.3203399999999998,
+      "others": 1.7,
+      "memory": 524093552
+     },
+     "after_fast": {
+      "wall": 0.04732712497934699,
+      "cpu": 0.03114,
+      "others": 2.04,
+      "memory": 6177680
+     },
+     "times_as_fast": {
+      "after": 5.171,
+      "after_fast": 84.989
+     }
+    }
+   ],
+   "pages": 1
+  },
+  "scan_rapidocr": {
+   "commit": "4513d91",
+   "files": 1,
+   "pairs": [
+    {
+     "at": "2026-12-30 23:21",
+     "first": "rapidocr",
+     "mains": true,
+     "powermode": 0,
+     "rapidocr": {
+      "wall": 33.63526679086499,
+      "cpu": 130.40529100000003,
+      "others": 1.52,
+      "memory": 6304502776
+     },
+     "after_rapidocr": {
+      "wall": 6.769518457818776,
+      "cpu": 65.201587,
+      "others": 1.59,
+      "memory": 3931725696
+     },
+     "times_as_fast": {
+      "after_rapidocr": 4.969
+     }
+    },
+    {
+     "at": "2026-12-30 23:22",
+     "first": "after_rapidocr",
+     "mains": true,
+     "powermode": 0,
+     "after_rapidocr": {
+      "wall": 6.877435749862343,
+      "cpu": 66.34679200000001,
+      "others": 1.67,
+      "memory": 3741703440
+     },
+     "rapidocr": {
+      "wall": 33.64214379200712,
+      "cpu": 130.492924,
+      "others": 1.4,
+      "memory": 5717201360
+     },
+     "times_as_fast": {
+      "after_rapidocr": 4.892
+     }
+    },
+    {
+     "at": "2026-12-30 23:24",
+     "first": "rapidocr",
+     "mains": true,
+     "powermode": 0,
+     "rapidocr": {
+      "wall": 33.6073904579971,
+      "cpu": 130.574029,
+      "others": 1.47,
+      "memory": 5758128664
+     },
+     "after_rapidocr": {
+      "wall": 6.7100317501463,
+      "cpu": 66.379335,
+      "others": 1.54,
+      "memory": 3893043048
+     },
+     "times_as_fast": {
+      "after_rapidocr": 5.009
+     }
+    }
+   ],
+   "pages": 9
+  },
+  "pictures": {
+   "commit": "4513d91",
+   "files": 20,
+   "pairs": [
+    {
+     "at": "2026-12-30 23:26",
+     "first": "default",
+     "mains": true,
+     "powermode": 0,
+     "default": {
+      "wall": 33.49063208280131,
+      "cpu": 75.658746,
+      "others": 1.44,
+      "memory": 4437856984
+     },
+     "after": {
+      "wall": 7.307918082922697,
+      "cpu": 56.700819,
+      "others": 2.03,
+      "memory": 2742137120
+     },
+     "after_fast": {
+      "wall": 1.3796897090505809,
+      "cpu": 6.030715,
+      "others": 1.43,
+      "memory": 355014152
+     },
+     "times_as_fast": {
+      "after": 4.583,
+      "after_fast": 24.274
+     }
+    },
+    {
+     "at": "2026-12-30 23:27",
+     "first": "after",
+     "mains": true,
+     "powermode": 0,
+     "after": {
+      "wall": 7.127380958991125,
+      "cpu": 56.062885,
+      "others": 1.98,
+      "memory": 2693904088
+     },
+     "after_fast": {
+      "wall": 1.6168500420171767,
+      "cpu": 6.102696,
+      "others": 1.49,
+      "memory": 348345816
+     },
+     "default": {
+      "wall": 33.83254387485795,
+      "cpu": 77.562373,
+      "others": 1.49,
+      "memory": 4463989512
+     },
+     "times_as_fast": {
+      "after": 4.747,
+      "after_fast": 20.925
+     }
+    },
+    {
+     "at": "2026-12-30 23:29",
+     "first": "default",
+     "mains": true,
+     "powermode": 0,
+     "default": {
+      "wall": 33.60794000001624,
+      "cpu": 76.445519,
+      "others": 1.48,
+      "memory": 4426781304
+     },
+     "after": {
+      "wall": 7.145199249964207,
+      "cpu": 57.345619,
+      "others": 2.05,
+      "memory": 2697525312
+     },
+     "after_fast": {
+      "wall": 1.462839791085571,
+      "cpu": 6.020143,
+      "others": 1.36,
+      "memory": 354948016
+     },
+     "times_as_fast": {
+      "after": 4.704,
+      "after_fast": 22.974
+     }
+    }
+   ],
+   "pages": 105
+  },
+  "threads": {
+   "commit": "4513d91",
+   "files": 20,
+   "note": "Rounds that noise cut off before their end were not saved for this row.",
+   "pairs": [
+    {
+     "at": "2026-12-30 23:37",
+     "first": "after",
+     "mains": true,
+     "mains_from": "power log",
+     "powermode": null,
+     "after": {
+      "wall": 7.354474625084549,
+      "cpu": 49.895327,
+      "others": 5.29,
+      "memory": 2683431232
+     }
+    },
+    {
+     "at": "2026-12-30 23:46",
+     "first": "after",
+     "mains": true,
+     "mains_from": "power log",
+     "powermode": null,
+     "after": {
+      "wall": 6.954745250055566,
+      "cpu": 51.308331,
+      "others": 2.29,
+      "memory": 2614749648
+     },
+     "after_8": {
+      "wall": 8.084875374799594,
+      "cpu": 47.983629,
+      "others": 1.66,
+      "memory": 2058265480
+     },
+     "after_4": {
+      "wall": 13.115946625126526,
+      "cpu": 43.053872999999996,
+      "others": 1.49,
+      "memory": 1458739752
+     },
+     "times_as_fast": {
+      "after_8": 0.86,
+      "after_4": 0.53
+     }
+    },
+    {
+     "at": "2026-12-30 23:47",
+     "first": "after_4",
+     "mains": true,
+     "mains_from": "power log",
+     "powermode": null,
+     "after_4": {
+      "wall": 12.738628583028913,
+      "cpu": 43.237202,
+      "others": 1.55,
+      "memory": 1451088496
+     },
+     "after_8": {
+      "wall": 8.403572167037055,
+      "cpu": 47.117035,
+      "others": 1.62,
+      "memory": 2047453816
+     },
+     "after": {
+      "wall": 6.772993833059445,
+      "cpu": 50.421692,
+      "others": 2.33,
+      "memory": 2660657688
+     },
+     "times_as_fast": {
+      "after_8": 0.806,
+      "after_4": 0.532
+     }
+    },
+    {
+     "at": "2026-12-30 23:52",
+     "first": "after",
+     "mains": true,
+     "mains_from": "power log",
+     "powermode": null,
+     "after": {
+      "wall": 6.970058707986027,
+      "cpu": 52.139253,
+      "others": 1.85,
+      "memory": 2670569528
+     },
+     "after_8": {
+      "wall": 8.715239749988541,
+      "cpu": 48.166689000000005,
+      "others": 1.89,
+      "memory": 2034362880
+     },
+     "after_4": {
+      "wall": 13.019139459123835,
+      "cpu": 43.871425,
+      "others": 1.76,
+      "memory": 1435523600
+     },
+     "times_as_fast": {
+      "after_8": 0.8,
+      "after_4": 0.535
+     }
+    }
+   ]
   }
  }
 }

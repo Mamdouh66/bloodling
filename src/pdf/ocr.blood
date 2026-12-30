@@ -8,10 +8,45 @@ priv const READING_SCALE: f32 = 3.0
 priv const MAX_TOUCHES: u64 = 300_000_000
 
 /// Read the text that the file does not have, or all of it. The regions are those of the layout model, before any clean-up.
-/// The page had `turns` quarter turns to the right.
-priv fn read_pixels(file: File, mut page: Page, turns: u8, regions: [Region], everything: bool, models: docling.models.Models) needs { std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { docling.Error, Late } {
-    let areas: Vec<Rect> = if everything { [Rect { l: 0.0, t: 0.0, r: page.width, b: page.height }] } else { areas_to_read(page, regions) }
-    if areas.is_empty() { return }
+/// The page had `turns` quarter turns to the right. Gives the regions left for `read_figures`.
+priv fn read_pixels(file: File, mut page: Page, turns: u8, regions: [Region], everything: bool, models: docling.models.Models) -> Vec<Region> needs { std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { docling.Error, Late } {
+    if everything {
+        let lines = read_areas(file, page, turns, [Rect { l: 0.0, t: 0.0, r: page.width, b: page.height }], models)?
+        page.lines = []
+        page.styles = []
+        page.words = []
+        merge_ocr(mut page, move lines)
+        return []
+    }
+    let places = regions_to_read(page, regions)
+    if places.is_empty() { return [] }
+    if !page.lines.is_empty() && in_figures(page, regions, places) {
+        merge_ocr(mut page, [])
+        return places
+    }
+    merge_ocr(mut page, read_areas(file, page, turns, join_areas(places.map { r => r.rect }, page.width, page.height), models)?)
+    []
+}
+
+/// Read the text in the figures of a page whose layout is ready. It only becomes a part of these figures. So the rest of the
+/// document does not depend on whether anyone asks for this text.
+priv fn read_figures(file: File, page: Page, mut layout: Layout, regions: [Region], places: Vec<Region>, models: docling.models.Models) needs { std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { docling.Error, Late } {
+    let read = Page { no: page.no, width: page.width, height: page.height, lines: page.lines.clone(), styles: page.styles.clone(), words: [], fonts: [], bitmaps: [], rules: [], shapes: [], links: [] }
+    merge_ocr(mut read, read_areas(file, page, 0, join_areas(places.map { r => r.rect }, page.width, page.height), models)?)
+    put_into_figures(mut layout, read, arrange(read, regions))
+}
+
+/// Take the parts of all pictures from another layout of the same regions.
+fn put_into_figures(mut layout: Layout, read: Page, other: Layout) {
+    for id in other.top {
+        let c = other.clusters[id.to_u64()]
+        // Both have the regions in the same order.
+        if c.label == .Picture { layout.clusters[id.to_u64()].read = children_of(read, other, c) }
+    }
+}
+
+/// The lines of text in some areas of a page.
+priv fn read_areas(file: File, page: Page, turns: u8, areas: Vec<Rect>, models: docling.models.Models) -> Vec<TextCell> needs { std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { docling.Error, Late } {
     let image = file.raster(page.no, READING_SCALE)?.turned(turns)
     let share = image.fit(READING_SCALE)
     let lines = models.read(image, areas.map { a => a.scaled(share) }, file.pace)? ?? fail Late {}
@@ -19,12 +54,7 @@ priv fn read_pixels(file: File, mut page: Page, turns: u8, regions: [Region], ev
         lines[i].rect = lines[i].rect.scaled_back(share)
         if !lines[i].rect.is_possible() { fail docling.Error.Unsupported { what: "text recognition, because the model process gave lines far away from the page" } }
     }
-    if everything {
-        page.lines = []
-        page.styles = []
-        page.words = []
-    }
-    merge_ocr(mut page, without_repeats(move lines))
+    without_repeats(move lines)
 }
 
 /// The models take images of one scale. Those of very large pages have fewer pixels, so make them images of a smaller page.

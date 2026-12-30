@@ -31,6 +31,8 @@ struct Library {
     /// The address without the last part.
     url: str
     archives: [Archive; 3]
+    /// What to add to the download command to get only this library.
+    option: str = ""
 }
 
 struct Archive {
@@ -94,6 +96,7 @@ priv const PDFIUM: Library = Library {
             member_sha256: "340067b494c56e33cd99e952cb0f35e34b66e2bc5a92681b877ea3a54162c931"
         },
     ]
+    option: " --fast"
 }
 
 priv const LAYOUT: File = File {
@@ -156,6 +159,7 @@ fn Library.file(l: Library) -> File needs { std.sys.Env } fails { docling.Error 
         path: "${l.folder}/${l.name}.${if n == 0 { "dylib" } else { "so" }}"
         sha256: a.member_sha256.clone()
         source: Source { url: "${l.url}/${a.name}", size: a.size, sha256: a.sha256.clone(), member: a.member.clone() }
+        option: l.option.clone()
     }
 }
 
@@ -171,12 +175,14 @@ pub fn folder(chosen: Option<str>) -> str needs { std.sys.Env } fails { docling.
     "$home/.cache/bloodling/models"
 }
 
-/// Whether `data` has this SHA-256 sum, written with 64 small hexadecimal digits.
-priv fn has_sum(data: [u8], sha256: str) -> bool {
+/// The SHA-256 sum of `data`, written with 64 small hexadecimal digits.
+priv fn sum_of(data: [u8]) -> str {
     let hash = std.crypto.Sha256.new()
     hash.update(data)
-    std.enc.hex_32(hash.finish()) == sha256
+    std.enc.hex_32(hash.finish())
 }
+
+priv fn has_sum(data: [u8], sha256: str) -> bool { sum_of(data) == sha256 }
 
 /// Refuse a folder or a file that every user of the system may change: another one could put a library there after the check
 /// of the sum. Who owns it does not matter, and neither does its group, because containers and shared folders have others.

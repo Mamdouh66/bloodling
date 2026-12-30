@@ -57,7 +57,8 @@ priv fn file_head(path: str) -> std.bytes.Bytes needs { std.sys.Fs } fails { std
     head
 }
 
-priv const PDF_ERROR: str = "reading PDF files needs models and libraries. Run: bloodling models download"
+priv const PDF_ERROR: str = "reading PDF files needs models and libraries. Run: bloodling models download. To read them without models, run: bloodling models download --fast"
+priv const FAST_ERROR: str = "reading PDF files with --fast needs PDFium. Run: bloodling models download --fast"
 priv const PDF_NAME: str = "this is a PDF file. Give it the extension .pdf"
 priv const IMAGE_ERROR: str = "reading images needs models and libraries. Run: bloodling models download"
 priv const UNKNOWN_ERROR: str = "bloodling cannot read this type of file."
@@ -65,7 +66,8 @@ priv const UNKNOWN_ERROR: str = "bloodling cannot read this type of file."
 /// Keep the descriptor open after checking the header. Only reserve space for a supported file.
 priv fn read_input(job: Job, files: PdfFiles, mut data: std.bytes.Bytes) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
     let ext = docling.extension(job.path)
-    if ext == "pdf" && !files.has_library { return PDF_ERROR }
+    let no_library = if files.fast { FAST_ERROR } else { PDF_ERROR }
+    if ext == "pdf" && !files.has_library { return no_library }
     if image_extension(ext) && !files.has_models { return IMAGE_ERROR }
     let fd = std.sys.Fs.open(job.path, .ReadNonBlock)?
     defer { let _ = try std.sys.Fs.close(move fd) }
@@ -76,7 +78,7 @@ priv fn read_input(job: Job, files: PdfFiles, mut data: std.bytes.Bytes) -> str 
     let unknown = docling.by_extension(ext) is .Unknown
     if data.view_of().starts_with("%PDF-") && ext != "pdf" {
         if !unknown { return PDF_NAME }
-        if !files.has_library { return PDF_ERROR }
+        if !files.has_library { return no_library }
     }
     if unknown {
         while data.len() < 8192 {

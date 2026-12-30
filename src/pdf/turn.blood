@@ -7,17 +7,17 @@ namespace docling.pdf
 priv const FEW_CHARACTERS: u64 = 20
 
 /// Read the text of a page from its pixels. If the page lies on its side or upside down, turn it and look again. Gives the
-/// quarter turns to the right. Pages with text in the file stay as they are.
-fn read_upright(file: File, mut page: Page, mut regions: Vec<Region>, everything: bool, models: docling.models.Models) -> u8 needs { std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { docling.Error, Late } {
+/// quarter turns to the right, and the regions left for `read_figures`. Pages with text in the file stay as they are.
+fn read_upright(file: File, mut page: Page, mut regions: Vec<Region>, everything: bool, models: docling.models.Models) -> (u8, Vec<Region>) needs { std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { docling.Error, Late } {
     let own_text = !everything && !page.lines.is_empty()
-    read_pixels(file, mut page, 0, regions, everything, models)?
+    let left = read_pixels(file, mut page, 0, regions, everything, models)?
     let turns = if own_text { 0 } else { direction_of(page.lines, { i => page.lines[i].turn }) }
     if turns > 0 {
         page = page.turned(turns)
         regions = find_regions(file, page.no, turns, models)?
-        read_pixels(file, mut page, turns, regions, everything, models)?
+        left = read_pixels(file, mut page, turns, regions, everything, models)?
     }
-    turns
+    (turns, left)
 }
 
 /// The direction of nearly all text of a page, or 0. `turn` gives that of a line.

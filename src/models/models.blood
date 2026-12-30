@@ -13,19 +13,43 @@ pub struct Options {
     pub rapidocr: bool = true
     /// The languages of that text, with commas between them, or none for the usual ones.
     pub languages: str = ""
+    /// Whether the layout model runs on the graphics processor of a Mac.
+    pub graphics: bool = false
+    /// Whether there is only one file.
+    pub single: bool = false
 }
 
 pub struct Models {
     priv program: str
     priv dir: str
     priv options: Options
-    /// How many processes there can be, and how many pages can be in work.
-    priv width: u64
-    priv pages: u64
-    priv free: std.sync.Semaphore
+    /// How many pages can be in work.
+    pub pages: u64
+    pub readers: docling.pdf.Readers
     priv free_pages: std.sync.Semaphore
-    /// The processes that have nothing to do.
-    priv idle: std.sync.Mutex<Vec<Helper>>
+    priv workers: Pool
+    /// The process that runs the layout model on the graphics processor. It has no other models, and `workers` then do not
+    /// load this one.
+    priv graphics: Pool
+    /// Off once that process failed. The workers find the regions of all pages after that.
+    priv uses_graphics: std.sync.Atomic<bool>
+    priv prepared: std.sync.Atomic<bool>
+}
+
+/// Some processes that can stand in for each other.
+priv struct Pool {
+    /// How many there can be.
+    width: u64
+    free: std.sync.Semaphore
+    /// Those that have nothing to do.
+    idle: std.sync.Mutex<Vec<Helper>>
+}
+
+priv fn Pool.new(width: u64) -> Pool { Pool { width, free: std.sync.Semaphore.new(width), idle: std.sync.Mutex.new([]) } }
+
+priv fn Pool.close(move p: Pool) needs { std.sys.Process } {
+    let Pool { idle, .. } = move p
+    end_all(std.sync.Mutex.into_inner(move idle))
 }
 
 /// The memory of the computer for each process. One takes up to 1.4 GB.
@@ -49,15 +73,36 @@ priv const OLD_PROCESSOR: str = "this page on this processor, because a model li
 /// Use the models in `dir`, where `bloodling models download` puts them. `program` is this executable.
 /// `threads` is how many pages can be in work, of all files together. `memory` is what the computer has.
 pub fn open(program: str, dir: str, move options: Options, threads: u64 = 1, memory: u64 = u64.MAX) -> Models {
-    let width = std.num.max(std.num.min(threads / THREADS.to_u64(), memory / ROOM), 1)
+    let workers = Pool.new(std.num.max(std.num.min(threads / THREADS.to_u64(), memory / ROOM), 1))
     Models {
-        program: program.clone(), dir: dir.clone(), options, width, pages: threads
-        free: std.sync.Semaphore.new(width), free_pages: std.sync.Semaphore.new(threads), idle: std.sync.Mutex.new([])
+        program: program.clone(), dir: dir.clone(), pages: threads, readers: docling.pdf.Readers.new(threads), free_pages: std.sync.Semaphore.new(threads)
+        workers, graphics: Pool.new(1), uses_graphics: std.sync.Atomic.new(options.graphics), prepared: std.sync.Atomic.new(false), options
     }
 }
 
+/// Start the process with the layout model for a file with so many pages. It loads the model while PDFium draws the first one.
+///
+/// A graphics processor needs 40 ms for a page and the processor 170 ms, but the model takes longer to load for it. So a run
+/// with nothing but one page takes the processor.
+pub fn Models.prepare(m: Models, pages: u32) needs { std.sys.Process } {
+    if m.prepared.swap(true, .Relaxed) { return }
+    if m.options.single && pages == 1 { m.uses_graphics.store(false, .Relaxed) }
+    if m.uses_graphics.load(.Relaxed) { m.prepare_one(m.graphics, ASK_GRAPHICS) } else { m.prepare_one(m.workers, ASK_LAYOUT) }
+}
+
+/// Whether the processor ran the layout model for a file with so many pages where a graphics processor is faster.
+pub fn Models.missed_graphics(m: Models, pages: u32) -> bool { !m.uses_graphics.load(.Relaxed) && !(m.options.single && pages == 1) }
+
+priv fn Models.prepare_one(m: Models, pool: Pool, what: u32) needs { std.sys.Process } {
+    pool.free.acquire(1)
+    defer pool.free.release(1)
+    if pool.idle.with({ mut idle => !idle.is_empty() }) { return }
+    // Without a process now, the first question tries again and says what is wrong.
+    if (try start(m, what)) is .Ok(child) { pool.idle.with { mut idle => idle.push(Helper { child, known: [what] }) } }
+}
+
 /// How many pages of a file to read at the same time: one for each process, and one to be drawn meanwhile.
-pub fn Models.pages_at_once(m: Models) -> u64 { std.num.min(m.width + 1, m.pages) }
+pub fn Models.pages_at_once(m: Models) -> u64 { std.num.min(m.workers.width + 1, m.pages) }
 
 /// Start to work on a page. A large one waits until there is no other.
 pub fn Models.enter(m: Models, large: bool, pace: docling.pdf.Pace) needs { std.sys.Clock } {
@@ -76,8 +121,21 @@ pub fn Models.leave(m: Models, large: bool, pace: docling.pdf.Pace) needs { std.
 pub fn Models.layout(m: Models, page: docling.pdf.Raster, pace: docling.pdf.Pace) -> Option<Vec<docling.pdf.Region>> needs { std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { docling.Error } {
     let body = std.bytes.Bytes.with_capacity(page.rgb.len() + 16)
     put_page(mut body, page)
+    if m.uses_graphics.load(.Relaxed) {
+        match try m.try_ask(m.graphics, ASK_GRAPHICS, body, pace, 1) {
+            .Ok(.Answer { bytes }) => if take_regions(bytes) is .Some(regions) { return .Some(regions) },
+            .Ok(.Late) => return .None,
+            _ => {},
+        }
+        m.uses_graphics.store(false, .Relaxed)
+    }
     let answer = m.ask(ASK_LAYOUT, body, pace)? ?? return .None
     .Some(take_regions(answer) ?? fail .Unsupported { what: CRASHED })
+}
+
+/// Let Core ML compile the layout model. False if its process ended.
+fn Models.compile(m: Models, pace: docling.pdf.Pace) -> bool needs { std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { docling.Error } {
+    m.try_ask(m.graphics, ASK_COMPILE, [], pace, 1)? is .Answer
 }
 
 /// The grid of a table, whose text cells are `cells`. Upstream shows the model a page at 144 dpi, and this takes no other
@@ -105,8 +163,9 @@ pub fn Models.read(m: Models, page: docling.pdf.Raster, areas: [docling.pdf.Rect
 }
 
 pub fn Models.close(move m: Models) needs { std.sys.Process } {
-    let Models { idle, .. } = move m
-    end_all(std.sync.Mutex.into_inner(move idle))
+    let Models { workers, graphics, .. } = move m
+    (move workers).close()
+    (move graphics).close()
 }
 
 priv fn end_all(move helpers: Vec<Helper>) needs { std.sys.Process } {
@@ -116,10 +175,12 @@ priv fn end_all(move helpers: Vec<Helper>) needs { std.sys.Process } {
     }
 }
 
-priv fn start(m: Models) -> std.sys.IoChild needs { std.sys.Process } fails { docling.Error } {
+/// Start a process that is about to get the question `what`.
+priv fn start(m: Models, what: u32) -> std.sys.IoChild needs { std.sys.Process } fails { docling.Error } {
     let command = std.sys.command(m.program)
     command.args.push(SERVER.clone())
     command.args.push(m.dir.clone())
+    command.args.push("$what")
     command.args.push("${std.sys.Process.pid()}")
     // It needs nothing from the environment, not even the variables that change how libraries load. This one stops macOS
     // from keeping large blocks of memory after they are free. ONNX Runtime asks for new ones all the time.
@@ -130,25 +191,25 @@ priv fn start(m: Models) -> std.sys.IoChild needs { std.sys.Process } fails { do
 }
 
 /// A process that has the model for this question, or else any that is free, or a new one.
-priv fn Models.helper(m: Models, what: u32) -> Helper needs { std.sys.Process } fails { docling.Error } {
-    let found = m.idle.with { mut idle =>
+priv fn Models.helper(m: Models, pool: Pool, what: u32) -> Helper needs { std.sys.Process } fails { docling.Error } {
+    let found = pool.idle.with { mut idle =>
         let at: u64 = 0
         for i in 0..idle.len() { if idle[i].known.contains(what) { at = i } }
         let h: Option<Helper> = try idle.swap_remove(at)
         h
     }
-    match move found { .Some(h) => h, .None => Helper { child: start(m)?, known: [] } }
+    match move found { .Some(h) => h, .None => Helper { child: start(m, what)?, known: [] } }
 }
 
 priv fn Models.ask(m: Models, what: u32, body: [u8], pace: docling.pdf.Pace) -> Option<std.bytes.Bytes> needs { std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { docling.Error } {
     if body.len() > MAX_MESSAGE { fail .TooLarge { what: "the image of a page" } }
-    match m.try_ask(what, body, pace, 1)? {
+    match m.try_ask(m.workers, what, body, pace, 1)? {
         .Answer { bytes } => .Some(bytes),
         .Late => .None,
         .Crash => {
-            if m.width == 1 { fail .Unsupported { what: CRASHED } }
+            if m.workers.width == 1 { fail .Unsupported { what: CRASHED } }
             // Perhaps the processes needed too much memory together.
-            match m.try_ask(what, body, pace, m.width)? {
+            match m.try_ask(m.workers, what, body, pace, m.workers.width)? {
                 .Answer { bytes } => .Some(bytes),
                 .Late => .None,
                 .Crash => fail .Unsupported { what: CRASHED },
@@ -159,14 +220,14 @@ priv fn Models.ask(m: Models, what: u32, body: [u8], pace: docling.pdf.Pace) -> 
 
 priv enum Reply { Answer { bytes: std.bytes.Bytes }, Late, Crash }
 
-/// Ask one process. With a `share` of all processes there is no other meanwhile.
-priv fn Models.try_ask(m: Models, what: u32, body: [u8], pace: docling.pdf.Pace, share: u64) -> Reply needs { std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { docling.Error } {
+/// Ask one process of a pool. With a `share` of all of them there is no other meanwhile.
+priv fn Models.try_ask(m: Models, pool: Pool, what: u32, body: [u8], pace: docling.pdf.Pace, share: u64) -> Reply needs { std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { docling.Error } {
     pace.rest()
-    m.free.acquire(share)
+    pool.free.acquire(share)
     pace.work()
-    defer m.free.release(share)
-    if share > 1 { end_all(m.idle.with { mut idle => std.mem.replace(mut idle, []) }) }
-    let Helper { child, known } = m.helper(what)?
+    defer pool.free.release(share)
+    if share > 1 { end_all(pool.idle.with { mut idle => std.mem.replace(mut idle, []) }) }
+    let Helper { child, known } = m.helper(pool, what)?
     let until = pace.until()
     let end = std.num.min(std.sys.Clock.now() + PATIENCE * 1_000_000_000, until)
     let result = try {
@@ -177,7 +238,7 @@ priv fn Models.try_ask(m: Models, what: u32, body: [u8], pace: docling.pdf.Pace,
     match move result {
         .Ok((status, answer)) => {
             if !known.contains(what) { known.push(what) }
-            m.idle.with { mut idle => idle.push(Helper { child, known }) }
+            pool.idle.with { mut idle => idle.push(Helper { child, known }) }
             if status == OK { return .Answer { bytes: answer } }
             let text = answer.to_str() ?? CRASHED.clone()
             match status {

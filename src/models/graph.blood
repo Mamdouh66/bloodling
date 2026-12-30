@@ -279,6 +279,14 @@ fn mapped_model(model: [u8], path: str) -> std.bytes.Bytes fails { docling.Error
     out
 }
 
+/// Give a model the name under which ONNX Runtime keeps what Core ML makes of it. Without one, the name depends on the path.
+fn put_key(mut model: std.bytes.Bytes) {
+    let entry = std.bytes.Bytes.new()
+    field(mut entry, 1, "COREML_CACHE_KEY")
+    field(mut entry, 2, "heron")
+    field(mut model, 14, entry)
+}
+
 priv fn mapped_tensor(model: [u8], tensor: Part, path: str) -> std.bytes.Bytes fails { docling.Error } {
     let out = std.bytes.Bytes.new()
     let floats = false
