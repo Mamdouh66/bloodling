@@ -11,6 +11,9 @@ struct Filled {
 /// A part of the document.
 struct Part {
     label: docling.doc.Label
+    /// Of a heading.
+    level: u32 = 1
+    weight: Option<Weight> = .None
     /// The number of its page.
     page: u32
     rect: Rect
@@ -53,9 +56,11 @@ struct Draft {
     parts: Vec<Part>
     /// The parts in reading order, without those inside a form.
     order: Vec<u32>
+    /// The numbers of the fonts, by their names.
+    fonts: std.BTreeMap<str, u32>
 }
 
-fn Draft.new() -> Draft { Draft { sheets: [], parts: [], order: [] } }
+fn Draft.new() -> Draft { Draft { sheets: [], parts: [], order: [], fonts: std.BTreeMap.new() } }
 
 /// The parts in reading order, with those of a form in its place.
 fn Draft.leaves(d: Draft) -> Vec<u32> { d.leaves_of(d.order) }
@@ -83,6 +88,7 @@ fn Draft.add_page(mut d: Draft, page: Page, layout: Layout, move tables: Vec<Opt
     let place = Vec.filled(layout.clusters.len(), docling.doc.NONE)
     for k in 0..layout.top.len() { place[layout.top[k].to_u64()] = base + k.to_u32() }
     let targets = targets_of(page.links)
+    let faces = faces_of(page, mut d.fonts)
     let left = MAX_LINK_CHECKS
     for k in 0..layout.top.len() {
         let c = layout.clusters[layout.top[k].to_u64()]
@@ -100,6 +106,7 @@ fn Draft.add_page(mut d: Draft, page: Page, layout: Layout, move tables: Vec<Opt
         std.mem.swap(mut image, mut images[k])
         d.parts.push(Part {
             label: c.label
+            weight: if c.label == .SectionHeader { weight_of(page, faces, c.cells) } else { .None }
             page: page.no
             rect: c.rect
             text: if plain { join_lines(page.lines, c.cells) } else { "" }
@@ -107,9 +114,12 @@ fn Draft.add_page(mut d: Draft, page: Page, layout: Layout, move tables: Vec<Opt
             children, inner: [], table, image, captions: [], footnotes: [], merged: []
         })
     }
+    for k in base.to_u64()..d.parts.len() {
+        if d.parts[k].label == .SectionHeader && names_part(d.parts[k], d.parts[base.to_u64()..]) { d.parts[k].label = .Text }
+    }
     let whole = Rect { l: 0.0, t: 0.0, r: page.width, b: page.height }
     d.sheets[d.sheets.len() - 1].legible = reads_pictures(d.parts[base.to_u64()..], page.bitmaps.any({ b => whole.inside(b) > 0.9 }))
-    let walls = separators(page, d.parts[base.to_u64()..])
+    let lines = separators(page, d.parts[base.to_u64()..])
     let loose: Vec<u32> = []
     let owned = Vec.filled(layout.top.len(), false)
     for k in 0..layout.top.len() {
@@ -119,10 +129,10 @@ fn Draft.add_page(mut d: Draft, page: Page, layout: Layout, move tables: Vec<Opt
         for id in c.children { ids.push(place[id.to_u64()]) }
         ids.sort()
         for id in ids { owned[(id - base).to_u64()] = true }
-        d.parts[base.to_u64() + k].inner = d.sort_parts(ids, [], page.width, page.height)
+        d.parts[base.to_u64() + k].inner = d.sort_parts(ids, [])
     }
     for k in 0..layout.top.len() { if !owned[k] { loose.push(base + k.to_u32()) } }
-    let order = d.sort_parts(loose, walls, page.width, page.height)
+    let order = d.sort_parts(loose, lines)
     let leaves = d.leaves_of(order)
     for id in order { d.order.push(id) }
     pair_captions(mut d.parts, leaves)
@@ -165,31 +175,27 @@ priv fn link_over(links: [Link], targets: [u64], box: Rect, mut left: u64) -> st
     if best < 0.5 { "" } else { links[found].uri.clone() }
 }
 
-/// Sort parts of one page: headers, then the content, then footers.
-priv fn Draft.sort_parts(d: Draft, ids: [u32], walls: [Rect], width: f32, height: f32) -> Vec<u32> {
+/// Sort parts of one page: headers, then the content, then footers. `lines` divide the content.
+priv fn Draft.sort_parts(d: Draft, ids: [u32], lines: [Rect]) -> Vec<u32> {
     let sorted: Vec<u32> = []
     for group in 0..3 {
         let items: Vec<Item> = []
         for id in ids {
             let p = d.parts[id.to_u64()]
             let own = match p.label { .PageHeader => 0, .PageFooter => 2, _ => 1 }
-            if own == group { items.push(Item { id, rect: p.rect, graphic: is_graphic(p.label) }) }
+            if own == group { items.push(Item { id, rect: p.rect, label: p.label }) }
         }
-        let vertical: Vec<Rect> = []
-        let count = items.len()
-        if group == 1 {
-            for w in walls {
-                if w.r > w.l { items.push(Item { id: docling.doc.NONE, rect: w, line: true }) } else { vertical.push(w) }
-            }
-        }
-        if count > MAX_SORTED {
-            for i in items { if !i.line { sorted.push(i.id) } }
+        if items.len() > MAX_SORTED {
+            for i in items { sorted.push(i.id) }
             continue
         }
-        for i in read_order(items, vertical, width, height) { if !items[i.to_u64()].line { sorted.push(items[i.to_u64()].id) } }
+        if group == 1 { for line in lines { items.push(Item { id: docling.doc.NONE, rect: line }) } }
+        for id in read_order(move items) { sorted.push(id) }
     }
     sorted
 }
+
+fn is_graphic(l: docling.doc.Label) -> bool { l == .Table || l == .Picture || l == .Code }
 
 priv fn gap(a: Rect, b: Rect) -> f32 {
     let u = a.union(b)
@@ -199,26 +205,21 @@ priv fn gap(a: Rect, b: Rect) -> f32 {
 }
 
 /// Give each caption one of the graphics right before or after it, the nearest one if possible. A caption with another
-/// choice makes room for one that has none.
+/// choice makes room for one that has none. Text on a graphic, such as the label of an axis, is no obstacle.
 priv fn pair_captions(mut parts: Vec<Part>, order: [u32]) {
     let choices: Vec<Vec<u32>> = []
     let captions: Vec<u32> = []
+    let graphics: Vec<Rect> = []
+    for id in order { if is_graphic(parts[id.to_u64()].label) { graphics.push(parts[id.to_u64()].rect) } }
+    let covered = order.to_vec().map { id => graphics.any({ g => g.shares_area(parts[id.to_u64()].rect) }) }
     // For a graphic, the caption that holds it, as an index into `captions`.
     let owner = Vec.filled(order.len(), docling.doc.NONE)
     for i in 0..order.len() {
         let c = parts[order[i].to_u64()]
         if c.label != .Caption { continue }
         let near: Vec<(f32, u32)> = []
-        let k = i
-        while k > 0 && is_graphic(parts[order[k - 1].to_u64()].label) {
-            k -= 1
-            near.push((gap(c.rect, parts[order[k].to_u64()].rect), k.to_u32()))
-        }
-        k = i + 1
-        while k < order.len() && is_graphic(parts[order[k].to_u64()].label) {
-            near.push((gap(c.rect, parts[order[k].to_u64()].rect), k.to_u32()))
-            k += 1
-        }
+        for k in 1..=i { if !passes(parts, order, covered, c.rect, i - k, mut near) { break } }
+        for k in i + 1..order.len() { if !passes(parts, order, covered, c.rect, k, mut near) { break } }
         near.sort_by { a, b => compare(a.0, b.0) }
         captions.push(order[i])
         choices.push(near.map { x => x.1 })
@@ -256,6 +257,13 @@ priv fn pair_captions(mut parts: Vec<Part>, order: [u32]) {
         parts[order[g].to_u64()].captions.push(caption)
         parts[caption.to_u64()].taken = true
     }
+}
+
+/// Whether a caption can look past the part at `k`. If that is a graphic, it is one of its choices.
+priv fn passes(parts: [Part], order: [u32], covered: [bool], caption: Rect, k: u64, mut near: Vec<(f32, u32)>) -> bool {
+    let p = parts[order[k].to_u64()]
+    if is_graphic(p.label) { near.push((gap(caption, p.rect), k.to_u32())) }
+    covered[k]
 }
 
 /// Footnotes right after a table or a picture belong to it.

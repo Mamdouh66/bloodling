@@ -11,7 +11,7 @@ priv const FEW_CHARACTERS: u64 = 20
 fn read_upright(file: File, mut page: Page, mut regions: Vec<Region>, everything: bool, models: docling.models.Models) -> u8 needs { std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { docling.Error, Late } {
     let own_text = !everything && !page.lines.is_empty()
     read_pixels(file, mut page, 0, regions, everything, models)?
-    let turns = if own_text { 0 } else { direction_of(page.lines) }
+    let turns = if own_text { 0 } else { direction_of(page.lines, { i => page.lines[i].turn }) }
     if turns > 0 {
         page = page.turned(turns)
         regions = find_regions(file, page.no, turns, models)?
@@ -20,13 +20,13 @@ fn read_upright(file: File, mut page: Page, mut regions: Vec<Region>, everything
     turns
 }
 
-/// The direction of nearly all text of a page, or 0.
-fn direction_of(lines: [TextCell]) -> u8 {
+/// The direction of nearly all text of a page, or 0. `turn` gives that of a line.
+fn direction_of(lines: [TextCell], turn: (u64) -> u8) -> u8 {
     let counts: [u64; 4] = [0; 4]
     let all: u64 = 0
-    for line in lines {
-        let n = docling.text.count_chars(line.text)
-        counts[line.turn.to_u64()] += n
+    for i in 0..lines.len() {
+        let n = docling.text.count_chars(lines[i].text)
+        counts[turn(i).to_u64()] += n
         all += n
     }
     for turn in 1..4u8 { if counts[turn.to_u64()] >= FEW_CHARACTERS && counts[turn.to_u64()] * 10 >= all * 9 { return turn } }
@@ -49,7 +49,7 @@ fn Page.turned(p: Page, turns: u8) -> Page {
     Page {
         no: p.no, width, height, lines: [], styles: [], words: [], fonts: p.fonts.clone()
         bitmaps: p.bitmaps.map { r => r.turned(turns, p.width, p.height) }, rules: p.rules.map { r => r.turned(turns, p.width, p.height) }
-        shapes: p.shapes.map { r => r.turned(turns, p.width, p.height) }
+        shapes: p.shapes.map { r => r.turned(turns, p.width, p.height) }, bars: p.bars.map { r => r.turned(turns, p.width, p.height) }
         links: p.links.map { link => Link { rect: link.rect.turned(turns, p.width, p.height), uri: link.uri.clone() } }
     }
 }

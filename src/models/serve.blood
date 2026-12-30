@@ -1,7 +1,7 @@
 /// The model process: `bloodling --bloodling-models DIR PARENT`.
 ///
-/// ONNX Runtime is C++ and takes a lot of memory, so it runs apart from the converters, which share one such process. It
-/// opens no files besides the models, and gets the pages over a pipe.
+/// ONNX Runtime is C++ and takes a lot of memory, so it runs apart from the converters, which share one such process, and so
+/// does the text recognition of macOS. It opens no files besides the models, and gets the pages over a pipe.
 namespace docling.models
 
 pub const SERVER: str = "--bloodling-models"
@@ -16,7 +16,7 @@ priv struct Loaded {
     runtime: Option<Runtime> = .None
     layout: Option<Session> = .None
     tables: [Option<TableModel>; 2] = [.None, .None]
-    /// The language of the reader, and the reader.
+    /// The script of the reader, and the reader.
     reader: Option<(str, Reader)> = .None
 }
 
@@ -50,17 +50,16 @@ priv fn Loaded.table(mut l: Loaded, rt: Runtime, fast: bool) -> TableModel needs
     m
 }
 
-/// Load the models that read text in this language, unless they are there.
-priv fn Loaded.prepare_reader(mut l: Loaded, rt: Runtime, language: str) needs { Native, std.Unsafe, std.sys.Fs, std.os.Libc } fails { docling.Error } {
-    if l.reader is .Some((have, _)) && have == language { return }
-    let script = script_for(language)?
+/// Load the models that read this script, unless they are there.
+priv fn Loaded.prepare_reader(mut l: Loaded, rt: Runtime, script: Script) needs { Native, std.Unsafe, std.sys.Fs, std.os.Libc } fails { docling.Error } {
+    if l.reader is .Some((have, _)) && have == script.name { return }
     let sessions: Vec<Session> = []
     for f in script.files() {
         let none: Option<Session> = .None
         sessions.push(session(mut none, rt, if sessions.is_empty() { rt.options } else { rt.single_options }, l.dir, f)?)
     }
     let reader = load_reader(rt, script, sessions)?
-    l.reader = .Some((language.clone(), move reader))
+    l.reader = .Some((script.name.clone(), move reader))
 }
 
 priv fn Loaded.answer(mut l: Loaded, what: u32, move body: std.bytes.Bytes) -> std.bytes.Bytes needs { Native, std.Unsafe, std.tasks.Tasks, std.sys.Fs, std.sys.Env, std.os.Libc } fails { docling.Error } {
@@ -83,11 +82,19 @@ priv fn Loaded.answer(mut l: Loaded, what: u32, move body: std.bytes.Bytes) -> s
             put_grid(mut out, read_table(rt, model, page, table, words)?)
         },
         ASK_READ => {
-            let (language, areas) = take_areas(mut r) ?? fail .Malformed { what: "an area without its size" }
+            let (options, areas) = take_areas(mut r) ?? fail .Malformed { what: "an area without its size" }
             let at = r.pos()
             let page = take_page(move body, at) ?? fail .Malformed { what: "a page image without a proper size" }
+            if options.vision {
+                if open_vision(names_in(options.languages))? is .Some(v) {
+                    put_cells(mut out, v.read(page, areas)?)
+                    return out
+                }
+                if !options.rapidocr { fail .Unsupported { what: "text recognition by macOS for the language ${options.languages}" } }
+            }
+            let script = common_script(options.languages)?
             let rt = l.runtime()?
-            l.prepare_reader(rt, language)?
+            l.prepare_reader(rt, script)?
             let (_, reader) = l.reader ?? return out
             put_cells(mut out, read_text(rt, reader, page, areas)?)
         },

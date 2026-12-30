@@ -12,6 +12,8 @@ import sys
 import time
 import warnings
 
+from run import undisturbed
+
 warnings.filterwarnings("ignore")
 logging.disable(logging.CRITICAL)
 
@@ -29,13 +31,17 @@ def converter(engine):
 
 def main():
     docling, runs = converter(sys.argv[1]), int(sys.argv[2])
-    for n in range(runs + 1):
+
+    def once():
         begin, cpu, pages = time.perf_counter(), time.process_time(), 0
         for r in docling.convert_all(sys.argv[3:]):
             r.document.export_to_markdown()
             pages += len(r.pages)
-        if n or not runs:
-            print(json.dumps({"wall": time.perf_counter() - begin, "cpu": time.process_time() - cpu, "pages": pages}), flush=True)
+        return {"wall": time.perf_counter() - begin, "cpu": time.process_time() - cpu, "pages": pages}
+
+    first = once()
+    for r in undisturbed(once, runs) if runs else [first]:
+        print(json.dumps(r))
 
 
 if __name__ == "__main__":

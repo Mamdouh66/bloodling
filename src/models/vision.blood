@@ -1,0 +1,158 @@
+/// Text in pictures of pages, as Apple's Vision framework reads it. Docling uses it on a Mac too, through the Python package
+/// `ocrmac`. It is a part of macOS, so there is nothing to download. It is opened with the first page that needs it and
+/// never linked.
+namespace docling.models
+
+priv const VISION: std.ffi.CStr = c"/System/Library/Frameworks/Vision.framework/Vision"
+
+/// Vision refuses pictures with fewer pixels than this in a row or a column.
+priv const LEAST_SIDE: u64 = 3
+
+/// Points and boxes in parts of a picture, from its lower left corner.
+@repr(C)
+@derive(Copy)
+struct Spot { x: f64, y: f64 }
+
+@repr(C)
+@derive(Copy)
+struct Frame { x: f64, y: f64, width: f64, height: f64 }
+
+/// The open framework, and its names for the languages to read.
+struct Vision {
+    library: u64
+    languages: Vec<str>
+}
+
+/// Vision for these languages, or none if it does not know one of them. Without a language Vision finds out itself.
+fn open_vision(languages: [str]) -> Option<Vision> needs { Native } fails { docling.Error } {
+    let library = Native.open(VISION, 2)
+    if library == 0 { fail .Unsupported { what: "text recognition without the Vision framework of macOS" } }
+    let v = Vision { library, languages: [] }
+    let known = v.known()?
+    for l in languages { v.languages.push(vision_name(known, l) ?? return .None) }
+    .Some(v)
+}
+
+/// All languages that this version of macOS reads.
+priv fn Vision.known(v: Vision) -> Vec<str> needs { Native } fails { docling.Error } {
+    let pool = v.open_pool()?
+    defer v.close_pool(pool)
+    let list = v.send_one(v.request()?, c"supportedRecognitionLanguagesAndReturnError:", 0)?
+    let names: Vec<str> = []
+    for i in 0..v.send(list, c"count")? { names.push(v.text(v.send_one(list, c"objectAtIndex:", i)?)?) }
+    names
+}
+
+/// The first of Vision's names that means this language, like `pt-BR` for `pt`.
+fn vision_name(known: [str], language: str) -> Option<str> {
+    let wanted = language_of(language)
+    for name in known {
+        let l = language_of(name)
+        if !l.code.is_empty() && l.code == wanted.code && (l.writing == wanted.writing || wanted.writing.is_empty()) { return .Some(name.clone()) }
+    }
+    .None
+}
+
+/// The lines of text in some areas of a page, one area after the other.
+fn Vision.read(v: Vision, page: docling.pdf.Raster, areas: [docling.pdf.Rect]) -> Vec<docling.pdf.TextCell> needs { Native } fails { docling.Error } {
+    let cells: Vec<docling.pdf.TextCell> = []
+    for a in areas_on(page, areas)? {
+        if std.num.min(a.r - a.l, a.b - a.t) < LEAST_SIDE { continue }
+        let pool = v.open_pool()?
+        defer v.close_pool(pool)
+        let lines = v.lines(v.picture(page, a)?)?
+        for i in 0..v.send(lines, c"count")? { cells.push(v.cell(a, v.send_one(lines, c"objectAtIndex:", i)?)?) }
+    }
+    cells
+}
+
+/// What Vision finds in a picture.
+priv fn Vision.lines(v: Vision, picture: u64) -> u64 needs { Native } fails { docling.Error } {
+    // It is accurate and corrects words unless a request says otherwise.
+    let request = v.request()?
+    if v.languages.is_empty() {
+        // Docling does not ask for this, and then Vision takes every text for English.
+        let _ = v.send_one(request, c"setAutomaticallyDetectsLanguage:", 1)?
+    } else {
+        let list = v.send(v.class(c"NSMutableArray")?, c"array")?
+        for l in v.languages { let _ = v.send_one(list, c"addObject:", v.string(l)?)? }
+        let _ = v.send_one(request, c"setRecognitionLanguages:", list)?
+    }
+    let handler = v.send(v.class(c"VNImageRequestHandler")?, c"alloc")?
+    handler = v.kept(v.send_two(handler, c"initWithCGImage:options:", picture, v.send(v.class(c"NSDictionary")?, c"dictionary")?)?)?
+    let _ = v.send_two(handler, c"performRequests:error:", v.send_one(v.class(c"NSArray")?, c"arrayWithObject:", request)?, 0)?
+    let lines = v.send(request, c"results")?
+    if lines == 0 { fail .Unsupported { what: "this page, because the text recognition of macOS failed" } }
+    lines
+}
+
+priv fn Vision.cell(v: Vision, a: Area, line: u64) -> docling.pdf.TextCell needs { Native } fails { docling.Error } {
+    let best = v.send(v.send_one(line, c"topCandidates:", 1)?, c"firstObject")?
+    let (width, height) = ((a.r - a.l).to_f64(), (a.b - a.t).to_f64())
+    let send = v.symbol(c"objc_msgSend")?
+    let f = Native.ask_frame(send, line, v.message(c"boundingBox")?)
+    let from = Native.ask_spot(send, line, v.message(c"topLeft")?)
+    let to = Native.ask_spot(send, line, v.message(c"topRight")?)
+    let bottom = (1.0 - f.y) * height
+    a.cell(
+        f.x * width, bottom - f.height * height, (f.x + f.width) * width, bottom
+        v.text(v.send(best, c"string")?)?, Native.ask_number(send, line, v.message(c"confidence")?)
+        turn_towards((to.x - from.x) * width, (to.y - from.y) * height)
+    )
+}
+
+/// The direction of a line, see `docling.pdf.TextCell`, that goes this far to the right and up.
+fn turn_towards(right: f64, up: f64) -> u8 { if right.abs() >= up.abs() { if right >= 0.0 { 0 } else { 2 } } else if up > 0.0 { 1 } else { 3 } }
+
+/// An area of a page as a `CGImage`.
+priv fn Vision.picture(v: Vision, page: docling.pdf.Raster, a: Area) -> u64 needs { Native } fails { docling.Error } {
+    let row = page.width.to_u64() * 3
+    let pixels = page.rgb.view_of()[a.t * row + a.l * 3..(a.b - 1) * row + a.r * 3]
+    let data = v.kept(Native.make_data(v.symbol(c"CFDataCreate")?, 0, pixels, pixels.len().to_i64()))?
+    let source = v.kept(Native.make_source(v.symbol(c"CGDataProviderCreateWithCFData")?, data))?
+    let colors = v.kept(Native.base(v.symbol(c"CGColorSpaceCreateDeviceRGB")?))?
+    v.kept(Native.make_picture(v.symbol(c"CGImageCreate")?, a.r - a.l, a.b - a.t, 8, 24, row, colors, 0, source, 0, false, 0))?
+}
+
+priv fn Vision.request(v: Vision) -> u64 needs { Native } fails { docling.Error } {
+    v.kept(v.send(v.send(v.class(c"VNRecognizeTextRequest")?, c"alloc")?, c"init")?)?
+}
+
+priv fn Vision.symbol(v: Vision, name: std.ffi.CStr) -> u64 needs { Native } fails { docling.Error } {
+    let f = Native.symbol(v.library, name)
+    if f == 0 { fail .Unsupported { what: "text recognition on this version of macOS, which has no ${name.to_str() ?? ""}" } }
+    f
+}
+
+priv fn Vision.class(v: Vision, name: std.ffi.CStr) -> u64 needs { Native } fails { docling.Error } { Native.find(v.symbol(c"objc_getClass")?, name) }
+
+priv fn Vision.message(v: Vision, name: std.ffi.CStr) -> u64 needs { Native } fails { docling.Error } { Native.find(v.symbol(c"sel_registerName")?, name) }
+
+/// Send a message to an object. One to 0 does nothing and gives 0.
+priv fn Vision.send(v: Vision, to: u64, name: std.ffi.CStr) -> u64 needs { Native } fails { docling.Error } { v.send_two(to, name, 0, 0)? }
+
+priv fn Vision.send_one(v: Vision, to: u64, name: std.ffi.CStr, value: u64) -> u64 needs { Native } fails { docling.Error } { v.send_two(to, name, value, 0)? }
+
+priv fn Vision.send_two(v: Vision, to: u64, name: std.ffi.CStr, first: u64, second: u64) -> u64 needs { Native } fails { docling.Error } {
+    Native.send(v.symbol(c"objc_msgSend")?, to, v.message(name)?, first, second)
+}
+
+/// Objects live until the pool closes that was open when they were made.
+priv fn Vision.open_pool(v: Vision) -> u64 needs { Native } fails { docling.Error } { Native.base(v.symbol(c"objc_autoreleasePoolPush")?) }
+
+priv fn Vision.close_pool(v: Vision, pool: u64) needs { Native } { if (try v.symbol(c"objc_autoreleasePoolPop")) is .Ok(f) { Native.release(f, pool) } }
+
+/// Leave an object that is ours to the pool.
+priv fn Vision.kept(v: Vision, object: u64) -> u64 needs { Native } fails { docling.Error } { v.send(object, c"autorelease")? }
+
+priv fn Vision.string(v: Vision, s: str) -> u64 needs { Native } fails { docling.Error } {
+    provide { std.mem.Arena } {
+        let text = std.ffi.CStr.from_str(s) ?? fail .Unsupported { what: "a language with a zero byte" }
+        Native.send_text(v.symbol(c"objc_msgSend")?, v.class(c"NSString")?, v.message(c"stringWithUTF8String:")?, text)
+    }
+}
+
+priv fn Vision.text(v: Vision, string: u64) -> str needs { Native } fails { docling.Error } {
+    let text = Native.ask_text(v.symbol(c"objc_msgSend")?, string, v.message(c"UTF8String")?) ?? return ""
+    text.to_str() ?? ""
+}

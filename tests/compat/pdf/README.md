@@ -130,6 +130,9 @@ these weights and this OCR engine. It gives no estimate for other inputs.
 
 ## Compare a conversion
 
+See [the source comparison](sources.md) to measure both programs against
+the published text, independent of their agreement with each other.
+
 Use Python 3.12 with the dependencies in [requirements.txt](requirements.txt).
 Set `DOCLING_EXE` to the converter and `BLOODLING_PDFIUM` to the absolute path
 of the PDFium library. These steps run separately.
@@ -142,7 +145,7 @@ python -I tests/compat/pdf/run.py ours --set open
 python -I tests/compat/pdf/run.py score --set open
 ```
 
-Use `--set pdf` for the 20 upstream PDFs, `--set upstream` for all 31
+Use `--set open-pdf` for the 78 open PDFs, `--set pdf` for the 20 upstream PDFs and `--set upstream` for all 31
 upstream inputs. The upstream reference reuses full stage records.
 `--reference truth` scores the 18 available PDF fixtures or all 22 upstream
 fixtures including OCR. Files with no published fixture are listed separately.
@@ -171,9 +174,15 @@ all JSON fields, page pixels or Markdown bytes.
   over the number of reference characters. With zero reference characters,
   CER is undefined. Insertions still give a zero text score and count in
   corpus CER (total edits over total reference characters across paired
-  outputs). Mean CER averages only files with a defined rate.
+  outputs). Mean CER caps each defined file rate at 100% before averaging.
   The text score is one minus CER, floored at zero. The report also gives
   uncapped CER and exact equality after whitespace normalization.
+* **All text** follows the body tree across pages, inserting table cells
+  once each in row-major order. Include attached captions before each
+  table or picture and footnotes after it. Collapse whitespace and measure
+  whole-document CER and its floored text score. This score can stay at
+  100% when table values become paragraphs in the same order. The strict
+  text, order and table scores still penalize the change.
 * **Order** follows body child references and compares the resulting sequences
   of case-sensitive words and punctuation. Divide the sum of page longest
   common subsequence lengths by the larger token count. This measures
@@ -191,8 +200,8 @@ all JSON fields, page pixels or Markdown bytes.
   on the same page, with a threshold of 0.5. Caption F1 requires matching
   text attached to a paired picture. Pages use F1 on page numbers.
 
-The small test uses RapidFuzz and runs without Docling. It checks the saved
-examples against themselves, then changes one feature at a time.
+The small tests use RapidFuzz and defusedxml and run without Docling. They check the saved
+examples against themselves, then change one feature at a time.
 
 ## Automatic OCR on macOS and Linux
 
@@ -208,3 +217,14 @@ selection.
 
 [First simple-mode results](first/README.md) include per-file scores, the
 largest prose differences and the comparison with upstream fixtures.
+
+## Full mode
+
+Use `--mode model` on `ours` and `score`, and give the converter's own options with `--flag`:
+
+```sh
+python -I tests/compat/pdf/run.py ours --set pdf --mode model --flag=--artifacts-path="$PWD/.local-pdf/models" --flag=--no-ocr
+python -I tests/compat/pdf/run.py score --set pdf --mode model --reference truth
+```
+
+If the converter says that it read a file in the fast mode, the output counts as failed.

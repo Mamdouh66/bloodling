@@ -1,0 +1,177 @@
+/// Finds the headings of a document without a model, and the levels of all headings, also of those that a model found.
+namespace docling.pdf
+
+/// How a heading looks. The order is that of its weight on the page.
+@derive(Copy, Eq, Ord)
+priv struct Weight {
+    /// In half points.
+    size: u64
+    bold: bool
+    capitals: bool
+    upright: bool
+    /// Of two looks with the same weight, the one that comes first in the document has more.
+    first: std.Reverse<u32>
+}
+
+/// Headings are not longer than this.
+priv const MAX_HEAD_CHARS: u64 = 250
+priv const MAX_HEAD_LINES: u64 = 4
+
+/// Whether a block is a heading: short, in one look, and either larger than most text, or in another look than the text
+/// right below it.
+priv fn is_head(p: Page, body: Body, strips: [Strip], blocks: [Vec<u32>], at: u64) -> bool {
+    let block = blocks[at].view_of()
+    let a = strips[block[0].to_u64()]
+    let chars: u64 = 0
+    let letters = false
+    for id in block {
+        let s = strips[id.to_u64()]
+        chars += s.chars
+        if s.bold != a.bold || !similar(s.size, a.size) { return false }
+        for c in s.cells {
+            // Not the comments in program code.
+            if p.fonts[p.styles[c.to_u64()].font.to_u64()].fixed { return false }
+            if count_letters(p.lines[c.to_u64()].text) >= 2 { letters = true }
+        }
+    }
+    let text = text_of(p, a)
+    if !letters || chars > MAX_HEAD_CHARS || block.len() > MAX_HEAD_LINES || in_row(strips, block) || lead_of(p, a) is .Bullet { return false }
+    let start = docling.text.char_at(text, 0)
+    if is_lower(start) || start == '(' { return false }
+    let numbered = is_outline(text) && (a.uniform || (block.len() == 1 && a.rect.width() < 0.7 * body.width))
+    if ends_sentence(last_text(p, strips[block[block.len() - 1].to_u64()])) && !numbered { return false }
+    if a.size >= body.size * 1.15 { return true }
+    if !numbered && (!a.uniform || (a.face == body.face && a.bold == body.bold && !a.italic && !is_capitals(text))) { return false }
+    // The text that it stands above.
+    for k in at + 1..std.num.min(blocks.len(), at + 50) {
+        let b = strips[blocks[k][0].to_u64()]
+        let last = strips[block[block.len() - 1].to_u64()]
+        if b.rect.t < last.rect.b - 0.5 * a.size || !b.rect.same_column(a.rect) { continue }
+        if b.rect.t > last.rect.b + 3.0 * a.size { return false }
+        if (b.rect.l - a.rect.l).abs() > 3.0 * a.size && (middle(b.rect, true) - middle(a.rect, true)).abs() > a.size { return false }
+        // Another heading.
+        if b.uniform && b.bold == a.bold && b.chars < 80 && blocks[k].len() == 1 && b.rect.width() < 0.7 * body.width { continue }
+        let stands_out = (a.bold && !b.bold) || (a.italic && !b.italic) || (a.face != b.face && a.italic == b.italic) || is_capitals(text) || a.size > b.size * 1.05
+        return numbered || (stands_out && a.size > b.size * 0.9 && (b.rect.width() > a.rect.width() * 0.8 || blocks[k].len() > 1 || b.rect.width() > 0.7 * body.width))
+    }
+    false
+}
+
+/// Whether a line above a figure is no part of it: larger than most text, or with the number of a heading. One letter names a
+/// part of the figure.
+priv fn looks_like_head(p: Page, body: Body, s: Strip) -> bool {
+    let text = text_of(p, s)
+    count_letters(text) >= 3 && (s.size >= body.size * 1.15 || (is_outline(text) && (s.bold || s.face != body.face)))
+}
+
+/// Whether all letters are capitals, and there are some.
+priv fn is_capitals(s: [u8]) -> bool {
+    let some = false
+    let i: u64 = 0
+    while i < s.len() {
+        let c = docling.text.char_at(s, i)
+        if is_lower(c) { return false }
+        if is_upper(c) { some = true }
+        i += docling.text.char_len(s, i)
+    }
+    some
+}
+
+/// How the longest of some lines looks, or nothing if it comes from OCR, which knows no fonts. `faces` has the numbers of
+/// the fonts in the document.
+fn weight_of(p: Page, faces: [u32], cells: [u32]) -> Option<Weight> {
+    if cells.is_empty() { return .None }
+    let main = longest(p, cells)
+    if p.lines[main].ocr { return .None }
+    let s = p.styles[main]
+    let font = p.fonts[s.font.to_u64()]
+    .Some(Weight { size: (std.f32.max(s.size, 0.0) * 2.0).round().to_u64(), bold: font.bold, capitals: is_capitals(p.lines[main].text), upright: !font.italic, first: std.Reverse { value: faces[s.font.to_u64()] } })
+}
+
+/// The depth of the number that a heading starts with, such as 2 for `3.1 Methods`, or 0. `2024.06.15` is a date.
+priv fn depth_of(text: [u8]) -> u32 {
+    let (end, _, enumerated) = list_marker(text) ?? return 0
+    if !enumerated || !std.text.is_ascii_digit(text[0]) { return 0 }
+    let depth: u32 = 0
+    let digits: u64 = 0
+    for i in 0..end {
+        if !std.text.is_ascii_digit(text[i]) { digits = 0; continue }
+        if digits == 0 { depth += 1 }
+        digits += 1
+        if digits > 2 || (digits == 2 && text[i - 1] == '0') { return 0 }
+    }
+    depth
+}
+
+/// Whether a heading that a model found is the name of a part of a figure, such as `b. With noise:` or `(b) With noise`: right
+/// above a picture or a table.
+fn names_part(p: Part, others: [Part]) -> bool {
+    let text: [u8] = p.text
+    let at: u64 = if text.starts_with("(") { 1 } else { 0 }
+    if text.len() < at + 3 || !std.text.is_ascii_lower(text[at]) || !(text[at + 1] == ')' || (at == 0 && text[at + 1] == '.')) || text[at + 2] != ' ' { return false }
+    others.any { o => (o.label == .Picture || is_table(o.label)) && o.rect.same_column(p.rect) && (o.rect.t - p.rect.b).abs() < 1.5 * p.rect.height() }
+}
+
+/// Markdown and HTML have six levels, and the first one is for the title.
+priv const MAX_LEVEL: u32 = 5
+
+/// Give all headings their levels: by their numbers, or else one below the look that theirs stands under most often. A look
+/// that only one heading has is above no other. All others are below the one with the most weight, also those before it.
+fn Draft.set_levels(mut d: Draft) {
+    let heads = d.leaves()
+    heads.retain { id => d.parts[id.to_u64()].label == .SectionHeader }
+    let looks: Vec<Weight> = []
+    for id in heads { if d.parts[id.to_u64()].weight is .Some(w) { looks.push(w) } }
+    let counts: std.BTreeMap<Weight, u64> = std.BTreeMap.new()
+    for w in looks { counts.insert(w, (counts.get_cloned(w) ?? 0) + 1) }
+    let top: Option<Weight> = .None
+    counts.for_each { w, n => if n > 1 { top = .Some(w) } }
+    // How often a look stands under another one or under none. Those with more weight come first.
+    let under: std.BTreeMap<(std.Reverse<Weight>, Option<Weight>), u64> = std.BTreeMap.new()
+    let above: Vec<Weight> = []
+    for w in looks {
+        while above.len() > 0 && above[above.len() - 1] <= w { let _ = above.try_pop() }
+        let parent: Option<Weight> = if above.is_empty() { top } else { .Some(above[above.len() - 1]) }
+        if parent is .Some(p) && p <= w { parent = .None }
+        let place = (std.Reverse { value: w }, parent)
+        under.insert(place, (under.get_cloned(place) ?? 0) + 1)
+        if counts.get_cloned(w) is .Some(n) && n > 1 { above.push(w) }
+    }
+    // The most often seen place of each look, and its level.
+    let most: std.BTreeMap<Weight, u64> = std.BTreeMap.new()
+    let levels: std.BTreeMap<Weight, u32> = std.BTreeMap.new()
+    under.for_each { place, n =>
+        let (w, parent) = place
+        if n > (most.get_cloned(w.value) ?? 0) {
+            most.insert(w.value, n)
+            levels.insert(w.value, if parent is .Some(p) { (levels.get_cloned(p) ?? 0) + 1 } else { 1 })
+        }
+    }
+    for id in heads {
+        let p = d.parts[id.to_u64()]
+        let level = depth_of(p.text)
+        if level == 0 { level = if p.weight is .Some(w) { levels.get_cloned(w) ?? 1 } else { 1 } }
+        d.parts[id.to_u64()].level = std.num.min(level, MAX_LEVEL)
+    }
+}
+
+/// Whether a text starts like `2.1 Methods`.
+priv fn is_outline(s: [u8]) -> bool {
+    let (end, text, _) = list_marker(s) ?? return false
+    let dot = std.bytes.find_byte_opt(s[..end], '.') ?? end
+    std.text.is_ascii_digit(s[0]) && end <= 8 && dot <= 2 && dot + 1 < end && is_upper(docling.text.char_at(s, text))
+}
+
+/// Whether there is more text of the same look close beside a block, as in the head of a table.
+priv fn in_row(strips: [Strip], block: [u32]) -> bool {
+    if block.len() > 1 { return false }
+    let at = block[0].to_u64()
+    let a = strips[at]
+    for k in at - std.num.min(at, 50)..std.num.min(strips.len(), at + 50) {
+        let b = strips[k]
+        if k == at || !a.rect.beside(b.rect) || a.bold != b.bold || a.face != b.face || !similar(a.size, b.size) { continue }
+        let space = std.f32.max(b.rect.l - a.rect.r, a.rect.l - b.rect.r)
+        if space < a.size * 8.0 && (b.rect.t - a.rect.t).abs() < a.size * 0.5 { return true }
+    }
+    false
+}

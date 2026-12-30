@@ -47,7 +47,7 @@ priv fn job(path: str) -> Job { Job { path: path.clone(), name: stem(path), size
 
 priv fn options(output: str, to: Vec<Target>) -> Args {
     Args {
-        sources: [], from: [], to: to.clone(), chunks_type: .None, chunks_tokenizer: .None, chunks_max_tokens: .None, page_range: .None, document_timeout: .None, pdf_password: .None, ocr: true, force_ocr: false, ocr_engine: .Auto, ocr_lang: .None, table_mode: .Accurate, artifacts: .None, output: output.clone(),
+        sources: [], from: [], to: to.clone(), chunks_type: .None, chunks_tokenizer: .None, chunks_max_tokens: .None, page_range: .None, document_timeout: .None, pdf_password: .None, fast: false, ocr: true, force_ocr: false, ocr_engine: .Auto, ocr_lang: .None, table_mode: .Accurate, artifacts: .None, output: output.clone(),
         images: .Embedded, threads: .Some(1), max_output: 1024, abort: false, quiet: false
     }
 }
@@ -175,12 +175,17 @@ test "a file that starts like a PDF file is one, whatever its name" {
     }
 }
 
-test "--ocr-lang takes languages with the same letters" {
+test "--ocr-lang takes several scripts only for the text recognition of macOS" {
     let a = options(".", [])
-    assert ocr_language(a) == .Some("")
-    for (given, used) in [("ru", "ru"), ("de, en", "de"), ("", ""), (",", ""), ("ar,", "ar"), ("en,", "en"), ("ar,,fa", "ar"), ("en,ru", "none"), ("klingon", "none")] {
+    assert knows_languages(a, true) && knows_languages(a, false)
+    for (given, vision, rapidocr) in [("ru", true, true), ("de, en", true, true), ("en,ru", true, false), ("korean", false, true), ("klingon", false, false)] {
         a.ocr_lang = .Some(given.clone())
-        assert (ocr_language(a) ?? "none") == used
+        a.ocr_engine = .OcrMac
+        assert knows_languages(a, true) == vision
+        a.ocr_engine = .RapidOcr
+        assert knows_languages(a, false) == rapidocr
+        a.ocr_engine = .Auto
+        assert knows_languages(a, true) == (vision || rapidocr) && knows_languages(a, false) == rapidocr
     }
 }
 
@@ -212,16 +217,16 @@ test "a partial last reply leaves the file in progress, and a second start forge
     let progress: Vec<Progress> = [.Pending, .Pending, .Pending]
     let results: Vec<Outcome> = [Outcome {}, Outcome {}, Outcome {}]
     let bytes = std.bytes.Bytes.new()
-    for (job, state) in [(0u64, STARTED), (1, STARTED), (0, SIMPLE), (0, DONE)] { record_header(mut bytes, job, state, 0) }
+    for (job, state) in [(0u64, STARTED), (1, STARTED), (0, FALLBACK), (0, DONE)] { record_header(mut bytes, job, state, 0) }
     record_header(mut bytes, 1, WARNING, 4)
     bytes.push_str("late")
     record_header(mut bytes, 1, FAILED, 8)
     bytes.push_str("cut")
     read_reports(bytes, batch, mut progress, mut results)
-    assert results[0].warning == "late" && results[0].error.is_empty() && !results[0].simple
+    assert results[0].warning == "late" && results[0].error.is_empty() && !results[0].fallback
     assert progress[0] is .Started
     assert progress[1] is .Pending
-    assert progress[2] is .Finished && results[2].simple
+    assert progress[2] is .Finished && results[2].fallback
     bytes.clear()
     record_header(mut bytes, 1, STARTED, 0)
     record_header(mut bytes, 1, DONE, 0)
@@ -249,4 +254,12 @@ test "models download refuses an unknown --ocr-lang with exit code 2" {
     provide { std.sys.Host, std.os.Libc } {
         assert download(Download { dir: .None, languages: ["klingon"], fast_tables: false }) == 2
     }
+}
+
+test "page numbers become ranges" {
+    assert page_list([3]) == "page 3"
+    assert page_list([1, 4, 5, 6, 9]) == "pages 1, 4-6, 9"
+    let odd: Vec<u32> = []
+    for i in 0u32..15 { odd.push(2 * i + 1) }
+    assert page_list(odd) == "pages 1, 3, 5, 7, 9, 11, 13, 15, 17, 19 and 5 more"
 }

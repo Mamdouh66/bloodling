@@ -1,284 +1,55 @@
-/// The order in which a page is read. A port of `predict_reading_order` in Docling's `reading_order_rb.py`: a part
-/// follows the parts above it in its column, and the page is walked column by column.
+/// The order in which a page is read. Docling's `reading_order_rb.py` links each part to its neighbours and walks along
+/// the links. That mixes up columns as soon as one box is a little too wide, so here it is done in another way.
 namespace docling.pdf
 
-/// A part of a page that needs a place in the reading order, or a horizontal line that divides the page.
+/// A part of a page that needs a place in the reading order, or a line that is drawn across the page.
 @derive(Copy)
 struct Item {
-    /// Its number in the order of the file. Lines don't have one.
+    /// `docling.doc.NONE` for a line.
     id: u32
     rect: Rect
-    line: bool = false
-    /// Tables, pictures and code.
-    graphic: bool = false
+    label: docling.doc.Label = .Unspecified
 }
 
-fn is_graphic(l: docling.doc.Label) -> bool { l == .Table || l == .Picture || l == .Code }
-
-priv struct Graph {
-    /// Which items come right after and before each one. An item can be in a list twice.
-    down: Vec<Vec<u32>>
-    up: Vec<Vec<u32>>
-    /// The next part in the same row, for example a label and its value.
-    right: Vec<u32>
-    left: Vec<u32>
-    /// Items from top to bottom.
-    by_top: Vec<u32>
-}
-
-/// Shares of the page width and height.
-priv const DILATION: f32 = 0.15
-priv const EDGE: f32 = 0.01
-priv const SLIP: f32 = 0.0025
-
-/// The reading order of the items of one page, as indexes. `walls` are vertical lines that divide the page.
-fn read_order(items: [Item], walls: [Rect], width: f32, height: f32) -> Vec<u32> {
-    let g = Graph { down: [], up: [], right: Vec.filled(items.len(), docling.doc.NONE), left: Vec.filled(items.len(), docling.doc.NONE), by_top: [] }
-    link_rows(items, walls, mut g)
-    link_columns(items, height, width, mut g)
-    let wide = dilate(items, walls, g, width * DILATION)
-    link_columns(wide, height, width, mut g)
-    let heads: Vec<u32> = []
-    for i in 0..items.len() { if g.up[i].is_empty() { heads.push(i.to_u32()) } }
-    sort_as_python(mut heads) { x, y =>
-        let a = items[x.to_u64()]
-        let b = items[y.to_u64()]
-        if divided(items, g.by_top, a, b) { true } else if divided(items, g.by_top, b, a) { false } else { before(a.rect, b.rect) }
-    }
-    for i in 0..items.len() {
-        sort_as_python(mut g.up[i]) { x, y => before(items[x.to_u64()].rect, items[y.to_u64()].rect) }
-        sort_as_python(mut g.down[i]) { x, y => before(items[x.to_u64()].rect, items[y.to_u64()].rect) }
-    }
-    walk(heads, g)
-}
-
-/// Whether `a` comes first if nothing links the two.
-priv fn before(a: Rect, b: Rect) -> bool { if a.same_column(b) { a.b < b.b } else { a.l < b.l } }
-
-/// Sort like Python does it. `before` is not a consistent order, so the steps of the sort decide about the result. For
-/// long lists, where Python merges runs, any stable sort has to do.
-priv fn sort_as_python(mut ids: Vec<u32>, less: |u32, u32| -> bool) {
-    let n = ids.len()
-    if n < 2 { return }
-    if n >= 64 {
-        ids.sort_by { a, b => if less(a, b) { .Less } else if less(b, a) { .Greater } else { .Equal } }
-        return
-    }
-    let run: u64 = 2
-    if less(ids[1], ids[0]) {
-        while run < n && less(ids[run], ids[run - 1]) { run += 1 }
-        for i in 0..run / 2 {
-            let x = ids[i]
-            ids[i] = ids[run - 1 - i]
-            ids[run - 1 - i] = x
-        }
-    } else {
-        while run < n && !less(ids[run], ids[run - 1]) { run += 1 }
-    }
-    for start in run..n {
-        let pivot = ids[start]
-        let lo: u64 = 0
-        let hi = start
-        while lo < hi {
-            let mid = lo + (hi - lo) / 2
-            if less(pivot, ids[mid]) { hi = mid } else { lo = mid + 1 }
-        }
-        let i = start
-        while i > lo { ids[i] = ids[i - 1]; i -= 1 }
-        ids[lo] = pivot
-    }
-}
-
-/// The index of the part that follows each one in the file.
-priv fn successors(items: [Item]) -> Vec<u32> {
-    let next = Vec.filled(items.len(), docling.doc.NONE)
-    let ids: Vec<u32> = []
-    for i in 0..items.len() { if !items[i].line { ids.push(i.to_u32()) } }
-    ids.sort_by { a, b => items[a.to_u64()].id.cmp(items[b.to_u64()].id) }
-    for k in 1..std.num.max(ids.len(), 1) {
-        if items[ids[k].to_u64()].id == items[ids[k - 1].to_u64()].id + 1 { next[ids[k - 1].to_u64()] = ids[k] }
-    }
-    next
-}
-
-/// Link neighbours that follow each other in the file and stand in one row, with nothing in between.
-priv fn link_rows(items: [Item], walls: [Rect], mut g: Graph) {
-    let next = successors(items)
-    for i in 0..items.len() {
-        let k = next[i]
-        if k == docling.doc.NONE { continue }
-        let a = items[i].rect
-        let b = items[k.to_u64()].rect
-        if !a.left_of(b) || !a.beside(b) { continue }
-        let top = std.f32.max(a.t, b.t)
-        let bottom = std.f32.min(a.b, b.b)
-        if !((bottom - top) / (std.f32.max(a.b, b.b) - std.f32.min(a.t, b.t)) > 0.8) { continue }
-        let blocked = false
-        for w in walls { if w.l >= a.r && w.l <= b.l && w.t < bottom && top < w.b { blocked = true } }
-        for n in 0..items.len() {
-            let r = items[n].rect
-            if n != i && n != k.to_u64() && !items[n].line && a.r < r.r && r.l < b.l && r.t < bottom && top < r.b { blocked = true }
-        }
-        if blocked { continue }
-        g.right[i] = k
-        g.left[k.to_u64()] = i.to_u32()
-    }
-}
-
-/// Link each item with those above it in the same column that nothing separates from it.
-priv fn link_columns(items: [Item], height: f32, width: f32, mut g: Graph) {
-    g.up = []
-    g.down = []
-    g.by_top = []
-    for i in 0..items.len() {
-        g.up.push([])
-        g.down.push([])
-        g.by_top.push(i.to_u32())
-    }
-    g.by_top.sort_by { a, b => compare(items[a.to_u64()].rect.t, items[b.to_u64()].rect.t) }
-    for k in 0..items.len() {
-        let lower = items[k]
-        if g.left[k] != docling.doc.NONE {
-            g.down[g.left[k].to_u64()].push(k.to_u32())
-            g.up[k].push(g.left[k])
-        }
-        for i in 0..items.len() {
-            let upper = items[i]
-            if i == k || upper.rect.t > lower.rect.t || !upper.rect.above(lower.rect) || !upper.rect.same_column(lower.rect) { continue }
-            if interrupted(items, g.by_top, i, k) { continue }
-            let last = i
-            while g.right[last] != docling.doc.NONE { last = g.right[last].to_u64() }
-            g.down[last].push(k.to_u32())
-            g.up[k].push(last.to_u32())
-        }
-    }
-    // Paragraphs that follow each other in a column can overlap a little.
-    let next = successors(items)
-    for i in 0..items.len() {
-        let k = next[i]
-        if k == docling.doc.NONE || items[i].graphic || items[k.to_u64()].graphic { continue }
-        let a = items[i].rect
-        let b = items[k.to_u64()].rect
-        if (a.l - b.l).abs() < width * EDGE && b.t < a.b && b.t >= a.b - height * SLIP && a.t < b.t && a.b < b.b && !g.down[i].contains(k) {
-            g.down[i].push(k)
-            g.up[k.to_u64()].push(i.to_u32())
-        }
-    }
-}
-
-/// The first position in `by_top` of an item that starts below `y`.
-priv fn first_below(items: [Item], by_top: [u32], y: f32) -> u64 {
-    let lo: u64 = 0
-    let hi = by_top.len()
-    while lo < hi {
-        let mid = lo + (hi - lo) / 2
-        if items[by_top[mid].to_u64()].rect.t > y { hi = mid } else { lo = mid + 1 }
-    }
-    lo
-}
-
-/// Whether another item lies between an upper and a lower one, in the column of either.
-priv fn interrupted(items: [Item], by_top: [u32], upper: u64, lower: u64) -> bool {
-    let a = items[upper]
-    let b = items[lower]
-    for at in first_below(items, by_top, a.rect.b - NEAR)..by_top.len() {
-        let w = by_top[at].to_u64()
-        let r = items[w].rect
-        if r.t >= b.rect.t + NEAR { break }
-        if w == upper || w == lower || !a.rect.above(r) || !r.above(b.rect) { continue }
-        // A line across the page does not make the column of the other item wider.
-        let hit = if a.line != b.line { (if a.line { b } else { a }).rect.same_column(r) } else { a.rect.same_column(r) || b.rect.same_column(r) }
-        if hit { return true }
-    }
-    false
-}
-
-/// Whether something spans both columns between `upper` and `lower`, so that they are in different bands of the page.
-priv fn divided(items: [Item], by_top: [u32], upper: Item, lower: Item) -> bool {
-    if upper.rect.same_column(lower.rect) || !upper.rect.above(lower.rect) { return false }
-    for at in first_below(items, by_top, upper.rect.b - NEAR)..by_top.len() {
-        let r = items[by_top[at].to_u64()].rect
-        if r.t >= lower.rect.t + NEAR { break }
-        if upper.rect.above(r) && r.above(lower.rect) && r.same_column(upper.rect) && r.same_column(lower.rect) { return true }
-    }
-    false
-}
-
-priv fn only(ids: [u32], id: u32) -> bool { ids.len() == 1 && ids[0] == id }
-
-/// Widen each item to its only neighbours above and below, so that short lines keep their column.
-priv fn dilate(items: [Item], walls: [Rect], g: Graph, limit: f32) -> Vec<Item> {
-    let wide = items.to_vec()
-    for i in 0..items.len() {
-        if items[i].line { continue }
-        let box = items[i].rect
-        let fits = true
-        for list in [g.up[i].view_of(), g.down[i].view_of()] {
-            if list.is_empty() || !fits { continue }
-            let other = list[0].to_u64()
-            let edge = only(g.up[i], list[0]) && only(g.down[other], i.to_u32()) || only(g.down[i], list[0]) && only(g.up[other], i.to_u32())
-            if items[other].line || !edge { continue }
-            let l = std.f32.min(box.l, items[other].rect.l)
-            let r = std.f32.max(box.r, items[other].rect.r)
-            for w in walls {
-                if w.t >= box.b || w.b <= box.t { continue }
-                if l < w.l && w.l <= items[i].rect.l { l = w.l }
-                if items[i].rect.r <= w.l && w.l < r { r = w.l }
-            }
-            if box.l - l > limit || r - box.r > limit { fits = false } else { box = Rect { l, t: box.t, r, b: box.b } }
-        }
-        if !fits { continue }
-        for k in 0..items.len() {
-            if k != i && items[k].rect.same_column(box) && items[k].rect.beside(box) { fits = false; break }
-        }
-        if fits { wide[i].rect = box }
-    }
-    wide
-}
-
-/// Go down from each head, but read first what is still open above an item.
-priv fn walk(heads: [u32], g: Graph) -> Vec<u32> {
+/// The ids of the parts of a page in reading order. Each part comes after those above it in its column. If nothing stands
+/// beside the topmost part that is left, it is the next one. Otherwise it is the leftmost part.
+fn read_order(move items: Vec<Item>) -> Vec<u32> {
+    items.sort_by { a, b => compare(a.rect.t + a.rect.b, b.rect.t + b.rect.b) }
+    join_headings(mut items)
+    let n = items.len()
+    // How many parts above each one in its column are left.
+    let above = Vec.filled(n, 0u32)
+    for i in 0..n { for k in i + 1..n { if items[i].rect.same_column(items[k].rect) { above[k] += 1 } } }
+    let read = Vec.filled(n, false)
     let order: Vec<u32> = []
-    let visited = Vec.filled(g.up.len(), false)
-    // Per item: how often the climb passed it, to notice a circle.
-    let climbed = Vec.filled(g.up.len(), 0u32)
-    let climb: u32 = 0
-    let stack: Vec<(u32, u64)> = []
-    for head in heads {
-        if visited[head.to_u64()] { continue }
-        order.push(head)
-        visited[head.to_u64()] = true
-        stack.push((head, 0))
-        while !stack.is_empty() {
-            let (at, offset) = stack[stack.len() - 1]
-            let below = g.down[at.to_u64()].view_of()
-            let found = docling.doc.NONE
-            let skipped: u64 = 0
-            while offset + skipped < below.len() {
-                climb += 1
-                let k = below[offset + skipped]
-                climbed[k.to_u64()] = climb
-                while true {
-                    let open = docling.doc.NONE
-                    for u in g.up[k.to_u64()] { if !visited[u.to_u64()] && climbed[u.to_u64()] != climb { open = u; break } }
-                    if open == docling.doc.NONE { break }
-                    k = open
-                    climbed[k.to_u64()] = climb
-                }
-                skipped += 1
-                if !visited[k.to_u64()] { found = k; break }
-            }
-            if found == docling.doc.NONE {
-                let _ = stack.try_pop()
-                continue
-            }
-            // Python counts from the start of the list again. The rest of the list is visited all the same.
-            let top = stack.len() - 1
-            stack[top] = (at, skipped)
-            order.push(found)
-            visited[found.to_u64()] = true
-            stack.push((found, 0))
+    let top: u64 = 0
+    for _ in 0..n {
+        while read[top] { top += 1 }
+        let next = top
+        if !stands_alone(items, top) {
+            for i in top..n { if !read[i] && above[i] == 0 && items[i].rect.l < items[next].rect.l { next = i } }
         }
+        read[next] = true
+        for k in next + 1..n { if items[next].rect.same_column(items[k].rect) { above[k] -= 1 } }
+        if items[next].id != docling.doc.NONE { order.push(items[next].id) }
     }
     order
+}
+
+/// A heading is often narrower than its column, and a caption than its table. They get the box of what follows below too.
+priv fn join_headings(mut items: Vec<Item>) {
+    for from_end in 1..=items.len() {
+        let i = items.len() - from_end
+        if items[i].label != .SectionHeader && items[i].label != .Caption { continue }
+        for k in i + 1..items.len() {
+            if items[k].id == docling.doc.NONE || !items[i].rect.same_column(items[k].rect) { continue }
+            if items[i].label == .SectionHeader || items[k].label == .Table { items[i].rect = items[i].rect.union(items[k].rect) }
+            break
+        }
+    }
+}
+
+priv fn stands_alone(items: [Item], i: u64) -> bool {
+    let r = items[i].rect
+    !items.any({ other => other.id != docling.doc.NONE && r.beside(other.rect) && !r.same_column(other.rect) })
 }

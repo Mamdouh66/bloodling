@@ -1,0 +1,290 @@
+/// Finds the tables and the figures of a page without a model: tables from their lines, figures from their drawings, and
+/// both from their captions. Whatever is no prose between a caption and the next prose belongs to it.
+namespace docling.pdf
+
+@derive(Copy, Eq)
+priv enum Caption { Table, Figure }
+
+/// A table or a picture with the strips inside it.
+priv struct Float {
+    rect: Rect
+    strips: Vec<u32>
+    table: Option<Filled>
+}
+
+/// What a strip is for the search.
+@derive(Copy, Eq)
+priv enum Role {
+    /// Part of a paragraph with the font and the width of most text.
+    Prose
+    /// Part of a caption.
+    Caption
+    Other
+}
+
+/// The smallest side of a picture in points, and the text that one without a caption can have over it. More text means that
+/// it is a background.
+priv const MIN_PICTURE: f32 = 24.0
+priv const MAX_PICTURE_TEXT: u64 = 300
+
+/// Whether a text starts like `Figure 3:` or `Table 2.`, and where the text after that starts.
+priv fn caption_start(s: [u8]) -> Option<(Caption, u64)> {
+    for name in ["Figure ", "Fig. ", "Fig ", "FIGURE ", "FIG. ", "Abbildung ", "Abb. ", "Figura ", "Table ", "TABLE ", "Tabelle ", "Tab. ", "Tableau ", "Tabla ", "Tabela ", "Tabella "] {
+        if !s.starts_with(name) { continue }
+        let i = name.len()
+        while i < s.len() && (std.text.is_ascii_alnum(s[i]) || ((s[i] == '.' || s[i] == '-') && i + 1 < s.len() && std.text.is_ascii_digit(s[i + 1]))) { i += 1 }
+        if i == name.len() || !(std.text.is_ascii_digit(s[i - 1]) || std.text.is_ascii_upper(s[name.len()])) { return .None }
+        return .Some((if name.byte(0) == 'T' { .Table } else { .Figure }, i))
+    }
+    .None
+}
+
+/// Whether a text is a caption by its start alone.
+priv fn is_caption(s: [u8]) -> bool {
+    let (_, end) = caption_start(s) ?? return false
+    end == s.len() || s[end] == ':' || s[end] == '.' || s[end] == '|'
+}
+
+/// The caption that starts with a strip. A sentence can start with `Table 2` too, but has no point after it and looks like
+/// all other text.
+priv fn caption_of(p: Page, body: Body, s: Strip) -> Option<Caption> {
+    let text: [u8] = text_of(p, s)
+    let (kind, _) = caption_start(text) ?? return .None
+    if is_caption(text) || s.face != body.face || !similar(s.size, body.size) { .Some(kind) } else { .None }
+}
+
+/// Where the lines of a page may be a table, before anything is known about the text of the document.
+priv struct Frames {
+    boxes: Vec<Rect>
+    /// The box that each line of text is in, or `NONE`.
+    of: Vec<u32>
+}
+
+/// Boxes between drawn lines that start and end at the same places, with text beside each other in them. With half a page
+/// between two lines these are more likely the frame of a page.
+priv fn frames_of(p: Page) -> Frames {
+    let frames = Frames { boxes: [], of: Vec.filled(p.lines.len(), docling.doc.NONE) }
+    if p.lines.len() > MAX_LINES_JOINED { return frames }
+    let texts = p.lines.map { c => c.rect }
+    let across = rules_of(p).across
+    let done = Vec.filled(across.len(), false)
+    for i in 0..across.len() {
+        let first = across[i]
+        if done[i] || first.width() < 0.1 * p.width { continue }
+        let last = first
+        let box: Option<Rect> = .None
+        for k in i + 1..across.len() {
+            let r = across[k]
+            if !same_ends(r, first) { continue }
+            let band = Rect { l: first.l, t: last.t, r: first.r, b: r.t }
+            if band.height() > 0.5 * p.height || (band.height() > 20.0 && !texts.any({ t => centered(band, t) })) { break }
+            last = r
+            done[k] = true
+            if has_columns(texts, band) { box = .Some(Rect { l: first.l, t: first.t, r: first.r, b: band.b }) }
+        }
+        if box is .Some(b) { frames.boxes.push(b) }
+    }
+    frames.boxes.sort_by { a, b => compare(b.area(), a.area()) }
+    for i in 0..texts.len() { if frames.boxes.find_index({ b => centered(b, texts[i]) }) is .Some(k) { frames.of[i] = k.to_u32() } }
+    frames
+}
+
+priv fn same_ends(a: Rect, b: Rect) -> bool { (a.l - b.l).abs() <= 4.0 && (a.r - b.r).abs() <= 4.0 }
+
+/// The tables with drawn lines. Lines below each other that start and end at the same places hold one, as long as there is
+/// no prose between them.
+priv fn ruled_tables(p: Page, strips: [Strip], roles: [Role], rules: Rules) -> Vec<Float> {
+    let boxes: Vec<Rect> = []
+    let texts: Vec<Rect> = []
+    for s in strips { texts.push(s.rect) }
+    let done = Vec.filled(rules.across.len(), false)
+    for i in 0..rules.across.len() {
+        let first = rules.across[i]
+        if done[i] || first.width() < 0.1 * p.width { continue }
+        let last = first
+        let lines: u64 = 0
+        // The box ends with the last band that has cells beside each other. Notes can follow before the last line.
+        let box: Option<Rect> = .None
+        for k in i + 1..rules.across.len() {
+            let r = rules.across[k]
+            if !same_ends(r, first) { continue }
+            let band = Rect { l: first.l, t: last.t, r: first.r, b: r.t }
+            if !is_free(p, strips, roles, band) { break }
+            last = r
+            lines += 1
+            done[k] = true
+            if has_columns(texts, band) { box = .Some(Rect { l: first.l, t: first.t, r: first.r, b: band.b }) }
+        }
+        // Without a line at its end a table goes on as long as there are cells beside each other.
+        if box is .Some(b) && b.b == last.t && lines == 1 { box = .Some(b.union(open_end(strips, texts, roles, b))) }
+        if box is .Some(b) { boxes.push(b) }
+    }
+    // Shorter lines inside a table form smaller boxes.
+    boxes.sort_by { a, b => compare(b.area(), a.area()) }
+    let found: Vec<Float> = []
+    for box in boxes {
+        if found.any({ f => box.inside(f.rect) > 0.5 }) { continue }
+        if table_in(p, strips, rules, box) is .Some(f) { found.push(move f) }
+    }
+    found
+}
+
+/// Whether a box with lines is a chart: its nearest caption is that of a figure, with no prose between them.
+priv fn in_figure(p: Page, box: Rect, strips: [Strip], roles: [Role], captions: [(Caption, Rect)]) -> bool {
+    let best: Option<(Caption, Rect)> = .None
+    let least = std.f32.INFINITY
+    for (kind, r) in captions {
+        let space = std.f32.max(r.t - box.b, box.t - r.b)
+        if r.same_column(box) && space < least { least = space; best = .Some((kind, r)) }
+    }
+    let (kind, r) = best ?? return false
+    if kind == .Table || r.t < box.b { return false }
+    for i in 0..strips.len() { if roles[i] is .Prose && strips[i].rect.same_column(box) && strips[i].rect.t > box.b && strips[i].rect.b < r.t { return false } }
+    // The caption can also stand above its figure, if that has none below it.
+    let end = p.height
+    for i in 0..strips.len() { if !(roles[i] is .Other) && strips[i].rect.same_column(r) && strips[i].rect.t > r.b - 2.0 { end = std.f32.min(end, strips[i].rect.t) } }
+    let drawn = p.bitmaps.any({ g => is_below(r, end, g) }) || p.shapes.any({ g => is_below(r, end, g) })
+    !drawn || captions.any({ c => c.0 == .Figure && c.1.same_column(r) && (c.1.t - end).abs() < 2.0 })
+}
+
+/// Whether a drawing as large as a picture is between a caption and `end`.
+priv fn is_below(caption: Rect, end: f32, g: Rect) -> bool {
+    g.same_column(caption) && middle(g, false) > caption.b && middle(g, false) < end && g.width() >= MIN_PICTURE && g.height() >= MIN_PICTURE
+}
+
+/// The rows below the head of a table that has no line at its end.
+priv fn open_end(strips: [Strip], texts: [Rect], roles: [Role], head: Rect) -> Rect {
+    let end = head.b
+    let from: u64 = 0
+    while from < strips.len() && strips[from].rect.t < head.b - 1.0 { from += 1 }
+    for i in from..strips.len() {
+        let r = strips[i].rect
+        if !r.same_column(head) { continue }
+        if !(roles[i] is .Other) || r.t - end > 2.0 * strips[i].size { break }
+        end = std.f32.max(end, r.b)
+    }
+    let rows = Rect { l: head.l, t: head.b, r: head.r, b: end + 0.5 }
+    if has_columns(texts, rows) { rows } else { head }
+}
+
+/// Whether a box has texts beside each other.
+priv fn has_columns(texts: [Rect], box: Rect) -> bool {
+    let inside: Vec<Rect> = []
+    for t in texts {
+        if !centered(box, t) { continue }
+        if inside.any({ r => r.beside(t) && !r.same_column(t) }) { return true }
+        inside.push(t)
+    }
+    false
+}
+
+/// Whether a box has neither prose nor captions nor pictures in it, but something.
+priv fn is_free(p: Page, strips: [Strip], roles: [Role], box: Rect) -> bool {
+    let any = false
+    for i in 0..strips.len() {
+        if !centered(box, strips[i].rect) { continue }
+        if !(roles[i] is .Other) { return false }
+        any = true
+    }
+    if p.bitmaps.any({ b => b.common(box).height() > 24.0 && b.common(box).width() > 24.0 }) { return false }
+    any || box.height() < 20.0
+}
+
+/// Whether the middle of `r` is in a box.
+priv fn centered(box: Rect, r: Rect) -> bool {
+    let (x, y) = (middle(r, true), middle(r, false))
+    x > box.l && x < box.r && y > box.t && y < box.b
+}
+
+/// The table in a box, if its words have rows and columns.
+priv fn table_in(p: Page, strips: [Strip], rules: Rules, box: Rect) -> Option<Float> {
+    let inside: Vec<u32> = []
+    let words: Vec<TextCell> = []
+    for i in 0..strips.len() { if centered(box, strips[i].rect) { inside.push(i.to_u32()) } }
+    for w in p.words { if centered(box, w.rect) && !docling.text.is_blank(w.text) { words.push(w.clone()) } }
+    if words.len() > MAX_TABLE_WORDS { return .None }
+    words = in_order(words)
+    let grid = grid_of(words, rules, box) ?? return .None
+    .Some(Float { rect: box, strips: inside, table: .Some(fill_cells(move grid, words)) })
+}
+
+/// Words from top to bottom and from left to right. A file can have them in any order. In Arabic and Hebrew it is mostly the
+/// right one.
+priv fn in_order(words: [TextCell]) -> Vec<TextCell> {
+    let sorted: Vec<TextCell> = []
+    for l in lines_of(words, []) {
+        for piece in l.pieces {
+            let ids = piece.words.clone()
+            if runs_left(words, ids) { ids.sort() }
+            for id in ids { sorted.push(words[id.to_u64()].clone()) }
+        }
+    }
+    sorted
+}
+
+/// The figures of a page: the drawings and the bitmaps next to each caption, with the text around them.
+priv fn figures(p: Page, body: Body, strips: [Strip], roles: [Role], captions: [(Caption, Rect)], tables: [Float]) -> Vec<Float> {
+    let graphics: Vec<Rect> = []
+    let page = Rect { l: 0.0, t: 0.0, r: p.width, b: p.height }
+    for r in p.bitmaps { graphics.push(r.common(page)) }
+    for r in p.shapes { graphics.push(r.common(page)) }
+    graphics.retain { g =>
+        if g.width() < 2.0 || g.height() < 2.0 || page.inside(g) > 0.8 || tables.any({ t => g.inside(t.rect) > 0.5 }) { return false }
+        // A box around text is only decoration.
+        for i in 0..strips.len() { if !(roles[i] is .Other) && centered(g, strips[i].rect) { return false } }
+        true
+    }
+    let found: Vec<Float> = []
+    for (kind, c) in captions {
+        if !(kind is .Figure) { continue }
+        // What is between the caption and the next prose above it, or else below it.
+        for above in [true, false] {
+            let from: f32 = if above { 0.0 } else { c.b }
+            let to: f32 = if above { c.t } else { p.height }
+            let others: Vec<Rect> = []
+            for i in 0..strips.len() { if !(roles[i] is .Other) { others.push(strips[i].rect) } }
+            for t in tables { others.push(t.rect) }
+            for f in found { others.push(f.rect) }
+            for r in others {
+                if !r.same_column(c) { continue }
+                if above && r.b <= c.t + 2.0 { from = std.f32.max(from, r.b) }
+                if !above && r.t >= c.b - 2.0 { to = std.f32.min(to, r.t) }
+            }
+            let box: Option<Rect> = .None
+            for g in graphics {
+                if middle(g, false) <= from || middle(g, false) >= to || !g.same_column(c) { continue }
+                box = .Some(if box is .Some(b) { b.union(g) } else { g })
+            }
+            let drawn = box ?? continue
+            let all = drawn
+            if all.width() < MIN_PICTURE || all.height() < MIN_PICTURE { continue }
+            let inside: Vec<u32> = []
+            let grown = true
+            while grown {
+                grown = false
+                for i in 0..strips.len() {
+                    let r = strips[i].rect
+                    if !(roles[i] is .Other) || inside.contains(i.to_u32()) || middle(r, false) <= from || middle(r, false) >= to { continue }
+                    if gap(all, r) > 1.5 * strips[i].size || gap(drawn, r) > 4.0 * strips[i].size || (r.b <= drawn.t && looks_like_head(p, body, strips[i])) { continue }
+                    inside.push(i.to_u32())
+                    all = all.union(r)
+                    grown = true
+                }
+            }
+            found.push(Float { rect: all, strips: inside, table: .None })
+            break
+        }
+    }
+    let rest: Vec<Rect> = []
+    for r in p.bitmaps { rest.push(r.common(page)) }
+    rest.retain { r => page.inside(r) <= 0.9 && !found.any({ f => r.inside(f.rect) > 0.5 }) && !tables.any({ t => r.inside(t.rect) > 0.5 }) }
+    // Programs cut large pictures into pieces.
+    for box in connected(rest) {
+        if box.width() < MIN_PICTURE || box.height() < MIN_PICTURE { continue }
+        let inside: Vec<u32> = []
+        let chars: u64 = 0
+        for i in 0..strips.len() { if strips[i].rect.inside(box) > 0.8 { inside.push(i.to_u32()); chars += strips[i].chars } }
+        if chars <= MAX_PICTURE_TEXT { found.push(Float { rect: box, strips: inside, table: .None }) }
+    }
+    found
+}

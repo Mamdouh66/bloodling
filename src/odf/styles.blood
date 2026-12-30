@@ -241,18 +241,12 @@ pub struct StyleRef {
     pub node: u32
 }
 
-/// Derive a deterministic per-input SipHash key from SHA-256 of the input header so untrusted
-/// style/annotation keys cannot trigger hash-flooding collisions.
+/// A key for maps with names from the input, so that it cannot choose names that collide. It depends on every byte.
 pub fn derive_sip_key(data: [u8]) -> std.crypto.SipKey {
-    let sample = data[0..std.num.min(data.len(), 256)]
-    let digest = std.crypto.sha256(sample)
-    let k: [u8; 16] = [
-        digest[0], digest[1], digest[2], digest[3],
-        digest[4], digest[5], digest[6], digest[7],
-        digest[8], digest[9], digest[10], digest[11],
-        digest[12], digest[13], digest[14], digest[15],
-    ]
-    std.crypto.SipKey.from_bytes(k)
+    let key: [u8; 16] = [0; 16]
+    std.bytes.store_u64_le_slice(mut key, 0, std.hash.wyhash(data, 1))
+    std.bytes.store_u64_le_slice(mut key, 8, std.hash.wyhash(data, 2))
+    std.crypto.SipKey.from_bytes(key)
 }
 
 pub struct StyleIndex {

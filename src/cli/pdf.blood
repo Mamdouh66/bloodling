@@ -38,7 +38,7 @@ fn PdfTools.new(a: Args, jobs: [Job]) -> PdfTools needs { System, std.sys.Fs, st
         program = std.sys.Process.self_path() ?? ""
         break
     }
-    let models = docling.models.open(program, files.folder, docling.models.Options { fast_tables: a.table_mode is .Fast, language: ocr_language(a) ?? "" }, thread_count(a), total_memory())
+    let models = docling.models.open(program, files.folder, docling.models.Options { fast_tables: a.table_mode is .Fast, vision: uses_vision(a), rapidocr: !(a.ocr_engine is .OcrMac), languages: (a.ocr_lang ?? "").clone() }, thread_count(a), total_memory())
     PdfTools { files, program, models }
 }
 
@@ -54,15 +54,12 @@ priv fn total_memory() -> u64 needs { System } {
     std.num.max(System.sysconf(pages), 0).to_u64() * std.num.max(System.sysconf(size), 0).to_u64()
 }
 
-/// The language that `--ocr-lang` names, or none if there are no models for it. Upstream takes a list, and uses the first
-/// one. Here all of a list must have the same letters.
-priv fn ocr_language(a: Args) -> Option<str> {
-    let names: Vec<str> = []
-    for s in (a.ocr_lang ?? "").split(",") { if !docling.text.is_blank(s) { names.push(std.text.trim(s).clone()) } }
-    if names.is_empty() { return .Some("") }
-    let first = docling.models.script_for(names[0]) ?? return .None
-    for n in names { if (docling.models.script_for(n) ?? return .None).name != first.name { return .None } }
-    .Some(names[0].clone())
+priv fn uses_vision(a: Args) -> bool { std.os.target() == .MacOs && !(a.ocr_engine is .RapidOcr) }
+
+/// Whether `--ocr-lang` can be right. Which languages macOS reads is only known when it is asked.
+priv fn knows_languages(a: Args, vision: bool) -> bool {
+    let list = a.ocr_lang ?? ""
+    (vision && docling.models.are_languages(list)) || (!(a.ocr_engine is .OcrMac) && (try docling.models.common_script(list)).is_ok())
 }
 
 /// The first and the last page of `4` or `1-4`.
@@ -87,25 +84,52 @@ priv fn page_number(s: [u8]) -> Option<u32> {
 
 /// Read a PDF file or an image into `o`, with a warning if something is missing.
 fn read_pdf(a: Args, data: [u8], path: str, tools: PdfTools, mut o: Outcome) -> docling.doc.Doc needs { std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { docling.Error } {
+    let is_pdf = !docling.image.is_picture(data)
     let options = docling.pdf.Options {
         program: tools.program.clone(), library: tools.files.library.clone(), folder: tools.files.folder.clone()
-        password: (a.pdf_password ?? "").clone(), pictures: !(a.images is .Placeholder), models: tools.files.has_models, seconds: a.document_timeout
+        password: (a.pdf_password ?? "").clone(), pictures: !(a.images is .Placeholder), seconds: a.document_timeout
+        models: !is_pdf || (!a.fast && tools.files.has_models)
         ocr: if !a.ocr { .Nothing } else if a.force_ocr { .Everything } else { .Gaps }
     }
     if a.page_range is .Some(range) && page_range(range) is .Some((first, last)) {
         options.first = first
         options.last = last
     }
+    if a.force_ocr && a.fast && is_pdf { fail .Unsupported { what: "--force-ocr together with --fast, which has no models" } }
     if a.force_ocr && !tools.files.has_models { fail .Unsupported { what: "--force-ocr without models. Run: bloodling models download" } }
     let info = docling.Info { filename: docling.file_name(path).to_owned(), dir: "" }
     let c = docling.pdf.convert(data, info, options, tools.models)?
-    if c.pages < c.wanted { o.warning = "--document-timeout ended after ${c.pages} of ${c.wanted} pages" }
-    else if c.without_pictures { o.warning = "--document-timeout ended before all pictures were ready" }
-    o.simple = !tools.files.has_models
+    let warnings: Vec<str> = []
+    if c.pages < c.wanted { warnings.push("--document-timeout ended after ${c.pages} of ${c.wanted} pages") }
+    else if c.without_pictures { warnings.push("--document-timeout ended before all pictures were ready") }
+    if !c.unread.is_empty() { warnings.push("hardly any readable text on ${page_list(c.unread)}. ${if tools.files.has_models { "Without --fast the models read pictures" } else { "'bloodling models download' gets models that read pictures" }}") }
+    o.warning = std.text.join(warnings, "; ")
+    o.fallback = !tools.files.has_models && !a.fast
     let docling.pdf.Converted { doc: d, .. } = c
     d.set_hash(docling.hash_of(data))
     d
 }
 
-/// What to know about results that no model has seen.
-priv const SIMPLE_MODE: str = "note: PDF files were read in the simple mode, without models: it guesses headings, lists and columns, and finds no tables. 'bloodling models download' gets the models."
+/// Such as `page 3` or `pages 1, 4-6 and 20 more`.
+fn page_list(pages: [u32]) -> str {
+    if pages.len() == 1 { return "page ${pages[0]}" }
+    let ranges: Vec<str> = []
+    let i: u64 = 0
+    while i < pages.len() && ranges.len() < 10 {
+        let end = i
+        while end + 1 < pages.len() && pages[end + 1] == pages[end] + 1 { end += 1 }
+        ranges.push(if end > i { "${pages[i]}-${pages[end]}" } else { "${pages[i]}" })
+        i = end + 1
+    }
+    let rest = if i < pages.len() { " and ${pages.len() - i} more" } else { "" }
+    "pages ${std.text.join(ranges, ", ")}$rest"
+}
+
+/// A message with the command that gets the models into the folder that `--artifacts-path` names.
+fn for_folder(a: Args, text: str) -> str {
+    let get = "bloodling models download"
+    if a.artifacts is .Some(dir) { text.replace(get, "$get --output-dir \"$dir\"") } else { text.clone() }
+}
+
+/// What to know if the fast mode was not asked for.
+priv const FALLBACK_NOTE: str = "note: PDF files were read in the fast mode, because there are no models. 'bloodling models download' gets them, and --fast hides this note."

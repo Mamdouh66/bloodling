@@ -1,0 +1,55 @@
+namespace docling.models
+
+test "a language has the first name of Vision that means it" {
+    let known = ["en-US", "fr-FR", "pt-BR", "zh-Hans", "zh-Hant", "yue-Hans", "yue-Hant", "ar-SA", "ars-SA", "vi-VT", "no-NO", "nb-NO"]
+    for (language, name) in [
+        ("en-US", "en-US"), ("en", "en-US"), ("iso:en-GB", "en-US"), ("eng", "en-US"), ("pt", "pt-BR"), ("zh", "zh-Hans"), ("zh-Hant", "zh-Hant"),
+        ("zh-TW", "zh-Hant"), ("yue", "yue-Hans"), ("yue-Hant", "yue-Hant"), ("ar", "ar-SA"), ("vi", "vi-VT"), ("nb", "nb-NO"),
+        ("el", ""), ("sr-Latn", ""), ("korean", ""), ("klingon", ""),
+    ] { assert (vision_name(known, language) ?? "") == name }
+}
+
+test "a line runs where its upper edge goes" {
+    for (right, up, turn) in [(90.0f64, 2.0f64, 0u8), (-90.0, -2.0, 2), (2.0, 90.0, 1), (-2.0, -90.0, 3)] { assert turn_towards(right, up) == turn }
+}
+
+/// The letters H, E, L and O, five by seven.
+priv const LETTERS: [[str; 7]; 4] = [
+    ["#   #", "#   #", "#   #", "#####", "#   #", "#   #", "#   #"],
+    ["#####", "#    ", "#    ", "#### ", "#    ", "#    ", "#####"],
+    ["#    ", "#    ", "#    ", "#    ", "#    ", "#    ", "#####"],
+    [" ### ", "#   #", "#   #", "#   #", "#   #", "#   #", " ### "],
+]
+
+/// A page of 300 by 300 pixels with the word HELLO, turned to the left `turn` times.
+priv fn hello(turn: u64) -> docling.pdf.Raster {
+    let rgb: Vec<u8> = Vec.filled(300 * 300 * 3, 255u8)
+    for y in 0..56u64 {
+        for x in 0..240u64 {
+            let row: [u8] = LETTERS[[0u64, 1, 2, 2, 3][x / 48]][y / 8]
+            if x % 48 >= 40 || row[x % 48 / 8] != '#' { continue }
+            let (px, py) = (x + 30, y + 120)
+            for _ in 0..turn { let left = 299 - px; px = py; py = left }
+            for c in 0..3 { rgb[(py * 300 + px) * 3 + c] = 0 }
+        }
+    }
+    docling.pdf.Raster { width: 300, height: 300, page_width: 100.0, page_height: 100.0, rgb }
+}
+
+test "Vision reads a word and tells its place and direction" {
+    if std.os.target() != .MacOs { return }
+    provide { std.Unsafe } { provide { std.sys.Host, Native } {
+        let v = open_vision(["en"])? ?? fail broken("no English")
+        assert open_vision(["en", "el"])?.is_none()
+        for turn in 0..4u64 {
+            // The other areas are too small for Vision, or empty.
+            let areas = [docling.pdf.Rect { l: 5.0, t: 5.0, r: 95.0, b: 95.0 }, docling.pdf.Rect { l: 5.0, t: 5.0, r: 95.0, b: 5.5 }, docling.pdf.Rect { l: 0.0, t: 0.0, r: 9.0, b: 9.0 }]
+            let cells = v.read(hello(turn), areas)?
+            assert cells.len() == 1 && cells[0].text == "HELLO" && cells[0].turn.to_u64() == turn
+            // In points. The word is close to the middle, so only its long side tells the turn.
+            let r = cells[0].rect
+            let place: [f32; 4] = if turn % 2 == 0 { [r.l, r.t, r.r, r.b] } else { [r.t, r.l, r.b, r.r] }
+            for (have, wanted) in [(place[0], 11.0f32), (place[1], 40.5), (place[2], 89.0), (place[3], 59.5)] { assert (have - wanted).abs() < 6.0 }
+        }
+    } }
+}

@@ -36,6 +36,8 @@ enum Font { Unset, Other, Mono }
 
 @derive(Copy)
 struct Style {
+    /// The `w:style` element.
+    node: u32
     kind: u8
     base: u32
     // Properties of the style itself
@@ -202,7 +204,7 @@ fn load_styles(d: docling.xml.Dom, t: Tags) -> Styles {
 
 /// The properties that the style itself sets.
 priv fn own_style(d: docling.xml.Dom, t: Tags, c: u32, kind: u8) -> Style {
-    let s = Style { kind, base: NONE }
+    let s = Style { node: c, kind, base: NONE }
     let num_pr = d.find(c, t.num_pr)
     if num_pr != docling.xml.NONE {
         if d.child_attr(num_pr, t.num_id, t.val) is .Some(v) {

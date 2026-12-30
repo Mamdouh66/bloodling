@@ -12,6 +12,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import corpus
+import sources
 import stages
 import upstream
 from metrics import METRICS, compare
@@ -19,13 +20,23 @@ from upstream import LOCAL
 
 
 def cases(part):
-    if part in ("upstream", "pdf"):
+    side = "held" if part.endswith("held") else "open"
+    if part.startswith("sources"):
+        for kind, src, _ in sources.pairs(side):
+            yield kind, src, src.name
+    elif part.startswith("scans"):
+        import scan_pages
+        for kind, src, _ in scan_pages.samples(side):
+            yield kind, src, src.name
+    elif part in ("upstream", "pdf"):
         for src in upstream.files():
             kind = src.parents[1].name
             if part == "upstream" or kind == "pdf":
                 yield kind, src, src.name
     else:
-        for row in corpus.listed(part):
+        for row in corpus.listed("open" if part == "open-pdf" else part):
+            if part == "open-pdf" and not row["url"].endswith(".pdf"):
+                continue
             yield row["kind"], corpus.source(row), row["url"].split("/")[-1]
 
 
@@ -33,16 +44,20 @@ def output(folder, src):
     return LOCAL / folder / (src.name + ".json")
 
 
-def ours(src, exe, flags):
+def ours(src, exe, flags, model=False):
+    LOCAL.mkdir(exist_ok=True)
     with tempfile.TemporaryDirectory(dir=LOCAL) as tmp:
         cmd = [exe, src, "--to", "json", "--output", tmp, "--image-export-mode", "placeholder", *flags]
         try:
-            result = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=120)
+            result = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                                    timeout=300 if model else 120)
         except subprocess.TimeoutExpired:
             return {"status": "timeout"}
         if result.returncode:
             status = "failure" if result.returncode == 1 else f"exit {result.returncode}"
             return {"status": status, "error": result.stderr.decode("utf-8", "replace").strip()[:500]}
+        if model and b"fast mode" in result.stderr.lower():
+            return {"status": "fast mode fallback"}
         path = Path(tmp) / (src.stem + ".json")
         doc = read(path)
         return {"status": "success", "document": doc} if doc else {"status": "missing"}
@@ -100,11 +115,13 @@ def score(a, b):
 
 def summarize(rows):
     columns = {k: [r["scores"][k] for r in rows if r["scores"][k] is not None] for k in METRICS}
-    rates = [r["cer"] for r in rows if r["cer"] is not None]
+    rates = [min(1, r["cer"]) for r in rows if r["cer"] is not None]
+    full = [min(1, r["all_cer"]) for r in rows if r.get("all_cer") is not None]
     edits = sum(r.get("edits", 0) for r in rows)
     chars = sum(r.get("chars", 0) for r in rows)
     return dict(files=len(rows), outcomes=Counter(r["outcome"] for r in rows),
                 mean_cer=statistics.mean(rates) if rates else None, cer_count=len(rates),
+                mean_all_cer=statistics.mean(full) if full else None, all_cer_count=len(full),
                 corpus_cer=edits / chars if chars else None, edits=edits, chars=chars,
                 means={k: statistics.mean(v) if v else None for k, v in columns.items()},
                 counts={k: len(v) for k, v in columns.items()})
@@ -135,17 +152,28 @@ def report(rows, dest):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("step", choices=["fetch", "docling", "ours", "score"])
-    parser.add_argument("--set", choices=["open", "held", "pdf", "upstream"], default="open")
+    parser.add_argument("--set", choices=[
+        "open", "open-pdf", "held", "pdf", "upstream", "sources", "sources-held", "scans", "scans-held"], default="open")
     parser.add_argument("--mode", choices=["simple", "model"], default="simple")
     parser.add_argument("--exe", default=os.environ.get("DOCLING_EXE", "build/bloodling"))
     parser.add_argument("--flag", action="append", default=[])
     parser.add_argument("--reference", choices=["docling", "truth"], default="docling")
     parser.add_argument("--candidate", choices=["ours", "docling", "repeat"], default="ours")
     parser.add_argument("--repeat", action="store_true")
+    parser.add_argument("--settings", choices=stages.SETTINGS, default="default")
     parser.add_argument("--resume", action="store_true")
     args = parser.parse_args()
     upstream_set = args.set in ("upstream", "pdf")
     if args.step == "fetch":
+        if args.set == "open-pdf":
+            for row in corpus.listed("open"):
+                if row["url"].endswith(".pdf"):
+                    corpus.source(row, fetch=True)
+            return
+        if args.set.startswith("sources"):
+            if len(list(sources.pairs("held" if args.set.endswith("held") else "open", fetch=True))) != 30:
+                sys.exit("expected 30 pairs")
+            return
         return upstream.fetch() if upstream_set else corpus.fetch(args.set)
     if args.reference == "truth" and not upstream_set:
         parser.error("ground truth is available only for upstream inputs")
@@ -155,6 +183,10 @@ def main():
     if not inputs:
         sys.exit("no inputs")
     baseline = "stages" if upstream_set else "docling"
+    if args.settings != "default":
+        if args.repeat or args.candidate == "repeat":
+            parser.error("repeat is for default settings")
+        baseline = args.settings
     candidate = {"ours": args.mode, "docling": baseline, "repeat": "second"}[args.candidate]
     rows, failed = [], []
     for kind, src, name in inputs:
@@ -186,16 +218,17 @@ def main():
         print(name, flush=True)
         dest.unlink(missing_ok=True)
         if args.step == "docling":
-            code = upstream.record(src, dest, final_only=not upstream_set)
+            code = upstream.record(src, dest, final_only=not upstream_set, settings=args.settings)
             if code and not dest.exists():
                 stages.write(dest, {"status": "timeout" if code == 124 else f"exit {code}"})
         else:
-            stages.write(dest, ours(src, args.exe, args.flag))
+            stages.write(dest, ours(src, args.exe, args.flag, args.mode == "model"))
         state = status(read(dest))
         if state != "success":
             failed.append((name, state))
     if args.step == "score":
-        dest = LOCAL / f"{args.set}-{args.reference}-{candidate}.json"
+        ref = baseline if args.reference == "docling" and args.settings != "default" else args.reference
+        dest = LOCAL / f"{args.set}-{ref}-{candidate}.json"
         return report(rows, dest)
     if failed:
         sys.exit(str(failed))

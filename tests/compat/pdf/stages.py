@@ -7,6 +7,7 @@ from pathlib import Path
 # Disable usage reporting before Docling imports ONNX Runtime or Hugging Face.
 os.environ["ORT_DISABLE_TELEMETRY"] = "1"
 os.environ["HF_HUB_DISABLE_TELEMETRY"] = "1"
+SETTINGS = ["default", "rapidocr", "no-ocr"]
 
 
 def dump(x):
@@ -36,7 +37,7 @@ def observe(pipeline):
     pipeline.layout_postprocessing_model = tap(pipeline.layout_postprocessing_model, "clusters", layout)
     pipeline.table_model = tap(pipeline.table_model, "tables", tables)
 
-    engine = pipeline.ocr_model._engine
+    engine = getattr(pipeline.ocr_model, "_engine", pipeline.ocr_model)
     merge = engine.post_process_cells
 
     def capture(ocr_cells, page, *args, **kwargs):
@@ -55,12 +56,18 @@ def observe(pipeline):
     return pages, order, type(engine).__name__
 
 
-def convert(source, page=None, trace=True):
+def convert(source, page=None, trace=True, settings="default"):
     from docling.datamodel.pipeline_options import PdfPipelineOptions
     from docling.document_converter import DocumentConverter, ImageFormatOption, InputFormat, PdfFormatOption
 
     options = PdfPipelineOptions()
     options.accelerator_options.num_threads = 2
+    if settings == "rapidocr":
+        from docling.datamodel.pipeline_options import RapidOcrOptions
+        options.ocr_options = RapidOcrOptions()
+    elif settings == "no-ocr":
+        options.do_ocr = False
+        trace = False
     fmt, cls = (InputFormat.PDF, PdfFormatOption) if source.suffix.lower() == ".pdf" else (
         InputFormat.IMAGE, ImageFormatOption)
     converter = DocumentConverter(allowed_formats=[fmt], format_options={fmt: cls(pipeline_options=options)})
@@ -69,6 +76,11 @@ def convert(source, page=None, trace=True):
     kwargs = {"page_range": (page, page)} if page else {}
     result = converter.convert(source, raises_on_error=False, **kwargs)
     out = {"source": source.name, "status": result.status.value, "page_count": result.input.page_count}
+    if settings != "no-ocr":
+        ocr = converter._get_pipeline(fmt).ocr_model
+        out["ocr_engine"] = type(getattr(ocr, "_engine", ocr)).__name__
+    if settings != "default":
+        out["settings"] = settings
     if result.status.value == "success":
         if not result.pages:
             raise ValueError("no pages")
@@ -105,8 +117,9 @@ if __name__ == "__main__":
     parser.add_argument("output", type=Path)
     parser.add_argument("page", nargs="?", type=int)
     parser.add_argument("--final-only", action="store_true")
+    parser.add_argument("--settings", choices=SETTINGS, default="default")
     args = parser.parse_args()
-    out = convert(args.source, args.page, not args.final_only)
+    out = convert(args.source, args.page, not args.final_only, args.settings)
     write(args.output, out)
     if out["status"] != "success":
         raise SystemExit(out["status"])

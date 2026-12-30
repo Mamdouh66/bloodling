@@ -999,18 +999,23 @@ priv fn master_for_style(ctx: OdfCtx, family: [u8], sname: [u8]) -> Option<std.b
     .None
 }
 
+priv fn master_index(by_name: std.SecureMap<Vec<u8>, u64>, name: [u8]) -> Option<u64> {
+    by_name.index_of_slice_opt(name).map { move at => by_name.values_view()[at] }
+}
+
 priv fn add_odt_headers_footers(mut ctx: OdfCtx, mut zip: docling.zip.Zip, mut doc: docling.doc.Doc, body_root: u32) {
     if !ctx.has_styles { return }
     let ms = ctx.styles.find(docling.xml.ROOT, ctx.on.office_master_styles)
     if ms == docling.xml.NONE { return }
 
-    let master_names: Vec<std.bytes.Bytes> = []
+    // The first page with each name.
+    let by_name = std.SecureMap.with_key<Vec<u8>, u64>(ctx.idx.sip_key)
     let master_nodes: Vec<u32> = []
     let c = ctx.styles.first(ms)
     while c != docling.xml.NONE {
         if ctx.styles.name(c) == ctx.on.style_master_page {
             if ctx.styles.attr(c, ctx.on.style_name) is .Some(mn) {
-                master_names.push(make_bytes(mn))
+                if by_name.index_of_slice_opt(mn) is .None { by_name.insert(mn.to_vec(), master_nodes.len()) }
                 master_nodes.push(c)
             }
         }
@@ -1018,14 +1023,10 @@ priv fn add_odt_headers_footers(mut ctx: OdfCtx, mut zip: docling.zip.Zip, mut d
     }
     if master_nodes.len() == 0 { return }
 
-    // Find master index by name, or `master_nodes.len()`.
     let selected: Vec<u64> = []
     let seen: Vec<bool> = Vec.filled(master_nodes.len(), false)
 
-    let default_idx: u64 = 0
-    for i in 0..master_names.len() {
-        if master_names[i].view_of() == b"Standard" { default_idx = i; break }
-    }
+    let default_idx = master_index(by_name, "Standard") ?? 0
 
     let first = true
     let dom = dom_of(ctx, false)
@@ -1066,16 +1067,9 @@ priv fn add_odt_headers_footers(mut ctx: OdfCtx, mut zip: docling.zip.Zip, mut d
             }
         }
         first = false
-        if m_opt is .Some(mname) {
-            for mi in 0..master_names.len() {
-                if master_names[mi].view_of() == mname.view_of() {
-                    if !seen[mi] {
-                        seen[mi] = true
-                        selected.push(mi)
-                    }
-                    break
-                }
-            }
+        if m_opt is .Some(mname) && master_index(by_name, mname) is .Some(mi) && !seen[mi] {
+            seen[mi] = true
+            selected.push(mi)
         }
     }
     if first && !seen[default_idx] {
@@ -1087,16 +1081,9 @@ priv fn add_odt_headers_footers(mut ctx: OdfCtx, mut zip: docling.zip.Zip, mut d
     let si: u64 = 0
     while si < selected.len() {
         let mnode = master_nodes[selected[si]]
-        if ctx.styles.attr(mnode, ctx.on.style_next_style_name) is .Some(nxt) && nxt.len() > 0 {
-            for mi in 0..master_names.len() {
-                if master_names[mi].view_of() == nxt {
-                    if !seen[mi] {
-                        seen[mi] = true
-                        selected.push(mi)
-                    }
-                    break
-                }
-            }
+        if ctx.styles.attr(mnode, ctx.on.style_next_style_name) is .Some(nxt) && nxt.len() > 0 && master_index(by_name, nxt) is .Some(mi) && !seen[mi] {
+            seen[mi] = true
+            selected.push(mi)
         }
         si += 1
     }

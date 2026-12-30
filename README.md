@@ -42,8 +42,8 @@ Take one from [Releases](https://github.com/Mamdouh66/bloodling/releases), or ch
 
 ```sh
 platform=macos-arm64
-archive="bloodling-0.1.0-beta.3-$platform.tar.gz"
-url=https://github.com/Mamdouh66/bloodling/releases/download/v0.1.0-beta.3
+archive="bloodling-0.1.0-beta.4-$platform.tar.gz"
+url=https://github.com/Mamdouh66/bloodling/releases/download/v0.1.0-beta.4
 curl -fLO "$url/$archive" -fLO "$url/SHA256SUMS.txt"
 grep -F "  $archive" SHA256SUMS.txt | shasum -a 256 -c -
 ```
@@ -90,14 +90,19 @@ bloodling report.docx --to chunks           # one JSON object per piece of text,
 bloodling report.docx --to chunks --chunks-tokenizer ./model   # pieces that fit a model's token limit
 ```
 
-PDF files, scans and images (PNG, JPEG, TIFF, WebP, BMP, GIF) need models and two libraries, about 450 MB.
-`bloodling models download` gets them once. With only PDFium there, PDF files are read in a simple mode without tables.
-See [docs/pdf.md](docs/pdf.md).
+PDF files, scans and images (PNG, JPEG, TIFF, WebP, BMP, GIF) need models and two libraries, about 450 MB (420 MB on a Mac).
+`bloodling models download` gets them once. See [docs/pdf.md](docs/pdf.md).
+
+`--fast` reads PDF files without the models, from their fonts, positions and drawn lines. Without pictures, 105 pages
+take 0.6 seconds on one core. It suits articles and reports. It cannot read scans, and tables without lines, forms,
+slides and cheat sheets come out [much worse](docs/pdf.md#the-fast-mode). It still needs the PDFium library, which
+`bloodling models download` gets only together with the models. With only PDFium there, all PDF files are read this way.
 
 ```sh
 bloodling models download
 bloodling report.pdf scan.png               # writes report.md and scan.md
 bloodling report.pdf --page-range 1-10 --no-ocr
+bloodling reports/ --fast                   # without models
 ```
 
 Folder searches count files with unrecognized extensions in the summary and leave them out, and also PDF files and images
@@ -176,9 +181,9 @@ Measured on an Apple M4 Pro (10 fast and 4 slow cores, 48 GB, macOS) against doc
 Times and memory are medians of 5 to 10 runs after a warm-up. Install size is measured once.
 [bench/results.json](bench/results.json) has the lowest and highest run of each, and [bench/raw](bench/raw) every single
 one. The commit they name is from before this repository was published with a single first commit. It has the code of
-beta.1 and beta.2. We ran beta.2 and this version in turns on the same kinds of files. On average this one takes 0.5% more
-time and 2% more memory. For single formats the time differs by up to 12% and the processor time by up to 5%, on a Mac
-that had other work too. The program has grown from 6.1 to 7.0 MB.
+beta.1 and beta.2. beta.3 took 0.5% more time and 2% more memory than beta.2 on the same kinds of files. This version
+runs as many processor instructions as beta.3, to within 4% for every format and for the large files, and takes the same
+memory. The program has grown from 6.1 to 7.2 MB.
 
 What to know about these numbers:
 
@@ -202,48 +207,55 @@ the documents with Docling once.
 ### PDF files and scans
 
 <!-- pdf benchmark: written by bench/run.py -->
-| | Docling | Docling with RapidOCR | Bloodling |
-|---|---:|---:|---:|
-| 20 PDF files, 105 pages | 31.2 s | – | 28.3 s |
-| Its memory, all processes | 4,297 MB | – | 4,812 MB |
-| Scan, 9 pages | 12.5 s | 35.7 s | 7.40 s |
-| Its memory, all processes | 3,758 MB | 6,191 MB | 3,976 MB |
-| Cold start, one page | 4.46 s | – | 0.87 s |
-| Its memory, all processes | 2,289 MB | – | 539 MB |
+| | Docling | Docling, RapidOCR | Bloodling | Bloodling, RapidOCR | Bloodling `--fast` |
+|---|---:|---:|---:|---:|---:|
+| 20 PDF files, 105 pages | 28.3 s | – | 19.3 s | – | 0.14 s |
+| Its memory, all processes | 4,337 MB | – | 3,011 MB | – | 51.6 MB |
+| Scan, 9 pages | 15.8 s | 34.1 s | 8.76 s | 17.7 s | – |
+| Its memory, all processes | 3,785 MB | 6,446 MB | 1,729 MB | 3,931 MB | – |
+| Cold start, one page | 4.06 s | – | 0.84 s | – | 0.04 s |
+| Its memory, all processes | 2,291 MB | – | 531 MB | – | 6.70 MB |
 
 <!-- end of pdf benchmark -->
-The files are the PDFs of Docling's tests, and a paper drawn as a black and white scan with 200 dots per inch. Times are
-medians of 3 to 5 runs on the same Mac. Bloodling's times are those of the whole command. For the cold start Docling's are,
-too. For the 20 files and the scan it has loaded its models before, and that is not counted. The build was one a few fixes
-before this version.
+The files are the PDFs of Docling's tests, and a paper drawn as a black and white scan with 200 dots per inch. Neither
+program writes pictures here. By default Bloodling writes them, and then the 20 files take 21 seconds, or 4.4 seconds
+with `--fast`, nearly all of it for one file with large pictures. `--image-export-mode placeholder` leaves them out.
+Times and memory are medians of 3 to 5 runs on the same Mac. Bloodling's times are those of the whole command. For the
+cold start Docling's are, too. For the 20 files and the scan it has loaded its models before, and that is not counted.
 
-On a Mac, Docling runs its layout model on the graphics processor and reads scans with Apple's text recognition. Bloodling
-does all of it on the processor with RapidOCR, and needs three times as much processor time for the PDF files. So it is only a
-little faster there. `--threads 8` takes 1.2 GB less memory and about 10 % more time. We have not timed Linux.
+The Mac had other work. A run counts only if all other programs together kept less than 2.5 of its 14 cores busy, just
+before and during the run. [bench/raw/pdf.json](bench/raw/pdf.json) lists the runs, also those that didn't count.
+
+On a Mac, Docling runs its layout model on the graphics processor and Bloodling on the processor. So Bloodling is done
+sooner, but needs twice the processor time for the PDF files and 1.5 times as much for the scan. `--threads 8` takes 0.8
+GB less memory and 15% more time, and `--threads 4` 1.7 GB less and nearly twice the time. We have not timed Linux.
 
 How close is the text to what the authors published? We compared the PDFs of 30 journal articles with the XML of their
 publishers. 100 would be the same.
 
-| 30 articles | Docling | Bloodling | Bloodling without models |
+| 30 articles | Docling | Bloodling | Bloodling `--fast` |
 |---|---:|---:|---:|
-| Text | 92.5 | 92.4 | 84.6 |
-| Reading order | 91.9 | 91.9 | 84.3 |
-| Headings of the article that are found | 94.8 | 93.4 | 73.0 |
-| Headings found that are in the article | 88.1 | 86.3 | 85.6 |
-| List items | 43.4 | 41.9 | 35.0 |
-| Grid of tables | 72.2 | 72.9 | 0 |
-| Text in table cells | 62.8 | 63.5 | 0 |
+| Text | 93.8 | 95.2 | 96.7 |
+| Reading order | 93.0 | 94.3 | 96.0 |
+| Headings of the article that are found | 95.5 | 95.1 | 92.6 |
+| Headings found that are in the article | 86.4 | 96.3 | 97.6 |
+| Headings with the right level | 58.0 | 93.8 | 94.7 |
+| List items (7 articles) | 55.6 | 65.4 | 68.8 |
+| Grid of tables (18 articles) | 79.1 | 80.2 | 81.9 |
+| Text in table cells (18 articles) | 65.4 | 66.7 | 65.9 |
 
-| 52 scans of article pages | Docling | Docling with RapidOCR | Bloodling |
-|---|---:|---:|---:|
-| Text | 99.4 | 93.0 | 91.8 |
-| Words, in any order | 99.0 | 99.4 | 99.4 |
-| Reading order | 98.7 | 95.5 | 95.0 |
+| 52 scans of 20 article pages | Docling | Docling with RapidOCR | Bloodling | Bloodling with RapidOCR |
+|---|---:|---:|---:|---:|
+| Text | 96.8 | 89.9 | 99.3 | 98.7 |
+| Words, in any order | 98.5 | 98.6 | 98.5 | 98.6 |
+| Reading order | 96.7 | 92.7 | 97.9 | 97.9 |
 
-For scans with two columns Docling on a Mac is clearly better. RapidOCR reads the words as well as Apple's recognition, but
-the boxes it puts around lines are often a little too wide. Docling's rules for the reading order, which we follow, then
-change the column in the middle of the text. These articles were in view while we worked, so others can have worse results.
-[docs/pdf.md](docs/pdf.md#scores) has more scores and tells what they mean.
+These articles and scans were held back while we worked. Nobody looked at their results until the program was finished, and
+it was scored on them once. The 30 articles that we did work with have [similar
+scores](docs/pdf.md#against-the-publishers-text). For tables the differences are too small to say which program is better.
+
+They are English articles of six journals, and other files can turn out differently. `--fast` is much worse on many of them:
+where Docling finds 32 tables in five invoices, it finds 9.
 
 ## What works
 

@@ -1,4 +1,4 @@
-/// Converts PDF files, with models or in the simple mode of `guess.blood`, and images, which need models.
+/// Converts PDF files, with models or in the fast mode of `guess.blood`, and images, which need models.
 namespace docling.pdf
 
 /// What OCR reads.
@@ -37,6 +37,8 @@ pub struct Converted {
     pub wanted: u32
     /// Whether time ran out for some pictures of these pages.
     pub without_pictures: bool
+    /// The numbers of pages whose text only models can read.
+    pub unread: Vec<u32> = []
 }
 
 /// More pages than nearly every real document. They take three quarters of an hour with the models, and all of them are
@@ -52,6 +54,7 @@ pub fn convert(data: [u8], info: docling.Info, o: Options, models: docling.model
         let c = Converted { doc: docling.doc.Doc.new(""), pages: 0, wanted, without_pictures: false }
         let draft = if o.models { read_pages(file, mut c, o, models)? } else { guess_pages(file, mut c, o)? }
         draft.merge()
+        draft.set_levels()
         c.doc = draft.build(info, "application/pdf")
         docling.check_size(c.doc)?
         c
@@ -139,7 +142,7 @@ priv fn read_one(file: File, no: u32, o: Options, models: docling.models.Models)
     let turns = if o.ocr is .Nothing { 0 } else { read_upright(file, mut page, mut regions, o.ocr is .Everything, models)? }
     let layout = arrange(page, regions)
     layout.turns = turns
-    let (tables, images) = look_closer(file, page, mut layout, o.pictures, .Some(models))?
+    let (tables, images) = look_closer(file, page, mut layout, o.pictures, models)?
     Finished { page, layout, tables, images }
 }
 
@@ -149,47 +152,58 @@ fn find_regions(file: File, no: u32, turns: u8, models: docling.models.Models) -
     models.layout(image, file.pace)? ?? fail Late {}
 }
 
-priv fn guess_pages(file: File, mut c: Converted, o: Options) -> Draft needs { std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { docling.Error } {
-    let draft = Draft.new()
+priv fn guess_pages(file: File, mut c: Converted, o: Options) -> Draft needs { std.sys.Clock, std.tasks.Tasks } fails { docling.Error } {
     let pages: Vec<Page> = []
-    let text = false
     while c.pages < c.wanted && !(c.pages > 0 && file.pace.is_over()) {
         let page = file.page(o.first + c.pages) catch {
             Late {} => if c.pages == 0 { fail too_late() } else { break },
             e => fail e,
         }
-        // Only the table model needs them.
-        page.words = []
-        if !page.lines.is_empty() { text = true }
+        if is_unread(page) { c.unread.push(page.no) }
         pages.push(page)
         c.pages += 1
     }
-    if !text && c.pages == c.wanted { fail .Unsupported { what: "a PDF without text. Reading the text in its pictures needs models. Run: bloodling models download" } }
-    let layouts = guess(pages)
-    for i in 0..pages.len() {
-        if !c.without_pictures && !file.pace.is_over() {
-            let done = try {
-                let (tables, images) = look_closer(file, pages[i], mut layouts[i], o.pictures, .None)?
-                draft.add_page(pages[i], layouts[i], move tables, move images)
-                true
-            } catch { Late {} => false, e => fail e }
-            if done { continue }
+    if c.pages == c.wanted && pages.all({ p => p.lines.is_empty() || c.unread.contains(p.no) }) { fail .Unsupported { what: "a PDF with hardly any readable text in the fast mode. The full mode reads the text in its pictures. It needs models, which 'bloodling models download' gets, and no --fast" } }
+    let draft = Draft.new()
+    let guesses = guess(mut pages)
+    let i: u64 = 0
+    for g in move guesses {
+        let Guess { layout, tables } = move g
+        let images: Vec<Vec<u8>> = []
+        if o.pictures && !c.without_pictures {
+            // The text is there. Only the images of the pictures can come too late.
+            images = cut_pictures(file, pages[i], layout) catch { Late {} => { c.without_pictures = true; [] }, e => fail e }
         }
-        // The text is there. Only the images of the pictures come too late.
-        c.without_pictures = c.without_pictures || (o.pictures && layouts[i].has_picture())
-        let (tables, images) = look_closer(file, pages[i], mut layouts[i], false, .None) catch { Late {} => fail too_late(), e => fail e }
-        draft.add_page(pages[i], layouts[i], move tables, move images)
+        while images.len() < layout.top.len() { images.push([]) }
+        draft.add_page(pages[i], layout, move tables, move images)
+        i += 1
     }
     draft
 }
 
-priv fn Layout.has_picture(l: Layout) -> bool {
-    for id in l.top { if l.clusters[id.to_u64()].label == .Picture { return true } }
-    false
+/// What the page shows at each picture. One image has them all, because PDFium loads the page again for each question.
+priv fn cut_pictures(file: File, page: Page, layout: Layout) -> Vec<Vec<u8>> needs { std.sys.Clock, std.tasks.Tasks } fails { docling.Error, Late } {
+    let whole = Rect { l: 0.0, t: 0.0, r: page.width, b: page.height }
+    let boxes: Vec<Option<Rect>> = []
+    let all: Option<Rect> = .None
+    for id in layout.top {
+        let c = layout.clusters[id.to_u64()]
+        // The place in the file, before the page was turned.
+        let box: Option<Rect> = if c.label == .Picture { .Some(c.rect.common(whole).turned(4 - layout.turns, page.width, page.height)) } else { .None }
+        if box is .Some(b) { all = .Some(if all is .Some(a) { a.union(b) } else { b }) }
+        boxes.push(box)
+    }
+    let part = all ?? return []
+    let raster = file.part(page.no, PAGE_SCALE, part)?
+    let images: Vec<Vec<u8>> = []
+    for box in boxes {
+        images.push(if box is .Some(b) { raster.cut(Rect { l: b.l - part.l, t: b.t - part.t, r: b.r - part.l, b: b.b - part.t })? } else { [] })
+    }
+    images
 }
 
-/// The tables and the pictures of a page. Without models a table stays as it is.
-priv fn look_closer(file: File, page: Page, mut layout: Layout, pictures: bool, models: Option<view docling.models.Models>) -> (Vec<Option<Filled>>, Vec<Vec<u8>>)
+/// The tables and the pictures of a page.
+priv fn look_closer(file: File, page: Page, mut layout: Layout, pictures: bool, models: docling.models.Models) -> (Vec<Option<Filled>>, Vec<Vec<u8>>)
     needs { std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { docling.Error, Late } {
     // The large image of the page, once a picture or a table needs it.
     let raster: Option<Raster> = .None
@@ -199,14 +213,14 @@ priv fn look_closer(file: File, page: Page, mut layout: Layout, pictures: bool, 
     for id in layout.top.clone() {
         let label = layout.clusters[id.to_u64()].label
         let picture = label == .Picture && pictures
-        let table = is_table(label) && models.is_some()
+        let table = is_table(label)
         if (picture || table) && raster.is_none() {
             let r = file.raster(page.no, PAGE_SCALE)?.turned(layout.turns)
             share = r.fit(PAGE_SCALE)
             raster = .Some(move r)
         }
         images.push(match raster { .Some(r) => if picture { r.cut(layout.clusters[id.to_u64()].rect.scaled(share), layout.turns)? } else { [] }, .None => [] })
-        tables.push(match (models, raster) { (.Some(m), .Some(r)) => if table { read_table(file, page, mut layout, id, r, share, m)? } else { .None }, _ => .None })
+        tables.push(match raster { .Some(r) => if table { read_table(file, page, mut layout, id, r, share, models)? } else { .None }, .None => .None })
     }
     (tables, images)
 }

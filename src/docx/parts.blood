@@ -25,6 +25,8 @@ struct Part {
     name: str
     dom: docling.xml.Dom
     rels: Rels
+    /// Whether there is an `a:t` anywhere, the text of shapes.
+    shapes: bool
 }
 
 fn Rels.none() -> Rels { Rels { ids: docling.xml.Names.new(), items: [] } }
@@ -89,6 +91,7 @@ fn load_rels(mut z: docling.zip.Zip, part: str) -> Rels fails { docling.Error } 
     let target = names.id("Target")
     let mode = names.id("TargetMode")
     rels.items.push(Rel { kind: "", target: "", external: true })
+    let expanded: u64 = 0
     for i in 0u32..d.len() {
         if d.name(i) != rel { continue }
         let to = d.attr(i, target) ?? continue
@@ -96,6 +99,9 @@ fn load_rels(mut z: docling.zip.Zip, part: str) -> Rels fails { docling.Error } 
         let external = std.bytes.eq(d.attr(i, mode) ?? "", "External")
         // Upstream drops relationships to a place in the same part.
         if !external && to.len() > 0 && to[0] == '#' { continue }
+        // Each target gets the folder of the part.
+        expanded += part.len() + to.len()
+        if expanded > 33_554_432 { fail docling.Error.TooLarge { what: "relationships" } }
         let full = std.bytes.to_str(d.attr(i, kind) ?? "") ?? ""
         let text = std.bytes.to_str(to) ?? ""
         let item = Rel {

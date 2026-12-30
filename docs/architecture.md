@@ -91,6 +91,8 @@ All input counts as hostile:
   each cell is an object with a dozen fields. The command line tool writes JSON to its file piece by piece, so
   such an output does not have to fit into memory. The others are built in memory: a conversion that runs into the
   limit has used about twice as much memory as the limit, and a very large input adds its own size.
+- What repeats has a limit too: the data of a chart that many drawings of a Word file name, and rows of a patent that a table
+  of many columns fills up. Of a mail header the first 1,000 parameters count, and of a list in Word its first 100 levels.
 - A document over a limit gives `docling.Error.TooLarge`. Damaged files give `Malformed`.
 
 `tests/compat/hostile.py` damages upstream's test files and checks that every run ends in an output or an error.
@@ -117,7 +119,7 @@ file says so in its first lines.
 | `pdf_reader.py` | nothing: PDF files with too many pages or lines, conversions that run out of time, and the page image for the layout model |
 | `pdf/scans.py`, `pdf/tiffs.py` | the pixels and sizes of pages that are image files, and all kinds of TIFF |
 | `pdf/run.py` | converted PDF files and images against published results or the installed release, see [its README](../tests/compat/pdf/README.md) |
-| `pdf/processes.py`, `pdf/hostile.py` | nothing: helper processes after signals and crashes, and damaged PDF files and images |
+| `pdf/processes.py`, `pdf/hostile.py`, `pdf/growing.py` | nothing: helper processes after signals and crashes, damaged PDF files and images, and pages with ever more of one thing |
 | `crash.py` | batch recovery with a trap added to a temporary copy of the converter |
 | `hostile.py` | nothing: it looks for crashes |
 

@@ -282,6 +282,13 @@ test "a language has the model that Docling gives it" {
     }
 }
 
+test "a list of languages has one script" {
+    for (list, script) in [("", "ch"), (",", "ch"), ("de, en", "ch"), ("ar,,fa", "arabic"), ("en,ru", ""), ("ru,klingon", "")] {
+        assert (match try common_script(list) { .Ok(s) => s.name.clone(), .Err(_) => "" }) == script
+    }
+    assert are_languages("en, ru,el") && !are_languages("en,klingon") && !are_languages("korean")
+}
+
 test "an area ends at the edges of the page, and one beside the page is empty" {
     // A page of 100 points.
     let places: Vec<(f32, f32, Option<(u64, u64)>)> = [
@@ -299,10 +306,10 @@ test "an area ends at the edges of the page, and one beside the page is empty" {
 test "questions and answers about text survive the way to the other process" {
     let out = std.bytes.Bytes.new()
     let area = docling.pdf.Rect { l: 1.5, t: 2.0, r: 30.25, b: 40.0 }
-    put_areas(mut out, "ru", [area, area])
+    put_areas(mut out, Options { vision: true, rapidocr: false, languages: "ru, de" }, [area, area])
     let r = std.bytes.Reader.new(out)
-    let (language, areas) = take_areas(mut r) ?? fail broken("a question about text")
-    assert language == "ru" && areas.len() == 2 && areas[1].b == 40.0
+    let (options, areas) = take_areas(mut r) ?? fail broken("a question about text")
+    assert options.vision && !options.rapidocr && options.languages == "ru, de" && areas.len() == 2 && areas[1].b == 40.0
     let out = std.bytes.Bytes.new()
     put_cells(mut out, [docling.pdf.TextCell { rect: area, text: "Größe", confidence: 0.75, ocr: true, turn: 3 }])
     let cells = take_cells(out) ?? fail broken("an answer about text")

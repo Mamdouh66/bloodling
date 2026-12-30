@@ -26,6 +26,8 @@ priv fn repair(mut d: Dom) -> u32 {
             if marks { drop_marks(mut d, i.to_u32()) }
             continue
         }
+        // These two look at everything above them, and `annotate` refuses the document anyway.
+        if (n.tag == T_Q || n.tag == T_INLINE_FORMULA) && is_too_deep(d, i.to_u32()) { return body }
         match n.tag {
             T_BR => {
                 d.nodes[i].kind = K_TEXT
@@ -41,6 +43,15 @@ priv fn repair(mut d: Dom) -> u32 {
         }
     }
     body
+}
+
+priv fn is_too_deep(d: Dom, id: u32) -> bool {
+    let up = id
+    for _ in 0..=MAX_TREE {
+        up = d.nodes[up.to_u64()].parent
+        if up == NONE { return false }
+    }
+    true
 }
 
 priv fn is_attached(d: Dom, id: u32) -> bool {

@@ -58,7 +58,7 @@ pub fn convert_with(data: [u8], info: docling.Info, opts: Options) -> docling.do
         }
     }
 
-    let (shown_parts, calendars) = merge_calendar_parts(calendar_parts)
+    let (shown_parts, calendars) = merge_calendar_parts(calendar_parts, docling.odf.derive_sip_key(data))
     let body_paragraphs = get_body_paragraphs(parsed, shown_parts)?
 
     if subject.len() > 0 {
@@ -458,14 +458,12 @@ priv fn make_entry_key(entry: docling.calendar.Component) -> Option<std.bytes.By
     .Some(key)
 }
 
-priv fn is_new_entry(entry: docling.calendar.Component, mut seen: Vec<std.bytes.Bytes>) -> bool {
+priv fn is_new_entry(entry: docling.calendar.Component, mut seen: std.SecureMap<Vec<u8>, u32>) -> bool {
     match make_entry_key(entry) {
         .None => true,
         .Some(k) => {
-            for i in 0..seen.len() {
-                if seen[i].view_of() == k.view_of() { return false }
-            }
-            seen.push(k)
+            if seen.index_of_slice_opt(k) is .Some(_) { return false }
+            seen.insert(k.view_of().to_vec(), 0)
             true
         },
     }
@@ -473,7 +471,7 @@ priv fn is_new_entry(entry: docling.calendar.Component, mut seen: Vec<std.bytes.
 
 priv fn new_components(
     components: [docling.calendar.Component],
-    mut seen: Vec<std.bytes.Bytes>,
+    mut seen: std.SecureMap<Vec<u8>, u32>,
 ) -> Vec<docling.calendar.Component> {
     let kept: Vec<docling.calendar.Component> = []
     for i in 0..components.len() {
@@ -523,8 +521,9 @@ priv fn new_components(
 
 priv fn merge_calendar_parts(
     calendar_parts: [Vec<docling.calendar.Component>],
+    key: std.crypto.SipKey,
 ) -> (Vec<Vec<docling.calendar.Component>>, Vec<docling.calendar.Component>) {
-    let seen: Vec<std.bytes.Bytes> = []
+    let seen = std.SecureMap.with_key<Vec<u8>, u32>(key)
     let shown_parts: Vec<Vec<docling.calendar.Component>> = []
     let merged: Vec<docling.calendar.Component> = []
     for i in 0..calendar_parts.len() {

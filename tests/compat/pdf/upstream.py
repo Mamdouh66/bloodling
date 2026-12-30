@@ -47,8 +47,8 @@ def files():
     return paths
 
 
-def record(source, dest, page=None, final_only=False):
-    cmd = [sys.executable, "-I", HERE / "stages.py", source, dest]
+def record(source, dest, page=None, final_only=False, settings="default"):
+    cmd = [sys.executable, "-I", HERE / "stages.py", source, dest, "--settings", settings]
     if page:
         cmd.append(str(page))
     if final_only:

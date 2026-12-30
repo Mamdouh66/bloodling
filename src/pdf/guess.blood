@@ -1,29 +1,31 @@
-/// The simple mode, for when no models are installed: finds headings, paragraphs, lists, captions and pictures from the
-/// place and the font of the text alone. The text of tables and drawings comes out as paragraphs.
+/// The fast mode: finds headings, paragraphs, lists, tables, figures and their captions from the place and the font of the
+/// text and from drawn lines, without a model. First it looks for prose, the wide lines in the font of most text. Tables,
+/// figures and small print are what is left between it.
 namespace docling.pdf
 
-/// Text that stands in one row, without a wide gap in it.
-priv struct Strip {
-    /// Lines of the page in reading order.
-    cells: Vec<u32>
-    rect: Rect
+/// What the fast mode makes of a page.
+struct Guess {
+    layout: Layout
+    /// The tables, in the order of `layout.top`.
+    tables: Vec<Option<Filled>>
+}
+
+/// What most of the text of a document looks like.
+@derive(Copy)
+priv struct Body {
     size: f32
     bold: bool
-    italic: bool
-    /// Whether all of it has this size and weight.
-    uniform: bool
-    chars: u64
-    /// The baseline runs along the side with this position, more or less.
-    base: f32
+    face: u32
+    /// How long most of its lines are.
+    width: f32
 }
+
+/// A page while it is taken apart.
+priv struct Draw { strips: Vec<Strip>, layout: Layout }
 
 /// Where a line belongs that is not part of the content.
 @derive(Copy, Eq)
 priv enum Edge { None, Header, Footer }
-
-/// What most of the text of a document looks like.
-@derive(Copy)
-priv struct Body { size: f32, bold: bool }
 
 /// Pages with more lines are lists of numbers or damage. Their lines stay as they are.
 priv const MAX_LINES_JOINED: u64 = 20_000
@@ -31,30 +33,225 @@ priv const MAX_LINES_JOINED: u64 = 20_000
 /// The share of the page height at its top and bottom where page headers and footers are.
 priv const MARGIN: f32 = 0.16
 
-fn guess(pages: [Page]) -> Vec<Layout> {
-    let body = body_of(pages)
-    let edges = find_edges(pages)
-    let layouts: Vec<Layout> = []
-    for i in 0..pages.len() { layouts.push(guess_page(pages[i], body, edges[i])) }
-    layouts
+/// Pages whose text runs up or down are turned here.
+fn guess(mut pages: Vec<Page>) -> Vec<Guess> {
+    let turns: Vec<u8> = []
+    for i in 0..pages.len() {
+        turns.push(direction_of(pages[i].lines, { k => pages[i].styles[k].turn }))
+        if turns[i] > 0 { pages[i] = pages[i].upright(turns[i]) }
+        plain_hyphens(mut pages[i].lines)
+        plain_hyphens(mut pages[i].words)
+    }
+    let known: std.BTreeMap<str, u32> = std.BTreeMap.new()
+    let faces = pages.map { p => faces_of(p, mut known) }
+    let frames = pages.map { p => frames_of(p) }
+    let edges = find_edges(pages, frames)
+    let sheets: Vec<Draw> = []
+    for i in 0..pages.len() { sheets.push(draw_of(pages[i], faces[i], frames[i], edges[i])) }
+    let body = body_of(sheets)
+    let guesses: Vec<Guess> = []
+    // Most of what is small on the last pages belongs to the references.
+    let last: u64 = 0
+    for i in 0..pages.len() { if sheets[i].strips.any({ s => is_wide(body, s) }) { last = i } }
+    for i in 0..pages.len() { guesses.push(guess_page(pages[i], sheets[i], body, i < last)) }
+    for i in 0..pages.len() { guesses[i].layout.turns = turns[i] }
+    guesses
+}
+
+/// Some programs write each hyphen as U+2010 or U+2011, also those that only split a word at the end of a line.
+priv fn plain_hyphens(mut cells: Vec<TextCell>) {
+    for c in mut cells {
+        for hyphen in ["\u{2010}", "\u{2011}"] { if c.text.contains(hyphen) { c.text = c.text.replace(hyphen, "-") } }
+    }
+}
+
+/// A page with its text after this many quarter turns to the right.
+priv fn Page.upright(p: Page, turns: u8) -> Page {
+    let page = p.turned(turns)
+    page.lines = p.lines.map { c => TextCell { rect: c.rect.turned(turns, p.width, p.height), text: c.text.clone() } }
+    page.words = p.words.map { c => TextCell { rect: c.rect.turned(turns, p.width, p.height), text: c.text.clone() } }
+    page.styles = p.styles.map { s => Style { turn: (s.turn + 4 - turns) % 4, ..s } }
+    page
+}
+
+/// The numbers of the fonts of a page in the document. A file can have several parts of a font, as `ABCDEF+Name`.
+fn faces_of(p: Page, mut known: std.BTreeMap<str, u32>) -> Vec<u32> {
+    let faces: Vec<u32> = []
+    for f in p.fonts {
+        let name: [u8] = f.name
+        if name.len() > 7 && name[6] == '+' { name = name[7..] }
+        let key = std.text.from_utf8_lossy(name)
+        let face = known.get_cloned(key) ?? known.len().to_u32()
+        known.insert(key, face)
+        faces.push(face)
+    }
+    faces
+}
+
+/// The look of most characters.
+priv fn body_of(sheets: [Draw]) -> Body {
+    // Half points up to 100, regular and bold.
+    let sizes: std.BTreeMap<(u32, u64), u64> = std.BTreeMap.new()
+    for s in sheets { for t in s.strips { sizes.insert(look_of(t), (sizes.get_cloned(look_of(t)) ?? 0) + t.chars) } }
+    let best: (u32, u64) = (0, 24)
+    let most: u64 = 0
+    sizes.for_each { look, n => if n > most { most = n; best = look } }
+    let widths: Vec<(f32, u64)> = []
+    let all: u64 = 0
+    for s in sheets {
+        for t in s.strips {
+            if look_of(t) != best { continue }
+            widths.push((t.rect.width(), t.chars))
+            all += t.chars
+        }
+    }
+    widths.sort_by { a, b => compare(a.0, b.0) }
+    let width: f32 = 0.0
+    let passed: u64 = 0
+    for (w, n) in widths {
+        width = w
+        passed += n
+        if passed * 2 >= all { break }
+    }
+    Body { size: (best.1 / 2).to_f32() / 2.0, bold: best.1 % 2 == 1, face: best.0, width }
+}
+
+/// The font, and the size in half points with the weight in the last bit.
+priv fn look_of(s: Strip) -> (u32, u64) {
+    (s.face, std.num.min((std.f32.max(s.size, 0.0) * 2.0).round().to_u64(), 200) * 2 + (if s.bold { 1 } else { 0 }))
+}
+
+/// The strips of a page. What is no content is in the layout already.
+priv fn draw_of(p: Page, faces: [u32], frames: Frames, edges: [Edge]) -> Draw {
+    let layout = Layout { clusters: [], top: [] }
+    let content: Vec<u32> = []
+    for i in 0..p.lines.len() {
+        if docling.text.is_blank(p.lines[i].text) { continue }
+        if edges[i] is .None && p.styles[i].turn == 0 && p.lines.len() <= MAX_LINES_JOINED {
+            content.push(i.to_u32())
+            continue
+        }
+        // Text along the side of a page, like the stamp of a preprint server.
+        let r = p.lines[i].rect
+        let aside = p.styles[i].turn % 2 == 1 && (r.r < p.width * 0.12 || r.l > p.width * 0.88)
+        let label = if aside { docling.doc.Label.PageHeader } else { match edges[i] { .Header => docling.doc.Label.PageHeader, .Footer => docling.doc.Label.PageFooter, .None => docling.doc.Label.Text } }
+        layout.put(label, p.lines[i].rect, [i.to_u32()])
+    }
+    Draw { strips: strips_of(p, faces, frames, content), layout }
+}
+
+/// `notes` is whether small print can be a note only because no prose follows it.
+priv fn guess_page(p: Page, d: Draw, body: Body, notes: bool) -> Guess {
+    let strips = d.strips.view_of()
+    let layout = Layout { clusters: d.layout.clusters.clone(), top: d.layout.top.clone() }
+    let roles = Vec.filled(strips.len(), Role.Other)
+    let captions: Vec<(Caption, Rect)> = []
+    let all: Vec<u32> = []
+    for i in 0..strips.len() { all.push(i.to_u32()) }
+    let rules = rules_of(p)
+    for block in blocks_of(p, body, strips, rules.across, all) {
+        let kind = caption_of(p, body, strips[block[0].to_u64()])
+        if kind is .Some(k) { captions.push((k, box_of(strips, block))) }
+        let role = if kind.is_some() { Role.Caption } else if is_prose(body, strips, block) && !(block.len() < 4 && is_cell(rules.across, box_of(strips, block), body.size)) { Role.Prose } else { Role.Other }
+        for s in block { roles[s.to_u64()] = role }
+    }
+    let floats = ruled_tables(p, strips, roles, rules)
+    floats.retain { f => !in_figure(p, f.rect, strips, roles, captions) }
+    let drawn = figures(p, body, strips, roles, captions, floats)
+    for f in move drawn { floats.push(move f) }
+    // Text that runs up or down in a table is in its cells already.
+    layout.top.retain { id => !floats.any({ f => f.table.is_some() && centered(f.rect, layout.clusters[id.to_u64()].rect) }) }
+    let taken = Vec.filled(strips.len(), false)
+    for f in floats { for s in f.strips { taken[s.to_u64()] = true } }
+    all.retain { i => !taken[i.to_u64()] }
+    let blocks = blocks_of(p, body, strips, rules.across, all)
+    let anchors: Vec<Rect> = []
+    for f in floats { anchors.push(f.rect) }
+    for i in 0..blocks.len() {
+        let block = blocks[i].view_of()
+        let first = strips[block[0].to_u64()]
+        let label = if caption_of(p, body, first).is_some() { docling.doc.Label.Caption } else if is_head(p, body, strips, blocks, i) { docling.doc.Label.SectionHeader }
+            else if lead_of(p, first) is .None && !hangs(strips, block) { docling.doc.Label.Text } else { docling.doc.Label.ListItem }
+        let box = box_of(strips, block)
+        if label == .Caption { anchors.push(box) }
+        else if (label != .ListItem || text_of(p, first).starts_with("*")) && first.size < 0.95 * body.size && is_note(box, strips, roles, anchors, notes) {
+            label = .Footnote
+            anchors.push(box)
+        }
+        layout.put(label, box, lines_in(strips, block))
+    }
+    let tables: Vec<Option<Filled>> = []
+    for f in move floats {
+        let Float { rect, strips: inside, table } = move f
+        let id = layout.clusters.len()
+        if table is .None {
+            // The text of a figure stays inside it.
+            let children: Vec<u32> = []
+            for s in inside {
+                children.push(layout.clusters.len().to_u32())
+                layout.clusters.push(Cluster { label: .Text, rect: strips[s.to_u64()].rect, score: 1.0, cells: strips[s.to_u64()].cells.clone(), children: [], found: strips[s.to_u64()].rect })
+            }
+            layout.put(.Picture, rect, [])
+            layout.clusters[layout.clusters.len() - 1].children = children
+        } else {
+            while tables.len() < id { tables.push(.None) }
+            layout.put(.Table, rect, lines_in(strips, inside))
+            tables.push(move table)
+        }
+    }
+    by_source(layout.clusters, mut layout.top)
+    let sorted: Vec<Option<Filled>> = []
+    for id in layout.top { sorted.push(if id.to_u64() < tables.len() { std.mem.replace(mut tables[id.to_u64()], .None) } else { .None }) }
+    Guess { layout, tables: sorted }
+}
+
+/// Whether small print is a note: right below a table, a figure, a caption or another note, or with no prose below it in its
+/// column.
+priv fn is_note(box: Rect, strips: [Strip], roles: [Role], anchors: [Rect], alone: bool) -> bool {
+    if anchors.any({ a => a.same_column(box) && box.t > a.t && box.t - a.b < 14.0 }) { return true }
+    if !alone { return false }
+    let prose = false
+    for i in 0..strips.len() {
+        if !(roles[i] is .Prose) { continue }
+        prose = true
+        if strips[i].rect.t > box.t && strips[i].rect.same_column(box) { return false }
+    }
+    prose
+}
+
+/// Whether a block is wide and looks like most text.
+priv fn is_prose(body: Body, strips: [Strip], block: [u32]) -> bool {
+    let wide: u64 = 0
+    for id in block {
+        let s = strips[id.to_u64()]
+        if is_wide(body, s) { wide += 1 }
+    }
+    wide * 2 >= block.len()
+}
+
+/// Whether there is a drawn line close above and close below.
+priv fn is_cell(across: [Rect], box: Rect, em: f32) -> bool {
+    let over = across.any({ r => r.l < box.l + 1.0 && r.r > box.r - 1.0 && r.b < box.t + 0.5 * em && r.b > box.t - 1.5 * em })
+    over && across.any({ r => r.l < box.l + 1.0 && r.r > box.r - 1.0 && r.t > box.b - 0.5 * em && r.t < box.b + 1.5 * em })
+}
+
+/// Whether a strip can be a line of prose. Without any in the document, `body.width` is that of a column of words.
+priv fn is_wide(body: Body, s: Strip) -> bool { similar(s.size, body.size) && s.bold == body.bold && s.wordy && s.rect.width() > std.f32.max(0.7 * body.width, 10.0 * s.size) }
+
+priv fn box_of(strips: [Strip], block: [u32]) -> Rect {
+    let box = strips[block[0].to_u64()].rect
+    for s in block { box = box.union(strips[s.to_u64()].rect) }
+    box
+}
+
+/// The lines of the page in some strips.
+priv fn lines_in(strips: [Strip], ids: [u32]) -> Vec<u32> {
+    let lines: Vec<u32> = []
+    for s in ids { for c in strips[s.to_u64()].cells { lines.push(c) } }
+    lines
 }
 
 priv fn is_bold(p: Page, line: u64) -> bool { p.fonts[p.styles[line].font.to_u64()].bold }
-
-/// The size and weight of most characters.
-priv fn body_of(pages: [Page]) -> Body {
-    // Half points up to 100, regular and bold.
-    let counts: [u64; 402] = [0; 402]
-    for p in pages {
-        for i in 0..p.lines.len() {
-            let step = std.num.min((std.f32.max(p.styles[i].size, 0.0) * 2.0).round().to_u64(), 200)
-            counts[step * 2 + (if is_bold(p, i) { 1 } else { 0 })] += docling.text.count_chars(p.lines[i].text)
-        }
-    }
-    let best: u64 = 0
-    for i in 0..402 { if counts[i] > counts[best] { best = i } }
-    Body { size: (best / 2).to_f32() / 2.0, bold: best % 2 == 1 }
-}
 
 /// A text with `#` for every number, to compare page headers.
 priv fn pattern(s: [u8]) -> str {
@@ -76,35 +273,44 @@ priv fn is_page_number(s: str) -> bool {
 }
 
 /// Page headers and footers: page numbers, and lines that several pages have at the same end.
-priv fn find_edges(pages: [Page]) -> Vec<Vec<Edge>> {
-    let seen: std.BTreeMap<str, (u32, u32)> = std.BTreeMap.new()
+priv fn find_edges(pages: [Page], frames: [Frames]) -> Vec<Vec<Edge>> {
+    let seen: std.BTreeMap<str, (u32, u64)> = std.BTreeMap.new()
     for p in pages {
         for i in 0..p.lines.len() {
             if edge_of(p, i) is .None { continue }
-            let key = edge_key(p, i)
-            // The last page that has it and the number of pages.
-            let (last, n) = seen.get_cloned(key) ?? (0, 0)
-            if last != p.no { seen.insert(key, (p.no, n + 1)) }
+            for key in edge_keys(p, i) {
+                // The last page that has it and the number of pages.
+                let (last, n) = seen.get_cloned(key) ?? (0, 0)
+                if last != p.no { seen.insert(key.clone(), (p.no, n + 1)) }
+            }
         }
     }
     let all: Vec<Vec<Edge>> = []
-    for p in pages {
+    for n in 0..pages.len() {
+        let p = pages[n]
         let edges: Vec<Edge> = Vec.filled(p.lines.len(), Edge.None)
         for i in 0..p.lines.len() {
             let edge = edge_of(p, i)
-            if edge is .None { continue }
-            let (_, n) = seen.get_cloned(edge_key(p, i)) ?? (0, 0)
-            if n > 1 || is_page_number(p.lines[i].text) { edges[i] = edge }
+            if edge is .None || (frames[n].of[i] != docling.doc.NONE && reaches_in(p, edge, frames[n].boxes[frames[n].of[i].to_u64()])) { continue }
+            // Numbers at the end of a page can be those of a table.
+            let least: u64 = if count_letters(p.lines[i].text) >= 3 { 1 } else { std.num.max(1, pages.len() / 2) }
+            if edge_keys(p, i).any({ key => (seen.get_cloned(key) ?? (0, 0)).1 > least }) || is_page_number(p.lines[i].text) { edges[i] = edge }
         }
-        // The number of a heading at the top of a page is no page number.
+        // The number of a heading at the top of a page is no page number, nor is one below the head of a table.
         for i in 0..(if p.lines.len() > MAX_LINES_JOINED { 0 } else { p.lines.len() }) {
             if edges[i] is .None || !is_page_number(p.lines[i].text) { continue }
-            for k in 0..p.lines.len() { if edges[k] is .None && joins(p.lines[i], p.lines[k]) { edges[i] = .None; break } }
+            for k in 0..p.lines.len() { if edges[k] is .None && (joins(p.lines[i], p.lines[k]) || is_outside(edges[i], p.lines[i].rect, p.lines[k].rect)) { edges[i] = .None; break } }
         }
         all.push(edges)
     }
     all
 }
+
+/// Whether a table at the end of a page is no part of its header or footer.
+priv fn reaches_in(p: Page, edge: Edge, box: Rect) -> bool { if edge == .Header { box.b > p.height * MARGIN } else { box.t < p.height * (1.0 - MARGIN) } }
+
+/// Whether `b` is between `a` and the end of the page.
+priv fn is_outside(edge: Edge, a: Rect, b: Rect) -> bool { a.same_column(b) && if edge == .Header { b.b < a.t } else { b.t > a.b } }
 
 priv fn edge_of(p: Page, line: u64) -> Edge {
     let r = p.lines[line].rect
@@ -112,377 +318,14 @@ priv fn edge_of(p: Page, line: u64) -> Edge {
     if r.b < p.height * MARGIN { .Header } else if r.t > p.height * (1.0 - MARGIN) { .Footer } else { .None }
 }
 
-priv fn edge_key(p: Page, line: u64) -> str {
-    let end = if edge_of(p, line) is .Header { "t" } else { "b" }
-    "$end${pattern(p.lines[line].text)}"
-}
-
-priv fn guess_page(p: Page, body: Body, edges: [Edge]) -> Layout {
-    let layout = Layout { clusters: [], top: [] }
-    let content: Vec<u32> = []
-    for i in 0..p.lines.len() {
-        if edges[i] is .None && p.styles[i].turn == 0 && p.lines.len() <= MAX_LINES_JOINED {
-            content.push(i.to_u32())
-            continue
-        }
-        // Text along the side of a page, like the stamp of a preprint server.
-        let r = p.lines[i].rect
-        let aside = p.styles[i].turn % 2 == 1 && (r.r < p.width * 0.12 || r.l > p.width * 0.88)
-        let label = if aside { docling.doc.Label.PageHeader } else { match edges[i] { .Header => docling.doc.Label.PageHeader, .Footer => docling.doc.Label.PageFooter, .None => docling.doc.Label.Text } }
-        layout.put(label, p.lines[i].rect, [i.to_u32()])
-    }
-    let strips = strips_of(p, content)
-    for block in blocks_of(p, strips) {
-        let cells: Vec<u32> = []
-        let box = strips[block[0].to_u64()].rect
-        for s in block {
-            box = box.union(strips[s.to_u64()].rect)
-            for c in strips[s.to_u64()].cells { cells.push(c) }
-        }
-        layout.put(label_of(p, body, strips, block), box, cells)
-    }
-    add_pictures(p, mut layout)
-    by_source(layout.clusters, mut layout.top)
-    layout
+/// The text of a line with its place. A place near the border between two has both.
+priv fn edge_keys(p: Page, line: u64) -> [str; 2] {
+    let text = pattern(p.lines[line].text)
+    let place = std.f32.clamp(p.lines[line].rect.b / 4.0, 0.0, 1e6)
+    ["${place.to_u64()} $text", "${(place + 0.5).to_u64()}+$text"]
 }
 
 priv fn Layout.put(mut l: Layout, label: docling.doc.Label, rect: Rect, move cells: Vec<u32>) {
     l.top.push(l.clusters.len().to_u32())
     l.clusters.push(Cluster { label, rect, score: 1.0, cells, children: [], found: rect })
-}
-
-/// Whether a text can only be the start of a row: a bullet, or the number of a heading, an item or a caption.
-priv fn is_lead(s: [u8]) -> bool {
-    if s.len() == 0 || s.len() > 12 { return false }
-    if is_caption(s) { return true }
-    if is_bullet(docling.text.char_at(s, 0)) && docling.text.char_len(s, 0) == s.len() { return true }
-    let any = false
-    for i in 0..s.len() {
-        let c = s[i]
-        if std.text.is_ascii_digit(c) { any = true; continue }
-        // One letter, as in `B.2` and `(a)`.
-        if std.text.is_ascii_alpha(c) && (i == 0 || !std.text.is_ascii_alnum(s[i - 1])) && (i + 1 == s.len() || !std.text.is_ascii_alpha(s[i + 1])) { any = true; continue }
-        if c != '.' && c != '(' && c != ')' && c != '[' && c != ']' { return false }
-    }
-    any
-}
-
-/// Join lines that stand in one row close to each other. The strips come from top to bottom.
-priv fn strips_of(p: Page, lines: [u32]) -> Vec<Strip> {
-    let order = lines.to_vec()
-    order.sort_by { a, b => compare(p.lines[a.to_u64()].rect.t, p.lines[b.to_u64()].rect.t) }
-    let group: Vec<u64> = []
-    for i in 0..order.len() { group.push(i) }
-    for i in 0..order.len() {
-        // The others of its row are close in this order.
-        for k in i - std.num.min(i, 200)..i {
-            if joins(p.lines[order[i].to_u64()], p.lines[order[k].to_u64()]) {
-                let x = root(mut group, i)
-                let y = root(mut group, k)
-                if x < y { group[y] = x } else { group[x] = y }
-            }
-        }
-    }
-    let members: Vec<Vec<u32>> = []
-    for _ in order { members.push([]) }
-    for i in 0..order.len() { members[root(mut group, i)].push(order[i]) }
-    let strips: Vec<Strip> = []
-    for ids in members { if !ids.is_empty() { strips.push(strip_of(p, ids)) } }
-    strips.sort_by { a, b => compare(a.rect.t, b.rect.t) }
-    strips
-}
-
-/// Whether two lines are beside each other without the gap of two columns.
-priv fn joins(a: TextCell, b: TextCell) -> bool {
-    let low = std.f32.min(a.rect.height(), b.rect.height())
-    if std.f32.min(a.rect.b, b.rect.b) - std.f32.max(a.rect.t, b.rect.t) < low * 0.5 { return false }
-    let first = a.rect.l <= b.rect.l
-    let space = if first { b.rect.l - a.rect.r } else { a.rect.l - b.rect.r }
-    let high = std.f32.max(a.rect.height(), b.rect.height())
-    space <= high * 0.5 || (space <= high * 3.0 && is_lead(docling.text.strip(if first { a.text } else { b.text })))
-}
-
-priv fn strip_of(p: Page, ids: [u32]) -> Strip {
-    let cells = ids.to_vec()
-    cells.sort_by { a, b => compare(p.lines[a.to_u64()].rect.l, p.lines[b.to_u64()].rect.l) }
-    if runs_left(p, cells) { cells.reverse() }
-    // The longest text says how the strip looks.
-    let main: u64 = 0
-    let most: u64 = 0
-    let chars: u64 = 0
-    let rect = p.lines[cells[0].to_u64()].rect
-    for c in cells {
-        let n = docling.text.count_chars(p.lines[c.to_u64()].text)
-        chars += n
-        rect = rect.union(p.lines[c.to_u64()].rect)
-        if n > most { most = n; main = c.to_u64() }
-    }
-    let size = p.styles[main].size
-    let bold = is_bold(p, main)
-    let italic = p.fonts[p.styles[main].font.to_u64()].italic
-    let uniform = true
-    for c in cells {
-        let style = p.styles[c.to_u64()]
-        if !style.uniform || is_bold(p, c.to_u64()) != bold || !similar(style.size, size) { uniform = false }
-    }
-    Strip { cells, rect, size, bold, italic, uniform, chars, base: p.lines[main].rect.b }
-}
-
-/// Whether most of the text is Arabic or Hebrew.
-priv fn runs_left(p: Page, cells: [u32]) -> bool {
-    let left: u64 = 0
-    let right: u64 = 0
-    for c in cells {
-        let text: [u8] = p.lines[c.to_u64()].text
-        let i: u64 = 0
-        while i < text.len() {
-            match docling.unicode.direction(docling.text.char_at(text, i)) { 0 => { left += 1 }, 1 => { right += 1 }, _ => {} }
-            i += docling.text.char_len(text, i)
-        }
-    }
-    right > left
-}
-
-priv fn similar(a: f32, b: f32) -> bool { (a - b).abs() <= std.f32.max(a, b) * 0.12 }
-
-/// Join strips below each other to paragraphs.
-priv fn blocks_of(p: Page, strips: [Strip]) -> Vec<Vec<u32>> {
-    let below = Vec.filled(strips.len(), docling.doc.NONE)
-    let above = Vec.filled(strips.len(), docling.doc.NONE)
-    for i in 0..strips.len() {
-        let a = strips[i]
-        let found = docling.doc.NONE
-        for k in i + 1..std.num.min(strips.len(), i + 200) {
-            let b = strips[k]
-            if b.rect.t > a.rect.b + a.size * 2.0 { break }
-            if !b.rect.same_column(a.rect) || b.rect.t < a.rect.t + a.rect.height() * 0.5 { continue }
-            if found == docling.doc.NONE { found = k.to_u32(); continue }
-            // Two strips beside each other below one that spans both.
-            if b.rect.beside(strips[found.to_u64()].rect) && !b.rect.same_column(strips[found.to_u64()].rect) { found = docling.doc.NONE }
-            break
-        }
-        if found == docling.doc.NONE { continue }
-        let b = strips[found.to_u64()]
-        if !similar(a.size, b.size) || (a.bold != b.bold && a.uniform && b.uniform) { continue }
-        // A short line in italics is a heading. A long one can be a quotation in a paragraph.
-        if a.italic && !b.italic && a.uniform && a.rect.width() < b.rect.width() * 0.75 { continue }
-        if above[found.to_u64()] != docling.doc.NONE {
-            // The nearer one of two has it, and neither if they are beside each other.
-            let other = above[found.to_u64()]
-            below[other.to_u64()] = docling.doc.NONE
-            if strips[other.to_u64()].rect.beside(a.rect) { continue }
-        }
-        above[found.to_u64()] = i.to_u32()
-        below[i] = found
-    }
-    let pitch = usual_pitch(strips, below)
-    let blocks: Vec<Vec<u32>> = []
-    for i in 0..strips.len() {
-        if above[i] != docling.doc.NONE { continue }
-        let chain: Vec<u32> = [i.to_u32()]
-        let at = below[i]
-        while at != docling.doc.NONE {
-            chain.push(at)
-            at = below[at.to_u64()]
-        }
-        split(p, strips, chain, pitch, mut blocks)
-    }
-    blocks
-}
-
-/// The distance of the baselines in most paragraphs, as a multiple of the font size.
-priv fn usual_pitch(strips: [Strip], below: [u32]) -> f32 {
-    let ratios: Vec<f32> = []
-    for i in 0..strips.len() {
-        if below[i] == docling.doc.NONE || strips[i].size <= 0.0 { continue }
-        ratios.push((strips[below[i].to_u64()].base - strips[i].base) / strips[i].size)
-    }
-    if ratios.is_empty() { return 1.2 }
-    ratios.sort_by { a, b => compare(a, b) }
-    // Below the middle, because the distances between paragraphs are in it too.
-    ratios[ratios.len() * 2 / 5]
-}
-
-priv fn ends_sentence(s: [u8]) -> bool {
-    let t = docling.text.strip(s)
-    if t.len() == 0 { return false }
-    match char_before(t, t.len()) { '.' | '!' | '?' | ':' | 0x3002 | 0x061F => true, _ => false }
-}
-
-priv fn text_of(p: Page, s: Strip) -> str {
-    let out = std.bytes.Bytes.new()
-    for c in s.cells {
-        if out.len() > 0 { out.push_byte(' ') }
-        out.push_bytes(docling.text.strip(p.lines[c.to_u64()].text))
-    }
-    out.into_str_lossy()
-}
-
-priv fn last_text(p: Page, s: Strip) -> [u8] from { p } { docling.text.strip(p.lines[s.cells[s.cells.len() - 1].to_u64()].text) }
-
-@derive(Copy, Eq)
-priv enum Lead { None, Bullet, Number }
-
-/// Whether a strip starts with the marker of a list item.
-priv fn lead_of(p: Page, s: Strip) -> Lead {
-    let text: [u8] = text_of(p, s)
-    let (end, _, number) = list_marker(text) ?? return .None
-    if !number { return .Bullet }
-    // `A. Smith` is a name, `2020.1.1.` a date and `1.2` the number of a heading.
-    let dot = std.bytes.find_byte_opt(text[..end], '.') ?? end
-    if (std.text.is_ascii_alpha(text[0]) && text[1] == '.') || dot + 1 < end || end > 5 { .None } else { .Number }
-}
-
-/// Split a column of strips where a new paragraph starts.
-priv fn split(p: Page, strips: [Strip], chain: [u32], pitch: f32, mut blocks: Vec<Vec<u32>>) {
-    let left = strips[chain[0].to_u64()].rect.l
-    let right = strips[chain[0].to_u64()].rect.r
-    for id in chain {
-        left = std.f32.min(left, strips[id.to_u64()].rect.l)
-        right = std.f32.max(right, strips[id.to_u64()].rect.r)
-    }
-    let block: Vec<u32> = [chain[0]]
-    let item = !(lead_of(p, strips[chain[0].to_u64()]) is .None)
-    for k in 1..chain.len() {
-        let a = strips[chain[k - 1].to_u64()]
-        let b = strips[chain[k].to_u64()]
-        let em = std.f32.max(a.size, 1.0)
-        let ended = ends_sentence(last_text(p, a))
-        let lead = lead_of(p, b)
-        let new = lead is .Bullet || (lead is .Number && (ended || item))
-        // More space than between the lines of a paragraph.
-        let step = b.base - a.base
-        if step > pitch * em * 1.25 + 0.5 { new = true }
-        let next_left = if k + 1 < chain.len() { strips[chain[k + 1].to_u64()].rect.l } else { left }
-        // The first line of a paragraph starts further to the right.
-        if !item && ended && b.rect.l > a.rect.l + em * 0.8 && b.rect.l < a.rect.l + em * 5.0 && next_left < b.rect.l - em * 0.5 { new = true }
-        // An entry of a list whose other lines start further to the right.
-        if block.len() > 1 && b.rect.l < a.rect.l - em * 0.8 && ended { new = true }
-        // The first word would still have had room in the line before.
-        let first: [u8] = text_of(p, b)
-        let word = b.rect.width() * (std.bytes.find_byte_opt(first, ' ') ?? first.len()).to_f32() / std.num.max(b.chars, 1).to_f32()
-        if ended && a.rect.r + word + em < right { new = true }
-        if new {
-            blocks.push(block)
-            block = []
-            item = !(lead is .None)
-        }
-        block.push(chain[k])
-    }
-    blocks.push(block)
-}
-
-/// What a block is, from its start and its font.
-priv fn label_of(p: Page, body: Body, strips: [Strip], block: [u32]) -> docling.doc.Label {
-    let first = strips[block[0].to_u64()]
-    let chars: u64 = 0
-    let bold = true
-    let letters = false
-    for id in block {
-        let s = strips[id.to_u64()]
-        chars += s.chars
-        if !s.bold || !s.uniform { bold = false }
-        for c in s.cells { if end_words(p.lines[c.to_u64()].text).is_some() { letters = true } }
-    }
-    let start = text_of(p, first)
-    let last = last_text(p, strips[block[block.len() - 1].to_u64()])
-    let lead = lead_of(p, first)
-    if is_caption(start) && chars < 1000 { return .Caption }
-    let large = first.size >= body.size * 1.15
-    let strong = bold && !body.bold && first.size >= body.size * 0.95 && !ends_sentence(last)
-    if letters && !(lead is .Bullet) && ((large && chars <= 250 && block.len() <= 4) || (strong && chars <= 150 && block.len() <= 3)) && !in_row(strips, block) {
-        return .SectionHeader
-    }
-    let short = letters && chars <= 150 && block.len() <= 2 && !ends_sentence(last)
-    if short && (is_outline(start) || (first.uniform && !start.is_empty() && is_upper(docling.text.char_at(start, 0)) && opens(strips, block))) { return .SectionHeader }
-    if lead is .None { .Text } else { .ListItem }
-}
-
-/// Whether a line in italics stands right above a paragraph that is not in italics, like a heading.
-priv fn opens(strips: [Strip], block: [u32]) -> bool {
-    let a = strips[block[0].to_u64()]
-    if !a.italic || block.len() > 1 { return false }
-    for k in block[0].to_u64() + 1..std.num.min(strips.len(), block[0].to_u64() + 50) {
-        let b = strips[k]
-        if b.rect.t > a.rect.b + a.size * 1.5 { break }
-        if b.rect.t < a.rect.b - a.size * 0.5 || !b.rect.same_column(a.rect) { continue }
-        return !b.italic && similar(a.size, b.size) && b.rect.width() > a.rect.width() && (b.rect.l - a.rect.l).abs() < a.size * 2.5
-    }
-    false
-}
-
-/// Whether a text starts like `2.1 Methods`.
-priv fn is_outline(s: [u8]) -> bool {
-    let (end, text, _) = list_marker(s) ?? return false
-    let dot = std.bytes.find_byte_opt(s[..end], '.') ?? end
-    std.text.is_ascii_digit(s[0]) && end <= 8 && dot <= 2 && dot + 1 < end && is_upper(docling.text.char_at(s, text))
-}
-
-/// Whether there is more text of the same look close beside a block, as in the head of a table.
-priv fn in_row(strips: [Strip], block: [u32]) -> bool {
-    if block.len() > 1 { return false }
-    let at = block[0].to_u64()
-    let a = strips[at]
-    for k in at - std.num.min(at, 50)..std.num.min(strips.len(), at + 50) {
-        let b = strips[k]
-        if k == at || !a.rect.beside(b.rect) || a.bold != b.bold || !similar(a.size, b.size) { continue }
-        let space = std.f32.max(b.rect.l - a.rect.r, a.rect.l - b.rect.r)
-        if space < a.size * 8.0 && (b.rect.t - a.rect.t).abs() < a.size * 0.5 { return true }
-    }
-    false
-}
-
-/// Whether a text starts like `Figure 3:` or `Table 2.`.
-priv fn is_caption(s: [u8]) -> bool {
-    for name in ["Figure ", "Fig. ", "Table ", "FIGURE ", "FIG. ", "TABLE ", "Abbildung ", "Abb. ", "Tabelle ", "Tab. ", "Tableau ", "Figura ", "Tabla "] {
-        if !s.starts_with(name) { continue }
-        let i = name.len()
-        while i < s.len() && (std.text.is_ascii_alnum(s[i]) || ((s[i] == '.' || s[i] == '-') && i + 1 < s.len() && std.text.is_ascii_digit(s[i + 1]))) { i += 1 }
-        if i == name.len() { return false }
-        return i == s.len() || s[i] == ':' || s[i] == '.' || s[i] == '|'
-    }
-    false
-}
-
-/// The smallest side of a picture in points, and the text it can have over it. More text means that it is a background.
-priv const MIN_PICTURE: f32 = 24.0
-priv const MAX_PICTURE_TEXT: u64 = 300
-
-/// Add the bitmaps of a page as pictures. They take the text that is inside them.
-priv fn add_pictures(p: Page, mut layout: Layout) {
-    let boxes: Vec<Rect> = []
-    let whole = Rect { l: 0.0, t: 0.0, r: p.width, b: p.height }
-    for r in p.bitmaps {
-        let box = Rect { l: std.f32.max(r.l, 0.0), t: std.f32.max(r.t, 0.0), r: std.f32.min(r.r, p.width), b: std.f32.min(r.b, p.height) }
-        if box.r <= box.l || box.b <= box.t || whole.inside(box) > 0.9 { continue }
-        // Programs cut large pictures into pieces.
-        while true {
-            let k: u64 = 0
-            while k < boxes.len() && !boxes[k].touches(box) { k += 1 }
-            if k == boxes.len() { break }
-            box = box.union(boxes.swap_remove(k) ?? box)
-        }
-        if boxes.len() < 500 { boxes.push(box) }
-    }
-    let inside = Vec.filled(layout.clusters.len(), false)
-    let blocks = layout.clusters.len()
-    for box in boxes {
-        if box.width() < MIN_PICTURE || box.height() < MIN_PICTURE { continue }
-        let children: Vec<u32> = []
-        let chars: u64 = 0
-        for i in 0..blocks {
-            let c = layout.clusters[i]
-            if inside[i] || c.rect.inside(box) <= 0.8 { continue }
-            children.push(i.to_u32())
-            for id in c.cells { chars += docling.text.count_chars(p.lines[id.to_u64()].text) }
-        }
-        if chars > MAX_PICTURE_TEXT { continue }
-        for c in children { inside[c.to_u64()] = true }
-        layout.put(.Picture, box, [])
-        let _ = layout.top.try_pop()
-        let id = layout.clusters.len() - 1
-        adopt(mut layout.clusters, id.to_u32(), children)
-    }
-    layout.top = []
-    for i in 0..layout.clusters.len() { if i >= blocks || !inside[i] { layout.top.push(i.to_u32()) } }
 }

@@ -16,8 +16,8 @@ priv struct Outcome {
     printed: Vec<std.bytes.Bytes> = []
     /// What is missing in the outputs, or empty.
     warning: str = ""
-    /// Whether it was a PDF file, and no model has seen it.
-    simple: bool = false
+    /// Whether it was a PDF file and the fast mode read it only because there are no models.
+    fallback: bool = false
 }
 
 pub fn main() -> u8 {
@@ -156,8 +156,16 @@ priv fn run(a: Args, args: [str], given: [Job], renderer: str) -> u8 needs { Sys
         say("error: --document-timeout $s: use a number of seconds above 0")
         return 2
     }
-    if ocr_language(a).is_none() {
-        say("error: --ocr-lang ${a.ocr_lang ?? ""}: use one language, such as ru, ar or korean")
+    if a.force_ocr && !a.ocr {
+        say("error: --force-ocr and --no-ocr: use one of them")
+        return 2
+    }
+    if a.ocr_engine is .OcrMac && !uses_vision(a) {
+        say("error: --ocr-engine ocrmac: only macOS has it")
+        return 2
+    }
+    if !knows_languages(a, uses_vision(a)) {
+        say("error: --ocr-lang ${a.ocr_lang ?? ""}: use one language, such as ru, ar or ko")
         return 2
     }
     if !given.is_empty() { return worker(a, given, formats, renderer, tokenizer) }
@@ -197,22 +205,22 @@ priv fn run(a: Args, args: [str], given: [Job], renderer: str) -> u8 needs { Sys
         if code != 0 { return code }
     }
     let done: u64 = 0
-    let simple = false
+    let fallback = false
     for k in order {
         let path = jobs[k].path
         if outcomes[k].error.len() > 0 {
-            say("error: $path: ${outcomes[k].error}")
+            say("error: $path: ${for_folder(a, outcomes[k].error)}")
             failed += 1
             continue
         }
         done += 1
-        if !outcomes[k].warning.is_empty() { say("warning: $path: ${outcomes[k].warning}") }
-        simple = simple || outcomes[k].simple
+        if !outcomes[k].warning.is_empty() { say("warning: $path: ${for_folder(a, outcomes[k].warning)}") }
+        fallback = fallback || outcomes[k].fallback
         for out in outcomes[k].printed {
             match try std.sys.Stdio.write_out(out.view_of()) { .Ok(_) => {}, .Err(_) => return 1 }
         }
     }
-    if simple && !a.quiet { say(SIMPLE_MODE) }
+    if fallback && !a.quiet { say(for_folder(a, FALLBACK_NOTE)) }
     if !a.quiet && !to_stdout && !(done == 0 && failed == 1 && left.total == 0) {
         say(summary(done, failed, left))
     }

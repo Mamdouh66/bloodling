@@ -24,7 +24,7 @@ struct Num {
     id: i64
     /// The `w:num` element, or `NONE` if the file has no such list.
     node: u32
-    /// Levels 0 to 8, filled on first use.
+    /// Levels 0 to MAX_LEVEL, filled on first use.
     levels: Vec<Option<Level>>
     counters: Vec<Counter>
     headings: Vec<Counter>
@@ -35,11 +35,19 @@ struct Numbering {
     dom: docling.xml.Dom
     /// Sorted by id.
     nums: Vec<Num>
+    /// The ids of the `w:abstractNum` elements, and the first element with each.
+    ids: docling.xml.Names
+    abstracts: Vec<u32>
 }
 
 fn load_numbering(move dom: docling.xml.Dom, t: Tags) -> Numbering {
     let found: Vec<(i64, u32)> = []
+    let ids = docling.xml.Names.new()
+    let abstracts: Vec<u32> = [docling.xml.NONE]
     for i in 0u32..dom.len() {
+        if dom.name(i) == t.abstract_num && dom.attr(i, t.abstract_num_id) is .Some(id) {
+            if ids.id(id).to_u64() == abstracts.len() { abstracts.push(i) }
+        }
         if dom.name(i) != t.num { continue }
         let id = parse_int(dom.attr(i, t.num_id) ?? continue)
         if id != NO { found.push((id, i)) }
@@ -51,7 +59,7 @@ fn load_numbering(move dom: docling.xml.Dom, t: Tags) -> Numbering {
         if nums.len() > 0 && nums[nums.len() - 1].id == f.0 { continue }
         nums.push(new_num(f.0, f.1))
     }
-    Numbering { dom, nums }
+    Numbering { dom, nums, ids, abstracts }
 }
 
 priv fn new_num(id: i64, node: u32) -> Num {
@@ -75,7 +83,7 @@ fn Numbering.at(mut n: Numbering, id: i64) -> u64 {
 fn Numbering.level(mut n: Numbering, t: Tags, s: Styles, sd: docling.xml.Dom, id: i64, ilvl: i64) -> Level {
     let at = n.at(id)
     if n.nums[at].node == NONE { return Level {} }
-    if ilvl < 0 || ilvl > 8 { return n.find_level(t, s, sd, at, ilvl) }
+    if ilvl < 0 || ilvl > MAX_LEVEL { return n.find_level(t, s, sd, at, ilvl) }
     let k = ilvl.to_u64()
     if k < n.nums[at].levels.len() && n.nums[at].levels[k] is .Some(l) { return l }
     let l = n.find_level(t, s, sd, at, ilvl)
@@ -84,13 +92,14 @@ fn Numbering.level(mut n: Numbering, t: Tags, s: Styles, sd: docling.xml.Dom, id
     l
 }
 
-/// The child with this name whose attribute holds the number `value` in its usual spelling.
+/// The child with this name whose attribute holds the number `value` in its usual spelling. A list has nine levels, so
+/// only the first hundred count.
 priv fn child_with(d: docling.xml.Dom, node: u32, name: u32, attr: u32, value: i64) -> u32 {
     let text = std.bytes.Bytes.new()
     text.push_i64(value)
     let c = d.child(node, name)
-    while c != docling.xml.NONE {
-        if (d.attr(c, attr) ?? "") == text.view_of() { return c }
+    for _ in 0..100 {
+        if c == docling.xml.NONE || (d.attr(c, attr) ?? "") == text.view_of() { return c }
         c = d.next_named(c, name)
     }
     docling.xml.NONE
@@ -110,15 +119,14 @@ priv fn Numbering.find_level(n: Numbering, t: Tags, s: Styles, sd: docling.xml.D
     // An abstract list can point to a style, and the style to another list.
     for _ in 0..10 {
         let key = d.child_attr(node, t.abstract_num_id, t.val) ?? return Level {}
-        let a = d.find_from(1, d.len(), t.abstract_num)
-        while a != none && (d.attr(a, t.abstract_num_id) ?? "") != key { a = d.find_from(a + 1, d.len(), t.abstract_num) }
+        let a = n.abstracts[n.ids.find(key).to_u64()]
         if a == none { return Level {} }
         let l = child_with(d, a, t.lvl, t.ilvl, ilvl)
         if l != none { return read_level(d, t, l, start) }
         let link = d.child_attr(a, t.num_style_link, t.val) ?? return Level {}
         let at2 = s.find(link)
         if at2 == NONE { return Level {} }
-        let ppr = sd.child(style_node(sd, t, link), t.ppr)
+        let ppr = sd.child(s.items[at2.to_u64()].node, t.ppr)
         if ppr == none { return Level {} }
         let num_pr = sd.child(ppr, t.num_pr)
         if num_pr == none { return Level {} }
@@ -128,16 +136,6 @@ priv fn Numbering.find_level(n: Numbering, t: Tags, s: Styles, sd: docling.xml.D
         node = found
     }
     Level {}
-}
-
-/// The element of a style that is known to exist.
-priv fn style_node(d: docling.xml.Dom, t: Tags, id: [u8]) -> u32 {
-    let c = d.child(docling.xml.ROOT, t.style)
-    while c != docling.xml.NONE {
-        if (d.attr(c, t.style_id) ?? "") == id { return c }
-        c = d.next_named(c, t.style)
-    }
-    docling.xml.ROOT
 }
 
 /// The `w:num` element of a list, or `NONE`.

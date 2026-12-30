@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.1.0-beta.4
+
+- Scans and pages with columns are read in the right order more often. Docling's rules, which beta.3 followed, change the
+  column in the middle of the text if one box is a little too wide. See [docs/pdf.md](docs/pdf.md#reading-order).
+- On a Mac the system reads the text in scans and pictures, with less than half the memory, and it finds out the language.
+  `--ocr-engine rapidocr` takes what beta.3 had. On a Mac `bloodling models download` gets it only with `--ocr-lang ch`.
+- `--fast` reads PDF files without the models, over 100 pages a second on one core if it writes no pictures. It now
+  finds tables that have lines, and figures, and it tells which pages it cannot read. This was the simple mode of
+  beta.3, which had neither. See [docs/pdf.md](docs/pdf.md#the-fast-mode) for the files that need the full mode.
+- Headings in PDF files have levels, with and without models. In Docling nearly all of them have the same one.
+- A list goes on below a table or a picture. Before, as in Docling, the items after it came before it.
+- `--force-ocr` together with `--no-ocr` is an error. The second one won before, and scans came out empty.
+- Names of parts of a figure, such as `a. Picture of a table:`, are no longer headings.
+- Small files made to use up time or memory no longer do so: long wrapped list items in AsciiDoc, claims of old patents, lists
+  of references in DoclingDocument JSON, lists, charts and shapes in Word files, calendars and headers of mails, nested
+  quotes and wide tables in web pages, and page styles of OpenDocument files.
+
 ## 0.1.0-beta.3
 
 - Reads PDF files, scans and images: PNG, JPEG, TIFF with several pages, WebP, BMP and GIF. They go through the same

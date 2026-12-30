@@ -112,7 +112,7 @@ priv const OWN_WRITINGS: str = "zh:hans ja:jpan ko:kore el:grek ta:taml te:telu 
 priv const SAME: str = "in:id mo:ro aar:aa abk:ab adp:dz afr:af aka:ak alb:sq amh:am ara:ar arg:an arm:hy asm:as ava:av ave:ae aym:ay aze:az bak:ba bam:bm baq:eu bel:be ben:bn bih:bh bis:bi bod:bo bos:bs bre:br bul:bg bur:my cat:ca ces:cs cha:ch che:ce chi:zh chu:cu chv:cv cnr:sh cor:kw cos:co cre:cr cym:cy cze:cs dan:da deu:de div:dv drh:mn drw:fa dut:nl dzo:dz ell:el eng:en epo:eo est:et eus:eu ewe:ee fao:fo fas:fa fij:fj fin:fi fra:fr fre:fr fry:fy ful:ff geo:ka ger:de ggn:gvr ggo:esg gla:gd gle:ga glg:gl glv:gv gre:el grn:gn guj:gu hat:ht hau:ha hbs:sh heb:he her:hz hin:hi hmo:ho hrv:hr hun:hu hye:hy ibo:ig ice:is ido:io iii:ii iku:iu ile:ie ina:ia ind:id ipk:ik isl:is ita:it jav:jv jpn:ja kal:kl kan:kn kas:ks kat:ka kau:kr kaz:kk khm:km kik:ki kin:rw kir:ky kom:kv kon:kg kor:ko kua:kj kur:ku kxl:kru kzh:dgl lao:lo lat:la lav:lv lim:li lin:ln lit:lt ltz:lb lub:lu lug:lg mac:mk mah:mh mal:ml mao:mi mar:mr may:ms mkd:mk mlg:mg mlt:mt mol:ro mon:mn mri:mi msa:ms mya:my nau:na nav:nv nbl:nr nde:nd ndo:ng nep:ne nld:nl nno:nn nob:nb nor:no nya:ny oci:oc oji:oj ori:or orm:om oss:os pan:pa per:fa pli:pi pol:pl por:pt ppa:bfy prs:fa pus:ps que:qu roh:rm ron:ro rum:ro run:rn rus:ru sag:sg san:sa scc:sr scr:hr sin:si slk:sk slo:sk slv:sl sme:se smo:sm sna:sn snd:sd som:so sot:st spa:es sqi:sq srd:sc srp:sr ssw:ss sun:su swa:sw swc:sw swe:sv tah:ty tam:ta tat:tt tel:te tgk:tg tgl:fil tha:th tib:bo tir:ti tl:fil tnf:fa ton:to tsf:taj tsn:tn tso:ts tuk:tk tur:tr twi:tw uig:ug ukr:uk urd:ur uzb:uz ven:ve vie:vi vol:vo wel:cy wln:wa wol:wo xho:xh yid:yi yor:yo zha:za zho:zh zul:zu"
 
 /// Countries that write a language in another way than most do.
-priv const COUNTRIES: str = "az-iq:arab az-ir:arab az-ru:cyrl az-su:cyrl ha-cm:arab ha-sd:arab kk-af:arab kk-cn:arab kk-ir:arab kk-mn:arab ku-lb:arab ky-cn:arab ky-tr:latn mn-cn:mong ms-cc:arab pa-pk:arab sr-me:latn sr-ro:latn sr-ru:latn sr-su:latn sr-tr:latn tg-pk:arab ug-kz:cyrl ug-mn:cyrl uz-af:arab uz-cn:cyrl"
+priv const COUNTRIES: str = "az-iq:arab az-ir:arab az-ru:cyrl az-su:cyrl ha-cm:arab ha-sd:arab kk-af:arab kk-cn:arab kk-ir:arab kk-mn:arab ku-lb:arab ky-cn:arab ky-tr:latn mn-cn:mong ms-cc:arab pa-pk:arab sr-me:latn sr-ro:latn sr-ru:latn sr-su:latn sr-tr:latn tg-pk:arab ug-kz:cyrl ug-mn:cyrl uz-af:arab uz-cn:cyrl zh-hk:hant zh-mo:hant zh-tw:hant"
 
 /// Codes with three letters of languages in writings that no model knows. All other registered ones have Latin letters.
 priv const UNREADABLE: str = "aho akk arc ase bax bcq bfq bgx bji blt bpy bsq bst byn ccp chr cjm cld cmg cmn cop crj crk crl crm csw ctd cwd dmf drs egy eky esg ett gan gez gmv gno gof gon got grc grt hak hdy hlu hmd hnj hsn ike kdt khb kht kjg kqy ktb kxc kxm lab lad lcp lep lis lmn lwl lzh mdx mni mnw mro mww mym myz nan nnp nod non nqo nsk nst ory osa otk oui pal peo phn pka pnt pra rhg rif rkt ryu sat saz sga sgw shi shn smp sog sou srb syl syr tcy tdd tig tsd tsj tts txg txo udi uga unr unx vai wal wbq wsg wuu xco xcr xlc xld xmf xmn xmr xna xpr xsa ydd yue zgh zhx zkt"
@@ -209,6 +209,28 @@ fn script_for(language: str) -> Script fails { docling.Error } {
     named(script) ?? fail .Unsupported { what: "text recognition for the language $language" }
 }
 
+/// The names in a list with commas.
+fn names_in(list: str) -> Vec<str> {
+    let names: Vec<str> = []
+    for s in list.split(",") { if !docling.text.is_blank(s) { names.push(std.text.trim(s).clone()) } }
+    names
+}
+
+/// The script for a list of languages. Docling takes the first one. Here one script must have a model for all of them. That is not always the one of their letters: `bg` and `ru` have two, and `en` and `zh` one.
+fn common_script(list: str) -> Script fails { docling.Error } {
+    let names = names_in(list)
+    if names.is_empty() { return SCRIPTS[0].clone() }
+    let script = script_for(names[0])?
+    for n in names { if script_for(n)?.name != script.name { fail .Unsupported { what: "text recognition for $list at once, because $n needs another model than ${names[0]}" } } }
+    script
+}
+
+/// Whether every name in a list is a code for a language.
+fn are_languages(list: str) -> bool {
+    for n in names_in(list) { if language_of(n).code.is_empty() { return false } }
+    true
+}
+
 fn Script.line_model(s: Script) -> OcrModel { LINE_MODELS[s.lines].clone() }
 
 fn OcrModel.file(m: OcrModel, what: str, option: str) -> File {
@@ -223,10 +245,10 @@ fn OcrModel.file(m: OcrModel, what: str, option: str) -> File {
 
 /// The files that find lines, turn them and read them.
 fn Script.files(s: Script) -> [File; 3] {
-    let option = if s.lines == 0 { "" } else { " --ocr-lang ${s.name}" }
+    let option = " --ocr-lang ${s.name}"
     [
         s.line_model().file("the model for lines of text", option),
-        DIRECTION.file("the model for the direction of text", ""),
+        DIRECTION.file("the model for the direction of text", option),
         s.model.file(if s.lines == 0 { "the model that reads text" } else { "the model that reads ${s.name} text" }, option),
     ]
 }

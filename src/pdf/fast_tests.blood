@@ -1,0 +1,258 @@
+/// The fast mode on pages made by hand. Expected values are what a reader sees on such a page.
+namespace docling.pdf
+
+/// Lines of prose that fill a column of 230 points.
+priv fn prose(l: f32, t: f32, count: u64) -> Vec<TextCell> {
+    let lines: Vec<TextCell> = []
+    for i in 0..count {
+        let y = t + i.to_f32() * 12.0
+        lines.push(line(if i + 1 == count { "and here the text of it ends with a point." } else { "some more words that go on to the next line" }, l, y, l + 230.0, y + 10.0))
+    }
+    lines
+}
+
+priv fn all_of(move parts: Vec<Vec<TextCell>>) -> Vec<TextCell> {
+    let lines: Vec<TextCell> = []
+    for p in move parts { for c in move p { lines.push(move c) } }
+    lines
+}
+
+priv fn rule(l: f32, r: f32, t: f32) -> Rect { Rect { l, t, r, b: t } }
+
+/// Cells of a row, each 50 points wide.
+priv fn row(t: f32, cells: [(f32, str)]) -> Vec<TextCell> {
+    let lines: Vec<TextCell> = []
+    for (l, text) in cells { lines.push(line(text, l, t, l + 50.0, t + 10.0)) }
+    lines
+}
+
+priv fn page_with(no: u32, move lines: Vec<TextCell>, rules: [Rect]) -> Page {
+    let page = page_of(lines)
+    page.no = no
+    page.words = page.lines.map { c => TextCell { rect: c.rect, text: c.text.clone() } }
+    page.rules = rules.to_vec()
+    page
+}
+
+/// The Markdown of pages in the fast mode.
+priv fn fast(move pages: Vec<Page>) -> str fails { docling.Error } {
+    let draft = Draft.new()
+    let i: u64 = 0
+    for g in move guess(mut pages) {
+        let Guess { layout, tables } = move g
+        let images: Vec<Vec<u8>> = []
+        for _ in layout.top { images.push([]) }
+        draft.add_page(pages[i], layout, move tables, images)
+        i += 1
+    }
+    draft.merge()
+    draft.set_levels()
+    let doc = draft.build(docling.Info { filename: "a.pdf", dir: "" }, "application/pdf")
+    docling.markdown.write(doc, docling.markdown.Options {})?.into_str_lossy()
+}
+
+test "a table between lines has rows and columns, and the note below it is none of them" {
+    let lines = all_of([
+        [line("Table 1: Sizes", 50.0, 100.0, 130.0, 110.0)]
+        row(120.0, [(50.0, "Name"), (130.0, "Width"), (210.0, "Height")])
+        row(140.0, [(50.0, "One"), (130.0, "10"), (210.0, "20")])
+        row(152.0, [(50.0, "Two"), (130.0, "30"), (210.0, "40")])
+        [line("Smaller print below the table.", 50.0, 170.0, 180.0, 178.0)]
+        prose(50.0, 200.0, 6)
+    ])
+    let rules = [rule(50.0, 280.0, 117.0), rule(50.0, 280.0, 134.0), rule(50.0, 280.0, 166.0)]
+    let pages: Vec<Page> = [page_with(1, lines, rules)]
+    let md = fast(pages)?
+    assert md.starts_with("Table 1: Sizes\n\n| Name   |   Width |   Height |")
+    assert md.contains("| One    |      10 |       20 |\n| Two    |      30 |       40 |\n\nSmaller print below the table.\n\nsome more words")
+}
+
+test "prose between lines is no table" {
+    let lines = all_of([prose(50.0, 100.0, 4), prose(320.0, 100.0, 4)])
+    let pages: Vec<Page> = [page_with(1, lines, [rule(50.0, 550.0, 95.0), rule(50.0, 550.0, 152.0)])]
+    let g = guess(mut pages)
+    assert g[0].tables.all({ t => t.is_none() })
+}
+
+test "a cell can span columns, and a second line of text stays in its row" {
+    let words = all_of([
+        [line("Both", 130.0, 100.0, 260.0, 110.0)]
+        row(114.0, [(50.0, "Name"), (130.0, "Width"), (210.0, "Height")])
+        row(134.0, [(50.0, "One"), (130.0, "10"), (210.0, "20")])
+        [line("goes on", 50.0, 145.0, 90.0, 155.0)]
+        row(165.0, [(50.0, "Two"), (130.0, "30"), (210.0, "40")])
+        row(185.0, [(50.0, "Three"), (130.0, "50"), (210.0, "60")])
+    ])
+    let page = page_with(1, words, [rule(50.0, 260.0, 97.0), rule(130.0, 260.0, 112.0), rule(50.0, 260.0, 129.0), rule(50.0, 260.0, 200.0)])
+    let grid = grid_of(page.words, rules_of(page), Rect { l: 50.0, t: 97.0, r: 260.0, b: 200.0 }) ?? Grid { rows: 0, cols: 0, cells: [] }
+    assert grid.cols == 3 && grid.rows == 5
+    let both = grid.cells[grid.words[0].to_u64()]
+    assert both.row == 0 && both.col == 1 && both.col_span == 2 && both.column_header
+    // `One` and `goes on`.
+    assert grid.words[4] == grid.words[7]
+}
+
+test "headings get their level from their numbers, or from their look" {
+    let numbered = page_with(1, all_of([[line("1 First", 50.0, 100.0, 120.0, 116.0)], prose(50.0, 130.0, 3), [line("1.1 Second", 50.0, 180.0, 130.0, 196.0)], prose(50.0, 210.0, 3)]), [])
+    let pages: Vec<Page> = [move numbered]
+    assert headings(fast(pages)?) == "## 1 First|### 1.1 Second"
+    let lines = all_of([prose(50.0, 130.0, 3), prose(50.0, 210.0, 3), prose(50.0, 290.0, 3), prose(50.0, 370.0, 3)])
+    for (text, t, size) in [("Alpha", 100.0f32, 20.0f32), ("Beta", 180.0, 16.0), ("Gamma", 260.0, 20.0), ("Delta", 340.0, 16.0)] { lines.push(line(text, 50.0, t, 120.0, t + size)) }
+    let pages: Vec<Page> = [page_with(1, lines, [])]
+    assert headings(fast(pages)?) == "## Alpha|### Beta|## Gamma|### Delta"
+}
+
+priv fn headings(md: str) -> str {
+    let out: Vec<str> = []
+    for l in md.split("\n") { if l.starts_with("#") { out.push(l.clone()) } }
+    std.text.join(out, "|")
+}
+
+test "a heading is apart from a paragraph that starts in two looks" {
+    let page = page_with(1, all_of([[line("Results", 50.0, 118.0, 100.0, 128.0)], prose(50.0, 130.0, 3)]), [])
+    page.styles[0].font = 1
+    page.styles[1].uniform = false
+    let pages: Vec<Page> = [move page]
+    assert headings(fast(pages)?) == "## Results"
+}
+
+test "text that pages repeat at their ends is left out, and numbers in a table are not" {
+    let pages: Vec<Page> = []
+    for no in 1u32..4 {
+        pages.push(page_with(no, all_of([[line("Journal of Things ($no)", 50.0, 30.0, 180.0, 40.0), line("$no", 300.0, 780.0, 306.0, 790.0)], prose(50.0, 200.0, 3)]), []))
+    }
+    let md = fast(pages)?
+    assert !md.contains("Journal") && md.contains("some more words") && !md.contains("3")
+    let table = page_with(1, all_of([row(40.0, [(50.0, "Name"), (130.0, "Age")]), row(60.0, [(50.0, "Ada"), (130.0, "34")])]), [rule(50.0, 180.0, 36.0), rule(50.0, 180.0, 74.0)])
+    let pages: Vec<Page> = [move table]
+    assert fast(pages)?.contains("| Ada    |    34 |")
+}
+
+test "a figure is what lies between its caption and prose, with its text" {
+    let page = page_with(1, all_of([prose(50.0, 100.0, 4), [line("axis", 60.0, 200.0, 90.0, 208.0), line("Figure 2. A curve", 50.0, 260.0, 140.0, 270.0)], prose(50.0, 300.0, 4)]), [])
+    page.shapes = [Rect { l: 60.0, t: 160.0, r: 250.0, b: 250.0 }]
+    let pages: Vec<Page> = [move page]
+    let md = fast(pages)?
+    assert md.contains("Figure 2. A curve\n\n<!-- image -->") && !md.contains("axis")
+}
+
+test "a sentence that starts like a caption is none" {
+    for (text, right) in [("Table 2", true), ("Table 2: Sizes", true), ("Fig. S1. A map", true), ("Table 2 shows that", false), ("Tables are nice", false), ("Figure it out.", false)] { assert is_caption(text) == right }
+}
+
+test "entries with a hanging indent are items of a list" {
+    let lines = prose(50.0, 100.0, 4)
+    for i in 0..2 {
+        let t = 170.0 + i.to_f32() * 24.0
+        lines.push(line("Name, A. and Other, B. A paper with a long title that", 50.0, t, 280.0, t + 10.0))
+        lines.push(line("goes on in the next line.", 62.0, t + 12.0, 200.0, t + 22.0))
+    }
+    let pages: Vec<Page> = [page_with(1, lines, [])]
+    let md = fast(pages)?
+    assert md.contains("- Name, A. and Other, B. A paper with a long title that goes on in the next line.\n- Name")
+}
+
+test "a page that lies on its side is read upright" {
+    let upright = page_with(1, prose(50.0, 100.0, 3), [])
+    let page = page_with(1, [], [])
+    page.width = upright.height
+    page.height = upright.width
+    for c in upright.lines { page.lines.push(TextCell { rect: c.rect.turned(3, upright.width, upright.height), text: c.text.clone() }) }
+    page.styles = upright.styles.map { s => Style { font: s.font, size: s.size, uniform: true, hidden: false, turn: 1 } }
+    let pages: Vec<Page> = [move page]
+    assert fast(pages)?.starts_with("some more words that go on to the next line some more words")
+}
+
+test "text below two short lines beside each other is not lost" {
+    let lines = all_of([[line("ware.", 62.0, 100.0, 90.0, 110.0), line("https://example.com/a", 150.0, 100.0, 280.0, 110.0)], prose(50.0, 112.0, 4)])
+    let pages: Vec<Page> = [page_with(1, lines, [])]
+    let md = fast(pages)?
+    assert md.contains("ware.") && md.contains("example.com") && md.contains("and here the text of it ends with a point.")
+}
+
+/// The texts of the cells, row by row, with `<` for a cell that goes on to the left and `^` for one that goes on above.
+priv fn cells(page: Page, box: Rect) -> str {
+    let grid = grid_of(page.words, rules_of(page), box) ?? return ""
+    let rows: Vec<str> = []
+    for r in 0..grid.rows {
+        let row: Vec<str> = []
+        for k in 0..grid.cols {
+            let at = grid.cells.find_index({ c => c.row <= r && r < c.row + c.row_span && c.col <= k && k < c.col + c.col_span }) ?? 0
+            if grid.cells[at].row < r { row.push("^"); continue }
+            if grid.cells[at].col < k { row.push("<"); continue }
+            let texts: Vec<str> = []
+            for w in 0..page.words.len() { if grid.words[w] == at.to_u32() { texts.push(page.words[w].text.clone()) } }
+            row.push(std.text.join(texts, " "))
+        }
+        rows.push(std.text.join(row, "|"))
+    }
+    std.text.join(rows, "/")
+}
+
+test "a line whose words had no room above belongs to the same row" {
+    let words = all_of([
+        row(100.0, [(50.0, "Name"), (130.0, "Use")])
+        [line("Large", 50.0, 120.0, 72.0, 130.0), line("simulations", 75.0, 120.0, 100.0, 130.0), line("Fluids", 130.0, 120.0, 155.0, 130.0), line("and", 158.0, 120.0, 178.0, 130.0)]
+        [line("of", 50.0, 132.0, 60.0, 142.0), line("gases", 130.0, 132.0, 155.0, 142.0)]
+        [line("Small", 50.0, 144.0, 72.0, 154.0), line("ones", 130.0, 144.0, 150.0, 154.0)]
+        [line("Others", 50.0, 156.0, 75.0, 166.0), line("none", 130.0, 156.0, 150.0, 166.0)]
+    ])
+    let page = page_with(1, words, [rule(50.0, 180.0, 97.0), rule(50.0, 180.0, 115.0), rule(50.0, 180.0, 170.0)])
+    assert cells(page, Rect { l: 50.0, t: 97.0, r: 180.0, b: 170.0 }) == "Name|Use/Large simulations of|Fluids and gases/Small|ones/Others|none"
+}
+
+test "without a line between them cells are one, and a title goes over its rows" {
+    let words = all_of([
+        row(100.0, [(50.0, "Group"), (130.0, "Part"), (210.0, "Size")])
+        row(120.0, [(50.0, "Both"), (130.0, "One"), (210.0, "10")])
+        row(140.0, [(50.0, "parts"), (130.0, "Two"), (210.0, "20")])
+        row(160.0, [(50.0, "Title")])
+        row(180.0, [(50.0, "Last"), (130.0, "Three"), (210.0, "30")])
+    ])
+    let page = page_with(1, words, [rule(50.0, 260.0, 97.0), rule(50.0, 260.0, 115.0), rule(130.0, 260.0, 135.0), rule(50.0, 260.0, 155.0), rule(50.0, 260.0, 175.0), rule(50.0, 260.0, 195.0)])
+    assert cells(page, Rect { l: 50.0, t: 97.0, r: 260.0, b: 195.0 }) == "Group|Part|Size/Both parts|One|10/^|Two|20/Title|<|</Last|Three|30"
+}
+
+test "a chart with lines above the caption of a figure is no table" {
+    let page = page_with(1, all_of([row(110.0, [(60.0, "0"), (130.0, "20")]), row(130.0, [(60.0, "Hz"), (130.0, "dB")]), [line("Fig 2. A chart", 50.0, 160.0, 140.0, 170.0)], prose(50.0, 200.0, 4)]), [rule(50.0, 200.0, 100.0), rule(50.0, 200.0, 124.0), rule(50.0, 200.0, 150.0)])
+    let pages: Vec<Page> = [move page]
+    let g = guess(mut pages)
+    assert g[0].tables.all({ t => t.is_none() })
+}
+
+test "a letter with a point starts an item, but not an initial, a reference or a rest of brackets" {
+    for (text, lead) in [("a. first", Lead.Number), ("A. Smith and others", Lead.None), ("[12] found that", Lead.None), ("[12] Smith, A.", Lead.Number), ("0) is there", Lead.None), ("+ 3 more", Lead.None), ("• item", Lead.Bullet)] {
+        let page = page_of([line(text, 50.0, 100.0, 200.0, 110.0)])
+        assert lead_of(page, strip_of(page, [0, 1], [0])) == lead
+    }
+}
+
+/// A page with nothing but these words.
+priv fn words_page(text: str) -> Page {
+    let page = page_of([])
+    for w in text.split(" ") { page.words.push(line(w, 50.0, 100.0, 90.0, 110.0)) }
+    page
+}
+
+test "a page is not readable if it is a picture, or if its font does not say what the letters are" {
+    let page = words_page("Scan 12")
+    assert !is_unread(page)
+    // Scanners can cut a page into strips.
+    let halves = [Rect { l: 0.0, t: 0.0, r: 600.0, b: 300.0 }, Rect { l: 0.0, t: 300.0, r: 600.0, b: 600.0 }]
+    page.bitmaps = [halves[0]]
+    assert !is_unread(page)
+    page.bitmaps = [halves[0], halves[1]]
+    assert is_unread(page)
+    // A bill in the middle of a sheet, and a logo.
+    let empty = words_page("")
+    empty.bitmaps = [Rect { l: 150.0, t: 150.0, r: 450.0, b: 450.0 }]
+    assert is_unread(empty)
+    empty.bitmaps = [Rect { l: 10.0, t: 10.0, r: 60.0, b: 40.0 }]
+    assert !is_unread(empty)
+    // With the text of a scan that was read before.
+    let read = words_page("Text that OCR put behind the picture")
+    read.bitmaps = [halves[0], halves[1]]
+    assert !is_unread(read)
+    let dots = "\u{FFFD}\u{FFFD}\u{FFFD}\u{FFFD}\u{FFFD}\u{FFFD}\u{FFFD}\u{FFFD}"
+    for (text, broken) in [("\u{FFFD}\u{FFFD} \u{E001}\u{E002} 7", true), ("a \u{F0B7} b", false), ("1973 $dots 5.6 4.1", false), ("", false)] { assert is_unread(words_page(text)) == broken }
+}

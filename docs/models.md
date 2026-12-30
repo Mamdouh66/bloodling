@@ -16,8 +16,8 @@ The other formats need none of this, and Bloodling opens nothing of it before a 
 | Heron layout model | finds the regions of a page: text, headings, tables, pictures and so on | [docling-project/docling-layout-heron-onnx](https://huggingface.co/docling-project/docling-layout-heron-onnx), commit `40bde04` | 171 MB | [Apache 2.0](https://www.apache.org/licenses/LICENSE-2.0) |
 | TableFormer, accurate | finds the rows, columns and cells of a table | [docling-project/docling-models](https://huggingface.co/docling-project/docling-models/tree/v2.3.0), version 2.3.0 | 213 MB | [CDLA Permissive 2.0](https://cdla.dev/permissive-2-0/) |
 | TableFormer, fast: only with `--fast-tables` | the same, with less work | the same | 145 MB | the same |
-| PP-OCRv6 small, two models | finds lines of text in pictures and reads them | [RapidAI/RapidOCR](https://www.modelscope.cn/models/RapidAI/RapidOCR) 3.10.0, made from [PaddleOCR](https://github.com/PaddlePaddle/PaddleOCR)'s models | 10 MB and 21 MB | [Apache 2.0](https://github.com/RapidAI/RapidOCR/blob/main/MODEL_LICENSES.md) |
-| PP-OCR mobile 2.0 classifier | finds lines that are upside down | the same | 1 MB | the same |
+| PP-OCRv6 small, two models | finds lines of text in pictures and reads them. On a Mac only with `--ocr-lang ch` or another language that it reads, such as `en` | [RapidAI/RapidOCR](https://www.modelscope.cn/models/RapidAI/RapidOCR) 3.10.0, made from [PaddleOCR](https://github.com/PaddlePaddle/PaddleOCR)'s models | 10 MB and 21 MB | [Apache 2.0](https://github.com/RapidAI/RapidOCR/blob/main/MODEL_LICENSES.md) |
+| PP-OCR mobile 2.0 classifier | finds lines that are upside down. On a Mac only with `--ocr-lang` | the same | 1 MB | the same |
 | PP-OCRv5 or PP-OCRv4 mobile: only with `--ocr-lang` | the same as PP-OCRv6 for one more script | the same | 5 MB, and 8 MB for each script (Korean 13 MB) | the same |
 | ONNX Runtime 1.28.3 | runs the models | [microsoft/onnxruntime](https://github.com/microsoft/onnxruntime/releases/tag/v1.28.3) | macOS 33 MB, Linux arm64 8 MB, Linux x86-64 9 MB | [MIT](https://github.com/microsoft/onnxruntime/blob/v1.28.3/LICENSE), with [notices for its parts](https://github.com/microsoft/onnxruntime/blob/v1.28.3/ThirdPartyNotices.txt) |
 | PDFium, build 8230 | reads the text of PDF files and draws their pages | [bblanchon/pdfium-binaries](https://github.com/bblanchon/pdfium-binaries/releases/tag/chromium%2F8230) | 4 MB | [BSD 3-Clause and Apache 2.0](https://pdfium.googlesource.com/pdfium/+/refs/heads/main/LICENSE); the scripts that build it are [MIT](https://github.com/bblanchon/pdfium-binaries/blob/master/LICENSE) |
@@ -69,8 +69,9 @@ them. A computer without a network can have a copy of the folder.
   [report to Microsoft](https://github.com/microsoft/onnxruntime/blob/v1.29.0/docs/Privacy.md) by default from 1.29 on.
 - The models and PDFium run in processes of their own, so that a crash there ends only one file. Bloodling checks every
   number that comes back from the models.
-- A process with models ends when it takes more than 2.5 GB of memory. On a Mac it takes 1.1 GB for ordinary scans,
-  1.3 GB for a page of 6,000 by 9,000 pixels, and up to 1.6 GB when pages of the worst shapes come one after the other.
+- A process with models ends when it takes more than 2.5 GB of memory. On a Mac it takes 0.6 GB for scans with the
+  text recognition of macOS. With RapidOCR it takes 1.1 to 1.4 GB, and up to 1.6 GB when pages of the worst shapes come
+  one after the other.
   Without text recognition it takes 0.7 GB.
 
 ## The layout model and Docling
@@ -104,11 +105,48 @@ Tables on scanned pages are not part of this, because their words come from text
 [`tools/check_tables.py`](../tools/check_tables.py) repeats the comparison, and
 [`tools/gen_tables.py`](../tools/gen_tables.py) makes the predictions.
 
-## Text recognition
+## Text recognition on a Mac
 
-Pictures and scanned pages go through the models of [RapidOCR](https://github.com/RapidAI/RapidOCR), in the version and
-with the settings that Docling 2.159.2 gives it: pages at 216 dpi, one model for the lines, one for lines that are upside
-down, and one that reads. Lines with a score below 0.5 don't count.
+On a Mac, the Vision framework of macOS reads pictures and scanned pages, as in Docling, which calls it `ocrmac`. Nothing
+has to be downloaded for it. Bloodling opens it in the process with the models, when the first page needs it, and gives it
+the same areas at 216 dpi. On 24 pages, among them Docling's test files with their turned pages, all 1,316 lines had the
+text, the place and the score that `ocrmac` 1.0.1 gives for English. `tools/check_ocr.py` repeats this.
+
+- It works on every macOS that Bloodling runs on, which is 15.0 or later. We tested it on 26.5.2 only. Another version can
+  read a few words in another way, because the models are part of the system.
+- Without `--ocr-lang`, Vision finds out the language itself. Docling does not ask for that, and then reads every page as
+  English. On nine pages in Chinese, Japanese, Korean and Persian this raises the share of right pairs of letters from
+  70 % to 92 %. English scans stay the same.
+- `--ocr-lang` takes one or more codes, such as `de` or `en,ru`, and uses the names that macOS has for them. macOS 26
+  reads 30, such as Arabic, Chinese, Japanese, Korean, Russian, Thai, Ukrainian and many with Latin letters. If it does
+  not know one, such as `el`, RapidOCR reads the text, whose models you need then. With `--ocr-engine ocrmac` that is an
+  error.
+- `--ocr-engine rapidocr` always takes RapidOCR. `bloodling models download --ocr-lang ch` gets its usual models.
+
+Compared with RapidOCR on the same Mac:
+
+| | macOS | RapidOCR |
+|---|---|---|
+| 52 English scans that we worked with: text | 99.6 | 99.5 |
+| words | 98.9 | 99.4 |
+| order | 98.8 | 99.2 |
+| 52 [held back](pdf.md#against-the-publishers-text): text | 99.3 | 98.7 |
+| words | 98.5 | 98.6 |
+| order | 97.9 | 97.9 |
+| [Scan of nine pages](../README.md#pdf-files-and-scans), seconds | 8.8 | 17.7 |
+| Most memory of the process with the models | 0.6 GB | 1.4 GB |
+
+The words are lower mostly because Vision writes `'` for `’` and `-` for `–`, and `(n=5)` for `(n = 5)`. It also reads
+`A1c` as `Alc`. It can miss a line: on one of the scans it lost two in the middle of a paragraph, and with an area one
+point larger it found them. On nine pages with other letters it was better in Korean and Persian, and RapidOCR slightly
+better in Chinese.
+
+## Text recognition with RapidOCR
+
+On Linux, and on a Mac with `--ocr-engine rapidocr`, pictures and scanned pages go through the models of
+[RapidOCR](https://github.com/RapidAI/RapidOCR), in the version and with the settings that Docling 2.159.2 gives it: pages at
+216 dpi, one model for the lines, one for lines that are upside down, and one that reads. Lines with a score below 0.5 don't
+count.
 
 ### Languages
 

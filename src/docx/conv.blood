@@ -203,7 +203,8 @@ fn load_styles_dom(mut z: docling.zip.Zip, mut names: docling.xml.Names, name: s
 fn load_part(mut z: docling.zip.Zip, mut names: docling.xml.Names, name: str) -> Part fails { docling.Error } {
     let dom = load_dom(mut z, mut names, name)?
     if dom.len() == 0 { fail docling.Error.Malformed { what: "the package has no part $name" } }
-    Part { name: name.clone(), dom, rels: load_rels(mut z, name)? }
+    let shapes = dom.find(docling.xml.ROOT, names.id("a:t")) != docling.xml.NONE
+    Part { name: name.clone(), dom, rels: load_rels(mut z, name)?, shapes }
 }
 
 /// Whether any part of the package may hide text. Looking for the word is enough: the answer only

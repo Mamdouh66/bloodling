@@ -92,11 +92,12 @@ priv fn File.ask(f: File, question: [[u8]]) -> std.bytes.Bytes needs { std.sys.C
     bytes
 }
 
-priv fn File.ask_page(f: File, what: u32, no: u32, scale: f32) -> std.bytes.Bytes needs { std.sys.Clock, std.tasks.Tasks } fails { docling.Error, Late } {
+priv fn File.ask_page(f: File, what: u32, no: u32, scale: f32, part: Option<Rect> = .None) -> std.bytes.Bytes needs { std.sys.Clock, std.tasks.Tasks } fails { docling.Error, Late } {
     let question = std.bytes.Bytes.new()
     question.push_u32_le(what)
     question.push_u32_le(no)
     put_f32(mut question, scale)
+    if part is .Some(r) { put_rect(mut question, r) }
     f.ask([question.view_of()])?
 }
 
@@ -112,11 +113,14 @@ pub fn File.raster(f: File, no: u32, scale: f32) -> Raster needs { std.sys.Clock
     f.ask_raster(ASK_RASTER, no, scale)?
 }
 
+/// The pixels of a part of a page.
+pub fn File.part(f: File, no: u32, scale: f32, part: Rect) -> Raster needs { std.sys.Clock, std.tasks.Tasks } fails { docling.Error, Late } { f.ask_raster(ASK_PART, no, scale, .Some(part))? }
+
 /// The image of a page for the layout model.
 pub fn File.layout_image(f: File, no: u32) -> Raster needs { std.sys.Clock, std.tasks.Tasks } fails { docling.Error, Late } { f.ask_raster(ASK_LAYOUT_IMAGE, no, 1.0)? }
 
-priv fn File.ask_raster(f: File, what: u32, no: u32, scale: f32) -> Raster needs { std.sys.Clock, std.tasks.Tasks } fails { docling.Error, Late } {
-    let bytes = f.ask_page(what, no, scale)?
+priv fn File.ask_raster(f: File, what: u32, no: u32, scale: f32, part: Option<Rect> = .None) -> Raster needs { std.sys.Clock, std.tasks.Tasks } fails { docling.Error, Late } {
+    let bytes = f.ask_page(what, no, scale, part)?
     if bytes.len() < 16 { fail docling.Error.Malformed { what: CRASHED } }
     let width = std.bytes.load_u32_le(bytes, 0)
     let height = std.bytes.load_u32_le(bytes, 4)

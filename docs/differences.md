@@ -17,9 +17,12 @@ Compared with docling-slim 2.159.2 and docling-core 2.110.0. What is missing alt
   formats. Pictures have their image data as in Docling. More is in [pdf.md](pdf.md#differences-from-docling).
 - **Pages that are pictures.** If most text of a page is in pictures, as in a photo of a bill, Markdown, HTML, text and
   chunks have it after the picture. Docling leaves it out. The JSON is the same. More is in [pdf.md](pdf.md#text-in-pictures).
+- **Reading order of PDF files and images.** It has other rules than in Docling. On scans with two columns Docling often
+  changes the column in the middle of the text. More is in [pdf.md](pdf.md#reading-order).
 - **Scans and images.** Pages that lie on their side or upside down are turned before the models see them, so their text is in
   the right order. Of an animated GIF, WebP or PNG file only the first picture is a page. Where two parts of a page
-  for text recognition overlap, a line is there once, and not twice as in Docling. Images over 67 million pixels are
+  for text recognition overlap, a line is there once, and not twice as in Docling. On a Mac the language of the text is
+  found out, where Docling takes it for English unless you name another. Images over 67 million pixels are
   refused. More is in [pdf.md](pdf.md#differences-from-docling).
 - **PPTX.** A placeholder without an index that is not in a group gets its position from the layout. Docling uses the
   whole slide. This only shows in the JSON.

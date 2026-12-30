@@ -118,7 +118,7 @@ priv fn lay_rows(d: Dom, table: u32) -> Grid {
 }
 
 /// The number of columns: the smallest one in which no cell starts past the end (`table_width`).
-priv fn measure(d: Dom, g: Grid) -> u32 {
+priv fn measure(mut c: Conv, d: Dom, g: Grid) -> u32 {
     let limit = (MAX_CELLS / (if g.height == 0 { 1 } else { g.height.to_u64() })).to_u32()
     if limit == 0 { limit = 1 }
     // Rows can share a grid row, and then their cells follow each other. A row header after several others
@@ -150,7 +150,9 @@ priv fn measure(d: Dom, g: Grid) -> u32 {
         covered.clear()
         let needed = last_start_column(d, rows, width, limit, mut covered) + 1
         if needed > limit { needed = limit }
-        if needed <= width { return width }
+        if needed <= width || is_over(c) { return width }
+        // A table can be made to grow by one column each time.
+        c.left -= rows.len().to_i64() * width.to_i64()
         width = needed
     }
     width
@@ -206,7 +208,7 @@ priv fn caption_of(d: Dom, table: u32) -> u32 {
 
 priv fn table(mut c: Conv, d: Dom, id: u32) {
     let g = lay_rows(d, id)
-    g.width = measure(d, g)
+    g.width = measure(mut c, d, g)
     let tag = caption_of(d, id)
     let title = if tag == NONE { NONE } else { caption(mut c, d, tag) }
     let under = parent(c)

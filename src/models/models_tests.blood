@@ -408,3 +408,15 @@ test "a runtime that does not start gives everything back, and odd tensors are r
         }
     }
 }
+
+test "a Mac gets models that read text only for the languages that somebody names" {
+    provide { std.sys.Host } {
+        // The direction of lines has the same model for all languages.
+        for (language, mac, others) in [("ch", 7u64, 7u64), ("ru", 7, 9)] {
+            let files = wanted_files([language.clone()], false, true)?
+            assert files.len() == mac && wanted_files([language.clone()], false, false)?.len() == others
+            for f in script_for(language)?.files() { assert files.any({ g => g.path == f.path }) }
+        }
+        assert wanted_files([], false, true)?.len() == 4 && wanted_files([], false, false)?.len() == 7
+    }
+}

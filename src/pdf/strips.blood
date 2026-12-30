@@ -1,0 +1,270 @@
+/// Joins the lines of a page to rows and paragraphs, from their places and fonts alone.
+namespace docling.pdf
+
+/// Text that stands in one row, without a wide gap in it.
+priv struct Strip {
+    /// Lines of the page in reading order.
+    cells: Vec<u32>
+    rect: Rect
+    size: f32
+    bold: bool
+    italic: bool
+    /// The number of its font in the document.
+    face: u32
+    /// Whether all of it has this size and weight.
+    uniform: bool
+    chars: u64
+    /// Whether most of it are letters. A row of a table can be as wide as a line of text, but often has more numbers.
+    wordy: bool
+    /// The baseline runs along the side with this position, more or less.
+    base: f32
+}
+
+/// Whether a text can only be the start of a row: a bullet, or the number of a heading, an item or a caption.
+priv fn is_lead(s: [u8]) -> bool {
+    if s.len() == 0 || s.len() > 12 { return false }
+    if caption_start(s) is .Some((_, end)) && end + 1 >= s.len() { return true }
+    if is_bullet(docling.text.char_at(s, 0)) && docling.text.char_len(s, 0) == s.len() { return true }
+    let any = false
+    for i in 0..s.len() {
+        let c = s[i]
+        if std.text.is_ascii_digit(c) { any = true; continue }
+        // One letter, as in `B.2` and `(a)`.
+        if std.text.is_ascii_alpha(c) && (i == 0 || !std.text.is_ascii_alnum(s[i - 1])) && (i + 1 == s.len() || !std.text.is_ascii_alpha(s[i + 1])) { any = true; continue }
+        if c != '.' && c != '(' && c != ')' && c != '[' && c != ']' { return false }
+    }
+    any
+}
+
+/// Join lines that stand in one row close to each other, but not over the end of a table. The strips come from top to bottom.
+priv fn strips_of(p: Page, faces: [u32], frames: Frames, lines: [u32]) -> Vec<Strip> {
+    let order = lines.to_vec()
+    order.sort_by { a, b => compare(p.lines[a.to_u64()].rect.t, p.lines[b.to_u64()].rect.t) }
+    let group: Vec<u64> = []
+    for i in 0..order.len() { group.push(i) }
+    for i in 0..order.len() {
+        // The others of its row are close in this order.
+        for k in i - std.num.min(i, 200)..i {
+            if frames.of[order[i].to_u64()] == frames.of[order[k].to_u64()] && joins(p.lines[order[i].to_u64()], p.lines[order[k].to_u64()]) {
+                let x = root(mut group, i)
+                let y = root(mut group, k)
+                if x < y { group[y] = x } else { group[x] = y }
+            }
+        }
+    }
+    let members: Vec<Vec<u32>> = []
+    for _ in order { members.push([]) }
+    for i in 0..order.len() { members[root(mut group, i)].push(order[i]) }
+    let strips: Vec<Strip> = []
+    for ids in members { if !ids.is_empty() { strips.push(strip_of(p, faces, ids)) } }
+    strips.sort_by { a, b => compare(a.rect.t, b.rect.t) }
+    strips
+}
+
+/// Whether two lines are beside each other without the gap of two columns.
+priv fn joins(a: TextCell, b: TextCell) -> bool {
+    let low = std.f32.min(a.rect.height(), b.rect.height())
+    if std.f32.min(a.rect.b, b.rect.b) - std.f32.max(a.rect.t, b.rect.t) < low * 0.5 { return false }
+    let first = a.rect.l <= b.rect.l
+    let space = if first { b.rect.l - a.rect.r } else { a.rect.l - b.rect.r }
+    let high = std.f32.max(a.rect.height(), b.rect.height())
+    space <= high * 0.5 || (space <= high * 3.0 && is_lead(docling.text.strip(if first { a.text } else { b.text })))
+}
+
+priv fn strip_of(p: Page, faces: [u32], ids: [u32]) -> Strip {
+    let cells = ids.to_vec()
+    cells.sort_by { a, b => compare(p.lines[a.to_u64()].rect.l, p.lines[b.to_u64()].rect.l) }
+    if runs_left(p.lines, cells) { cells.reverse() }
+    let main = longest(p, cells)
+    let chars: u64 = 0
+    let letters: u64 = 0
+    let rect = p.lines[cells[0].to_u64()].rect
+    for c in cells {
+        chars += docling.text.count_chars(p.lines[c.to_u64()].text)
+        letters += count_letters(p.lines[c.to_u64()].text)
+        rect = rect.union(p.lines[c.to_u64()].rect)
+    }
+    let size = p.styles[main].size
+    let bold = is_bold(p, main)
+    let italic = p.fonts[p.styles[main].font.to_u64()].italic
+    let uniform = true
+    for c in cells {
+        let style = p.styles[c.to_u64()]
+        if !style.uniform || is_bold(p, c.to_u64()) != bold || !similar(style.size, size) { uniform = false }
+    }
+    Strip { cells, rect, size, bold, italic, face: faces[p.styles[main].font.to_u64()], uniform, chars, wordy: letters * 2 > chars, base: p.lines[main].rect.b }
+}
+
+/// The line with the longest text, which says how all of them look.
+priv fn longest(p: Page, lines: [u32]) -> u64 {
+    let main: u64 = 0
+    let most: u64 = 0
+    for c in lines {
+        let n = docling.text.count_chars(p.lines[c.to_u64()].text)
+        if n > most { most = n; main = c.to_u64() }
+    }
+    main
+}
+
+/// Whether most of the text is Arabic or Hebrew.
+priv fn runs_left(texts: [TextCell], ids: [u32]) -> bool {
+    let left: u64 = 0
+    let right: u64 = 0
+    for id in ids {
+        let text: [u8] = texts[id.to_u64()].text
+        let i: u64 = 0
+        while i < text.len() {
+            match docling.unicode.direction(docling.text.char_at(text, i)) { 0 => { left += 1 }, 1 => { right += 1 }, _ => {} }
+            i += docling.text.char_len(text, i)
+        }
+    }
+    right > left
+}
+
+priv fn similar(a: f32, b: f32) -> bool { (a - b).abs() <= std.f32.max(a, b) * 0.12 }
+
+/// Join the strips `ids`, which come from top to bottom, to paragraphs.
+priv fn blocks_of(p: Page, body: Body, strips: [Strip], across: [Rect], ids: [u32]) -> Vec<Vec<u32>> {
+    let below = Vec.filled(strips.len(), docling.doc.NONE)
+    let above = Vec.filled(strips.len(), docling.doc.NONE)
+    for at in 0..ids.len() {
+        let i = ids[at].to_u64()
+        let a = strips[i]
+        let found = docling.doc.NONE
+        for k in ids[at + 1..std.num.min(ids.len(), at + 200)] {
+            let b = strips[k.to_u64()]
+            if b.rect.t > a.rect.b + a.size * 2.0 { break }
+            if !b.rect.same_column(a.rect) || b.rect.t < a.rect.t + a.rect.height() * 0.5 { continue }
+            if found == docling.doc.NONE { found = k; continue }
+            // Two strips beside each other below one that spans both.
+            if b.rect.beside(strips[found.to_u64()].rect) && !b.rect.same_column(strips[found.to_u64()].rect) { found = docling.doc.NONE }
+            break
+        }
+        if found == docling.doc.NONE { continue }
+        let b = strips[found.to_u64()]
+        // The longest part of a line of prose can be a name in a smaller font.
+        let mixed = !(a.uniform && b.uniform) && similar(std.f32.max(a.size, b.size), body.size) && (a.size - b.size).abs() < 0.25 * a.size
+        if !similar(a.size, b.size) && !mixed { continue }
+        // Two looks belong to two paragraphs, or to a heading and what follows. A whole line in italics can be part of a sentence.
+        if a.uniform && b.uniform && (a.bold != b.bold || (a.size - b.size).abs() > 0.03 * a.size || (a.face != b.face && (a.bold || a.italic == b.italic))) { continue }
+        if a.uniform && a.bold && !is_bold(p, b.cells[0].to_u64()) { continue }
+        // A drawn line that is longer than both ends a caption or a cell.
+        if across.any({ r => r.t > a.base - 1.0 && r.b < b.base - 0.5 * b.size && r.l < std.f32.min(a.rect.l, b.rect.l) + 1.0 && r.r > std.f32.max(a.rect.r, b.rect.r) + 3.0 * a.size }) { continue }
+        // A short line in italics is a heading. A long one can be a quotation in a paragraph.
+        if a.italic && !b.italic && a.uniform && a.rect.width() < b.rect.width() * 0.75 { continue }
+        if above[found.to_u64()] != docling.doc.NONE {
+            // The nearer one of two has it, and neither if they are beside each other.
+            let other = above[found.to_u64()]
+            below[other.to_u64()] = docling.doc.NONE
+            above[found.to_u64()] = docling.doc.NONE
+            if strips[other.to_u64()].rect.beside(a.rect) { continue }
+        }
+        above[found.to_u64()] = i.to_u32()
+        below[i] = found
+    }
+    let pitch = usual_pitch(strips, below)
+    let blocks: Vec<Vec<u32>> = []
+    for i in ids {
+        if above[i.to_u64()] != docling.doc.NONE { continue }
+        let chain: Vec<u32> = [i]
+        let at = below[i.to_u64()]
+        while at != docling.doc.NONE {
+            chain.push(at)
+            at = below[at.to_u64()]
+        }
+        split(p, body, strips, chain, pitch, mut blocks)
+    }
+    blocks
+}
+
+/// The distance of the baselines in most paragraphs, as a multiple of the font size.
+priv fn usual_pitch(strips: [Strip], below: [u32]) -> f32 {
+    let ratios: Vec<f32> = []
+    for i in 0..strips.len() {
+        if below[i] == docling.doc.NONE || strips[i].size <= 0.0 { continue }
+        ratios.push((strips[below[i].to_u64()].base - strips[i].base) / strips[i].size)
+    }
+    if ratios.is_empty() { return 1.2 }
+    ratios.sort_by { a, b => compare(a, b) }
+    // Below the middle, because the distances between paragraphs are in it too.
+    ratios[ratios.len() * 2 / 5]
+}
+
+priv fn ends_sentence(s: [u8]) -> bool {
+    let t = docling.text.strip(s)
+    if t.len() == 0 { return false }
+    match char_before(t, t.len()) { '.' | '!' | '?' | ':' | 0x3002 | 0x061F => true, _ => false }
+}
+
+priv fn text_of(p: Page, s: Strip) -> str {
+    let out = std.bytes.Bytes.new()
+    for c in s.cells {
+        if out.len() > 0 { out.push_byte(' ') }
+        out.push_bytes(docling.text.strip(p.lines[c.to_u64()].text))
+    }
+    out.into_str_lossy()
+}
+
+priv fn last_text(p: Page, s: Strip) -> [u8] from { p } { docling.text.strip(p.lines[s.cells[s.cells.len() - 1].to_u64()].text) }
+
+@derive(Copy, Eq)
+priv enum Lead { None, Bullet, Number }
+
+/// Whether a strip starts with the marker of a list item.
+priv fn lead_of(p: Page, s: Strip) -> Lead {
+    let text: [u8] = text_of(p, s)
+    let (end, start, number) = list_marker(text) ?? return .None
+    // A plus is part of a formula here.
+    if !number { return if text[0] == '+' { .None } else { .Bullet } }
+    // A line of a paragraph can start with `[12] found that`.
+    if text[0] == '[' && is_lower(docling.text.char_at(text, start)) { return .None }
+    // `A. Smith` is a name, `2020.1.1.` a date, `1.2` the number of a heading, and `0)` the end of something.
+    let dot = std.bytes.find_byte_opt(text[..end], '.') ?? end
+    if (std.text.is_ascii_upper(text[0]) && text[1] == '.') || text[0] == '0' || dot + 1 < end || end > 5 { .None } else { .Number }
+}
+
+/// Whether all lines but the first start further to the right, as in a bibliography.
+priv fn hangs(strips: [Strip], block: [u32]) -> bool {
+    let a = strips[block[0].to_u64()]
+    if block.len() < 2 || (block.len() == 2 && (middle(a.rect, true) - middle(strips[block[1].to_u64()].rect, true)).abs() < a.size) { return false }
+    block[1..].all { id => strips[id.to_u64()].rect.l > a.rect.l + 0.8 * a.size && strips[id.to_u64()].rect.l < a.rect.l + 5.0 * a.size }
+}
+
+/// Split a column of strips where a new paragraph starts.
+priv fn split(p: Page, body: Body, strips: [Strip], chain: [u32], pitch: f32, mut blocks: Vec<Vec<u32>>) {
+    let left = strips[chain[0].to_u64()].rect.l
+    let right = strips[chain[0].to_u64()].rect.r
+    for id in chain {
+        left = std.f32.min(left, strips[id.to_u64()].rect.l)
+        right = std.f32.max(right, strips[id.to_u64()].rect.r)
+    }
+    let block: Vec<u32> = [chain[0]]
+    let item = !(lead_of(p, strips[chain[0].to_u64()]) is .None)
+    for k in 1..chain.len() {
+        let a = strips[chain[k - 1].to_u64()]
+        let b = strips[chain[k].to_u64()]
+        let em = std.f32.max(a.size, 1.0)
+        let ended = ends_sentence(last_text(p, a))
+        let lead = lead_of(p, b)
+        let new = caption_of(p, body, b).is_some() || lead is .Bullet || (lead is .Number && (ended || item))
+        // More space than between the lines of a paragraph.
+        let step = b.base - a.base
+        if step > pitch * em * 1.25 + 0.5 { new = true }
+        let next_left = if k + 1 < chain.len() { strips[chain[k + 1].to_u64()].rect.l } else { left }
+        // The first line of a paragraph starts further to the right.
+        if !item && ended && b.rect.l > a.rect.l + em * 0.8 && b.rect.l < a.rect.l + em * 5.0 && next_left < b.rect.l - em * 0.5 { new = true }
+        // An entry of a list whose other lines start further to the right.
+        if block.len() > 1 && b.rect.l < a.rect.l - em * 0.8 && ended { new = true }
+        // The first word would still have had room in the line before.
+        let first: [u8] = text_of(p, b)
+        let word = b.rect.width() * (std.bytes.find_byte_opt(first, ' ') ?? first.len()).to_f32() / std.num.max(b.chars, 1).to_f32()
+        if ended && a.rect.r + word + em < right { new = true }
+        if new {
+            blocks.push(block)
+            block = []
+            item = !(lead is .None)
+        }
+        block.push(chain[k])
+    }
+    blocks.push(block)
+}

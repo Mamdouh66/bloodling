@@ -37,7 +37,7 @@ test "nearly all text has to agree on a direction" {
     for (counts, turn) in [([0u64, 0, 0, 0], 0u8), ([100, 0, 0, 0], 0), ([0, 0, 19, 0], 0), ([0, 0, 20, 0], 2), ([10, 90, 0, 0], 1), ([11, 90, 0, 0], 0), ([0, 0, 5, 95], 3), ([0, 50, 0, 50], 0)] {
         let lines: Vec<TextCell> = []
         for k in 0..4 { lines.push(TextCell { text: "x".repeat(counts[k]), turn: k.to_u8(), ..line("", 0.0, 0.0, 9.0, 9.0) }) }
-        assert direction_of(lines) == turn
+        assert direction_of(lines, { i => lines[i].turn }) == turn
     }
 }
 

@@ -69,10 +69,12 @@ priv fn read_all(count: u32, threads: u64, seconds: Option<f64>, steps: [(u32, s
 
 test "pages come in their order, whichever is ready first" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
-        let slow = [(1u32, "/bin/sleep .4"), (5u32, "/bin/sleep .2")]
         let all = "Page 1.Page 2.Page 3.Page 4.Page 5.Page 6.Page 7."
         // Four threads make one process.
         for (threads, processes) in [(1u64, 1u64), (4, 1), (8, 2), (12, 3)] {
+            // The first two pages wait until all processes are there, so that a slow computer starts them too.
+            let wait = "for i in $$(/usr/bin/seq 200); do [ $$(/usr/bin/wc -l <processes) -ge $processes ] && break; /bin/sleep .05; done"
+            let slow = [(1u32, "$wait; /bin/sleep .2"), (2u32, wait.clone()), (5u32, "/bin/sleep .1")]
             assert read_all(7, threads, .None, slow)? == (all.clone(), processes)
         }
     }

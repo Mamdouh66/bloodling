@@ -40,6 +40,38 @@ fn reads_pictures(parts: [Part], scan: bool) -> bool {
     inside >= FEW_LETTERS && inside > outside && numbers * 2 <= lines
 }
 
+/// Whether the text of a page cannot be read from the file. Either the page is a picture with hardly any text beside it, such as
+/// a scan with a stamp, or most words have no meaning, because the font does not say what their characters are.
+fn is_unread(p: Page) -> bool {
+    let letters: u64 = 0
+    let whole: u64 = 0
+    let broken: u64 = 0
+    // The dots between a name and a number are often broken, but are one word.
+    for w in p.words {
+        let (good, bad) = quality(w.text)
+        if bad > good { broken += 1 } else if good > 0 { whole += 1 }
+        letters += count_letters(w.text)
+    }
+    if broken > whole { return true }
+    let page = Rect { l: 0.0, t: 0.0, r: p.width, b: p.height }
+    // Without any text a smaller picture can be all of the page too, such as a bill in the middle of a sheet.
+    let share: f32 = if whole == 0 { 0.05 } else { 0.5 }
+    letters < FEW_LETTERS && connected(p.bitmaps).any({ b => page.inside(b) > share })
+}
+
+/// How many letters and digits a text has, and how many characters without a meaning.
+priv fn quality(text: [u8]) -> (u64, u64) {
+    let good: u64 = 0
+    let bad: u64 = 0
+    let i: u64 = 0
+    while i < text.len() {
+        let c = docling.text.char_at(text, i)
+        if docling.unicode.is_alnum(c) { good += 1 } else if c == 0xFFFD || c < ' ' || (c >= 0xE000 && c < 0xF900) { bad += 1 }
+        i += docling.text.char_len(text, i)
+    }
+    (good, bad)
+}
+
 priv fn count_letters(text: [u8]) -> u64 {
     let n: u64 = 0
     let i: u64 = 0

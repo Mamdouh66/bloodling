@@ -39,15 +39,19 @@ def source(row, fetch=False):
     # Use the URL for the filename so two similarly named sources cannot collide.
     url = row["url"]
     path = DOWNLOAD / (sha(url.encode())[:24] + Path(urlsplit(url).path).suffix.lower())
+    return verified(path, url, row["sha256"], fetch)
+
+
+def verified(path, url, digest, fetch):
     if fetch and not path.exists():
         time.sleep(0.6)
         data = subprocess.check_output(["curl", "-qfsSL", "--proto", "=https", "--retry", "1",
                                         "--max-filesize", "30000000", "--max-time", "90", url])
-        if sha(data) != row["sha256"]:
+        if sha(data) != digest:
             raise ValueError(f"unexpected download for {path.name}")
-        DOWNLOAD.mkdir(parents=True, exist_ok=True)
+        path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(data)
-    if sha(path.read_bytes()) != row["sha256"]:
+    if sha(path.read_bytes()) != digest:
         raise ValueError(f"input changed: {path.name}")
     return path
 

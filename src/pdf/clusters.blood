@@ -139,14 +139,17 @@ priv fn assign(mut all: Vec<Cluster>, ids: [u32], lines: [TextCell]) -> Vec<bool
     taken
 }
 
-/// Shrink or grow a part to the box of its text.
+/// Shrink or grow a part to the box of its text. The boxes of OCR lines are not exact and can reach into the next column, so
+/// they make a region no larger than the model saw it.
 priv fn fit(mut c: Cluster, lines: [TextCell]) {
     if c.cells.is_empty() { return }
-    let box = lines[c.cells[0].to_u64()].rect
-    for i in c.cells { box = box.union(lines[i.to_u64()].rect) }
+    let box = seen(lines[c.cells[0].to_u64()], c.found)
+    for i in c.cells { box = box.union(seen(lines[i.to_u64()], c.found)) }
     // The drawn box of a checkbox holds no text.
     c.rect = if c.label == .CheckboxSelected || c.label == .CheckboxUnselected { c.rect.union(box) } else { box }
 }
+
+priv fn seen(line: TextCell, found: Rect) -> Rect { if line.ocr && line.rect.touches(found) { line.rect.common(found) } else { line.rect } }
 
 priv fn conflict(a: Rect, b: Rect) -> bool {
     a.likeness(b) > OVERLAP || a.inside(b) > OVERLAP || b.inside(a) > OVERLAP

@@ -69,15 +69,9 @@ priv fn is_aps_body_section(s: [u8]) -> bool {
 
 priv fn get_last_text_child(doc: docling.doc.Doc, parent: u32) -> u32 {
     if parent == docling.doc.NONE { return docling.doc.NONE }
-    let c = doc.nodes[parent.to_u64()].first
-    let last_text: u32 = docling.doc.NONE
-    while c != docling.doc.NONE {
-        if doc.nodes[c.to_u64()].kind == .Text {
-            last_text = c
-        }
-        c = doc.nodes[c.to_u64()].next
-    }
-    last_text
+    let c = doc.nodes[parent.to_u64()].last
+    while c != docling.doc.NONE && doc.nodes[c.to_u64()].kind != .Text { c = doc.nodes[c.to_u64()].prev }
+    c
 }
 
 priv fn aps_parent_at(parents: Map<u32, u32>, level: u32) -> u32 {
@@ -128,13 +122,10 @@ priv fn aps_store_content(
         let p = parents.lookup(level) ?? docling.doc.NONE
         let abst = get_last_text_child(doc, p)
         if abst != docling.doc.NONE {
-            let old = doc.get(doc.nodes[abst.to_u64()].text)
-            let joined = std.bytes.Bytes.with_capacity(old.len() + 1 + value.len())
-            joined.push_bytes(old)
-            joined.push_byte(' ')
-            joined.push_bytes(value)
             // Upstream mutates `.text` only, leaving `.orig` as the first PAL value.
-            doc.set_text(abst, joined.view_of())
+            let orig = doc.nodes[abst.to_u64()].orig
+            doc.join_text(abst, " ", 1, value)
+            doc.nodes[abst.to_u64()].orig = orig
         } else {
             let _ = doc.text(.Paragraph, value, aps_parent_at(parents, level))
         }
@@ -153,15 +144,10 @@ priv fn aps_store_content(
             last_claim = doc.text(.Paragraph, "", aps_parent_at(parents, level))
         }
         let v_stripped = docling.text.strip(value)
-        let old = doc.get(doc.nodes[last_claim.to_u64()].text)
-        let joined = std.bytes.Bytes.with_capacity(old.len() + 1 + v_stripped.len())
-        if old.len() > 0 {
-            joined.push_bytes(old)
-            joined.push_byte(' ')
-        }
-        joined.push_bytes(v_stripped)
         // Upstream mutates `.text` only, leaving `.orig` as `""`.
-        doc.set_text(last_claim, joined.view_of())
+        let orig = doc.nodes[last_claim.to_u64()].orig
+        doc.join_text(last_claim, " ", if doc.nodes[last_claim.to_u64()].text.len > 0 { 1 } else { 0 }, v_stripped)
+        doc.nodes[last_claim.to_u64()].orig = orig
         return level
     }
 

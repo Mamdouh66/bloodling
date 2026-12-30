@@ -29,6 +29,7 @@ P = "http://schemas.openxmlformats.org/package/2006/relationships"
 CT = "http://schemas.openxmlformats.org/package/2006/content-types"
 S = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
 A = "http://schemas.openxmlformats.org/drawingml/2006/main"
+W = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
 PML = "http://schemas.openxmlformats.org/presentationml/2006/main"
 
 
@@ -98,6 +99,49 @@ def tc(text, props=""):
 def jats(body):
     return ('<?xml version="1.0"?>\n<!DOCTYPE article PUBLIC "-//NLM//DTD JATS (Z39.96) Journal Archiving and Interchange DTD v1.2 20190208//EN" "JATS-archivearticle1.dtd">\n'
             f'<article xmlns:xlink="http://www.w3.org/1999/xlink"><front><article-meta><title-group><article-title>T</article-title></title-group></article-meta></front><body><sec><title>S</title>{body}</sec></body></article>').encode()
+
+
+def docx(body, links="", folder="word", **parts):
+    ns = f'xmlns:w="{W}" xmlns:a="{A}" xmlns:r="{R}" xmlns:c="http://schemas.openxmlformats.org/drawingml/2006/chart"'
+    return pack({
+        "[Content_Types].xml": f'{HEAD}<Types xmlns="{CT}"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/{folder}/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>',
+        "_rels/.rels": f'{HEAD}<Relationships xmlns="{P}"><Relationship Id="rId1" Type="{R}/officeDocument" Target="{folder}/document.xml"/></Relationships>',
+        f"{folder}/_rels/document.xml.rels": f'{HEAD}<Relationships xmlns="{P}">' + "".join(f'<Relationship Id="{k}" Type="{R}/{k}" Target="{k}.xml"/>' for k in parts) + links + "</Relationships>",
+        f"{folder}/document.xml": f"{HEAD}<w:document {ns}><w:body>{body}</w:body></w:document>",
+        **{f"{folder}/{k}.xml": HEAD + v.replace(">", f" {ns}>", 1) for k, v in parts.items()},
+    })
+
+
+def numbered(num, level):
+    return f'<w:p><w:pPr><w:numPr><w:ilvl w:val="{level}"/><w:numId w:val="{num}"/></w:numPr></w:pPr><w:r><w:t>x</w:t></w:r></w:p>'
+
+
+def numbering(n, level):
+    """N lists with one definition, which comes after N others."""
+    return ("<w:numbering>" + "<w:abstractNum/>" * n + f'<w:abstractNum w:abstractNumId="7"><w:lvl w:ilvl="{level}"><w:start w:val="1"/></w:lvl></w:abstractNum>'
+            + "".join(f'<w:num w:numId="{i}"><w:abstractNumId w:val="7"/></w:num>' for i in range(n)) + "</w:numbering>")
+
+
+def chart(n):
+    points = "".join(f'<c:pt idx="{i}"><c:v>{i}</c:v></c:pt>' for i in range(n))
+    return f"<c:chartSpace><c:chart><c:plotArea><c:barChart><c:ser><c:cat><c:strLit>{points}</c:strLit></c:cat><c:val><c:numLit>{points}</c:numLit></c:val></c:ser></c:barChart></c:plotArea></c:chart></c:chartSpace>"
+
+
+def picture(field, entry, n):
+    """A DoclingDocument with a picture that has N times the same entry in a list."""
+    return ('{"schema_name": "DoclingDocument", "name": "x", "body": {"self_ref": "#/body", "children": [{"$ref": "#/texts/0"}, {"$ref": "#/pictures/0"}]}, '
+            '"texts": [{"self_ref": "#/texts/0", "parent": {"$ref": "#/body"}, "label": "text", "orig": "a", "text": "a"}], '
+            '"pictures": [{"self_ref": "#/pictures/0", "parent": {"$ref": "#/body"}, "label": "picture", "%s": [%s]}]}' % (field, ", ".join([entry] * n))).encode()
+
+
+def masters(n):
+    """N paragraphs with the last one of N page styles."""
+    pages = "".join(f'<style:master-page style:name="m{i}"/>' for i in range(n))
+    file = odf("odt", '<text:p text:style-name="p">a</text:p>' * n, "", f'<style:style style:name="p" style:family="paragraph" style:master-page-name="m{n - 1}"/>')
+    with zipfile.ZipFile(io.BytesIO(file)) as z:
+        files = {name: z.read(name).decode() for name in z.namelist()}
+    files["styles.xml"] = files["styles.xml"].replace("</office:styles>", f"</office:styles><office:master-styles>{pages}</office:master-styles>")
+    return pack(files)
 
 
 def uspto(body):
@@ -281,6 +325,26 @@ def growing():
     yield "pptx-paras.pptx", 10000, lambda n: pptx(shape("<a:p><a:pPr><a:buChar char='-'/></a:pPr><a:r><a:t>x</a:t></a:r></a:p>" * n))
     yield "pptx-table.pptx", 4000, lambda n: pptx(grid(f'<a:tr h="1">{tc("a")}{tc("b")}</a:tr>' * n, "<a:gridCol w='1'/>" * 2))
 
+    yield "adoc-wrap.adoc", 1500, lambda n: ("= T\n\n* item\n" + "some more text of the same item, forty-seven long\n" * n).encode()
+    yield "adoc-breaks.adoc", 1500, lambda n: ("= T\n\n* item +\n" + "some more text of the same item, forty-seven long +\n" * n).encode()
+    yield "aps-claim.txt", 3000, lambda n: b"PATN\nTTL  T\nCLMS\nNUM  1.\n" + b"PAR  some more text of the same claim\n" * n
+    yield "aps-claims.txt", 8000, lambda n: b"PATN\nTTL  T\nCLMS\n" + b"NUM  1.\nPAR  a\n" * n
+    yield "uspto-wide.xml", 700, lambda n: uspto('<p id="p"><tables id="T">\n<table frame="none"><tgroup cols="1">' + '<colspec colwidth="1pt"/>' * n + "<tbody>" + "<row><entry>a</entry></row>" * n + "</tbody></tgroup></table></tables></p>")
+    for field, entry in ("references", '{"$ref": "#/texts/0"}'), ("comments", '{"$ref": "#/texts/0"}'), ("prov", '{"page_no": 1, "bbox": {"l": 0, "t": 0, "r": 1, "b": 1}, "charspan": [0, 1]}'):
+        yield f"json-{field}.json", 8000, lambda n, field=field, entry=entry: picture(field, entry, n)
+    yield "docx-levels.docx", 10000, lambda n: docx(numbered(1, 64) * (n // 40), numbering=numbering(n, 64))
+    yield "docx-lists.docx", 5000, lambda n: docx("".join(numbered(i, 3) for i in range(n)), numbering=numbering(n, 3))
+    yield "docx-folder.docx", 2500, lambda n: docx("<w:p/>", "".join(f'<Relationship Id="x{i}" Type="{R}/image" Target="x"/>' for i in range(n)), folder="f" * 60000)
+    yield "docx-charts.docx", 50, lambda n: docx('<w:p><w:r><w:drawing><c:chart r:id="chart"/></w:drawing></w:r></w:p>' * n, chart=chart(40000))
+    yield "docx-shapes.docx", 6000, lambda n: docx("<w:p><w:r><a:bodyPr/><w:t>a</w:t></w:r></w:p>" * n)
+    yield "docx-cells.docx", 6000, lambda n: docx("<w:tbl>" + "<w:tr><w:tc><w:p><w:r><a:bodyPr/></w:r></w:p></w:tc></w:tr>" * n + "</w:tbl>")
+    yield "eml-events.eml", 6000, lambda n: ("Content-Type: text/calendar\n\nBEGIN:VCALENDAR\n" + "".join(f"BEGIN:VEVENT\nUID:{i}\nEND:VEVENT\n" for i in range(n)) + "END:VCALENDAR\n").encode()
+    yield "eml-params.eml", 5000, lambda n: ("Content-Type: text/plain" + "".join(f";a{i}=1" for i in range(n)) + "\n\nbody\n").encode()
+    yield "eml-parts.eml", 5000, lambda n: ("Content-Type: text/plain" + "".join(f";a{i}*0=1" for i in range(n)) + "\n\nbody\n").encode()
+    yield "html-q.html", 6000, lambda n: b"<q>" * n
+    yield "html-formula.html", 5000, lambda n: b"<table><tr><td>" + b"<inline-formula>" * n
+    yield "html-widths.html", 4, lambda n: ("<table>" + "".join(f"<tr><td>a<td colspan=1000 rowspan={31 - i}>b" for i in range(31)) + "</table>").encode() * n
+    yield "odt-masters.odt", 5000, masters
 
 def letters(i):
     s = "q"

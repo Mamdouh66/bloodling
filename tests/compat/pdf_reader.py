@@ -3,10 +3,11 @@
 usage: python3 tests/compat/pdf_reader.py EXE
 
 It needs what `bloodling models download` gets. With BLOODLING_PDFIUM and an empty BLOODLING_MODELS folder it checks the
-simple mode.
+fast mode.
 """
 import os
 import pathlib
+import re
 import struct
 import subprocess
 import sys
@@ -33,7 +34,7 @@ def pdf(contents, width=612, height=792):
 
 
 def text(i):
-    # Not always at the same height, where the simple mode would take it for a page header.
+    # Not always at the same height, where the fast mode would take it for a page header.
     return b"BT /F1 12 Tf 72 %d Td (This is the text of page number %d.) Tj ET" % (300 + i * 37 % 300, i)
 
 
@@ -113,9 +114,64 @@ def check_bad_page(exe):
             assert p.returncode == code and ("samples of 32 bits" in p.stderr) == (code == 1), (extra, p.returncode, p.stderr)
 
 
+def word(x, y, s, size=12):
+    return f"BT /F1 {size} Tf {x} {y} Td ({s}) Tj ET\n".encode()
+
+
+def rules(y, right, count):
+    return b"".join(f"60 {y - i * 24} m {right} {y - i * 24} l S\n".encode() for i in range(count))
+
+
+def grid(y=550, right=490, columns=(72, 222, 372), rows=("Item Quantity Cost", "Milk 11 55", "Tea 24 43", "Coffee 32 97")):
+    """A table with a line above and below each row."""
+    return rules(y, right, len(rows) + 1) + b"".join(word(x, y - i * 24 - 16, s) for i, row in enumerate(rows) for x, s in zip(columns, row.split()))
+
+
+def check_fast(exe):
+    """What the fast mode makes of pages that it once got wrong."""
+    prose = "The protocol was finalized after the participants arrived."
+    rows = ["Item | Quantity | Cost", "Milk | 11 | 55", "Tea | 24 | 43", "Coffee | 32 | 97"]
+    small = grid(550, 290, (72, 160, 267), ("Name Status Qty", "Tea Ready 11", "Milk Ready 22"))
+    drawing = b"0.8 g 72 510 250 145 re f 0 g\n"
+    head = word(72, 600, prose) + word(72, 580, prose)
+    cases = [
+        # Numbers in a table at the end of a page are no page numbers, and what two tables have in common is no page header.
+        ([grid(178)], rows),
+        ([grid(760, rows=("Item Quantity Cost", f"Milk {i}1 55", *["Tea 24 43"] * 6)) + word(72, 400, prose) for i in range(2)], ["Item | Quantity | Cost", "Milk | 01 | 55", prose, "Item | Quantity | Cost", "Milk | 11 | 55", prose]),
+        # Text beside a table.
+        ([small + word(302, 510, "USD")], ["Tea | Ready | 11", "Milk | Ready | 22", "\nUSD\n"]),
+        ([small + word(302, 510, "A")], ["Tea | Ready | 11", "Milk | Ready | 22", "\nA\n"]),
+        # A heading above a figure.
+        ([word(72, 665, "Discussion", 22) + drawing + word(72, 492, "Figure 1. Study design", 10) + word(72, 455, prose)], ["\n## Discussion", "Figure 1. Study design", prose]),
+        # The words of a cell, from left to right whatever their order in the file is.
+        ([rules(550, 290, 4) + word(72, 534, "Name") + word(200, 534, "Cost") + word(105, 510, "Lee") + word(72, 510, "Anne") + word(200, 510, "15") + word(72, 486, "Bill") + word(200, 486, "20")], ["Anne Lee | 15", "Bill | 20"]),
+        # A list goes on below a table.
+        ([word(72, 600, "1. Collect the results.") + grid(570) + word(72, 425, "2. Review the results.")], ["Collect the results.", *rows, "Review the results."]),
+        # A figure with its caption above it, below a table.
+        ([grid() + word(72, 422, "Figure 1. Revenue", 10) + b"0.65 g 72 230 300 175 re f 0 g\n"], [*rows, "Figure 1. Revenue"]),
+        ([word(72, 600, "2024.06.15 Report", 18) + word(72, 545, prose)], ["\n## 2024.06.15 Report"]),
+        ([head + word(72, 500, "2.10 Methods", 18) + word(72, 470, prose)], ["\n### 2.10 Methods"]),
+    ]
+    with tempfile.TemporaryDirectory() as tmp:
+        path = pathlib.Path(tmp) / "a.pdf"
+        for pages, wanted in cases:
+            path.write_bytes(pdf(pages))
+            p = subprocess.run([exe, "--fast", "--image-export-mode", "placeholder", "--output", "-", path], capture_output=True, text=True, timeout=60)
+            out = "\n" + re.sub(" +", " ", p.stdout) + "\n"
+            assert p.returncode == 0 and not p.stderr, (wanted, p.returncode, p.stderr)
+            at = 0
+            for s in wanted:
+                found = out.find(s, at)
+                assert found >= 0, (s, out)
+                at = found + len(s)
+            for s in wanted:
+                assert out.count(s) == wanted.count(s), (s, out)
+
+
 def main():
     exe = str(pathlib.Path(sys.argv[1]).resolve())
     check_drawing(exe)
+    check_fast(exe)
     if not os.environ.get("BLOODLING_PDFIUM"):
         check_open_folder(exe)
     with tempfile.TemporaryDirectory() as tmp:
@@ -134,11 +190,11 @@ def main():
         code, out, err, _ = run(many, "--output", "-", "--page-range", "9999-10001")
         assert code == 0 and out.split("\n\n") == [f"This is the text of page number {i}." for i in (9999, 10000, 10001)], (code, out, err)
 
-        # Time for some of the pages: they are kept, in order and without gaps. The simple mode reads 40,000 pages a second.
-        simple = "simple mode" in err
-        if not simple:
+        # Time for some of the pages: they are kept, in order and without gaps. The fast mode reads 40,000 pages a second.
+        fast = "fast mode" in err
+        if not fast:
             check_bad_page(exe)
-        seconds = "0.1" if simple else "4"  # the models have to load, also on a busy computer
+        seconds = "0.1" if fast else "4"  # the models have to load, also on a busy computer
         for extra in [], [tmp / "other.pdf"]:
             for f in extra:
                 f.write_bytes(pdf([text(1)]))
@@ -153,9 +209,34 @@ def main():
         for bad in "0", "-1", "nan", "inf":
             assert run(many, f"--document-timeout={bad}")[0] == 2, bad
 
-        # In the simple mode the text of all pages comes first. Then these lines take a while to draw for the picture.
-        if simple:
-            picture = b" q 100 0 0 100 400 600 cm BI /W 1 /H 1 /CS /RGB /BPC 8 ID \xff\x00\x00 EI Q 0.2 w "
+        # --fast works with and without models, says nothing about them, and has nothing for a page without text.
+        code, out, err, _ = run(many, "--fast", "--page-range", "1", "--output", "-")
+        assert code == 0 and out.strip() == "This is the text of page number 1." and not err, (code, out, err)
+        code, _, err, _ = run(many, "--fast", "--force-ocr", "--output", "-")
+        assert code == 1 and "--force-ocr together with --fast" in err, (code, err)
+        code, _, err, _ = run(many, "--no-ocr", "--force-ocr", "--output", "-")
+        assert code == 2 and "use one of them" in err, (code, err)
+        scan = tmp / "scan.pdf"
+        scan.write_bytes(pdf([b"q 612 0 0 792 0 0 cm BI /W 1 /H 1 /CS /RGB /BPC 8 ID \xff\x00\x00 EI Q"]))
+        code, _, err, _ = run(scan, "--fast", "--output", "-")
+        assert code == 1 and "The full mode reads the text in its pictures" in err, (code, err)
+        # A file that mixes both has the text that is there, and says which pages are missing.
+        picture = b"q 612 0 0 792 0 0 cm BI /W 1 /H 1 /CS /RGB /BPC 8 ID \xff\x00\x00 EI Q"
+        scan.write_bytes(pdf([text(1), picture, picture, text(4), b"", picture]))
+        code, out, err, _ = run(scan, "--fast", "--output", "-")
+        assert code == 0 and "page number 1." in out and "page number 4." in out, (code, err)
+        assert "scan.pdf: hardly any readable text on pages 2-3, 6." in err, err
+
+        # So does one with a small picture and nothing else, and the command in the message names the folder.
+        scan.write_bytes(pdf([text(1), picture.replace(b"612 0 0 792 0 0", b"200 0 0 200 200 300")]))
+        code, out, err, _ = run(scan, "--fast", "--output", "-")
+        assert code == 0 and "hardly any readable text on page 2." in err, (code, err)
+        code, _, err, _ = run(scan, "--force-ocr", "--artifacts-path", tmp, "--output", "-")
+        assert code == 1 and f'bloodling models download --output-dir "{tmp}"' in err, (code, err)
+
+        # In the fast mode the text of all pages comes first. Then these lines take a while to draw over the picture.
+        if fast:
+            picture = b" q 600 0 0 600 6 6 cm BI /W 1 /H 1 /CS /RGB /BPC 8 ID \xff\x00\x00 EI Q 0.2 w "
             slow = tmp / "slow.pdf"
             slow.write_bytes(pdf([text(1) + picture + b"".join(b"%d 0 m %d 792 l S " % (i % 600, i % 611) for i in range(10_000))]))
             code, out, err, took = run(slow, "--output", "-")

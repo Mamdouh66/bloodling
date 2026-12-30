@@ -13,7 +13,7 @@ fn Draft.build(d: Draft, info: docling.Info, mime: str) -> docling.doc.Doc {
         doc.add_page(s.no, width.to_f64(), height.to_f64())
     }
     let b = Builder { draft: d }
-    b.add_parts(mut doc, d.order, docling.doc.BODY, false)
+    b.add_parts(mut doc, d.order, docling.doc.BODY)
     doc
 }
 
@@ -41,19 +41,20 @@ priv fn Builder.locate(b: Builder, mut doc: docling.doc.Doc, id: u32, page: u32,
     })
 }
 
-/// Add parts in this order. In a form everything that is not a list item ends a list.
-priv fn Builder.add_parts(b: Builder, mut doc: docling.doc.Doc, order: [u32], parent: u32, form: bool) {
+/// Add parts in this order. Everything that is not a list item ends a list. In Docling a table or a picture does so only in a
+/// form, and otherwise the items below it come before it.
+priv fn Builder.add_parts(b: Builder, mut doc: docling.doc.Doc, order: [u32], parent: u32) {
     let list = docling.doc.NONE
     for k in order {
         let p = b.part(k)
         if p.taken { continue }
-        if form && p.label != .ListItem { list = docling.doc.NONE }
+        if p.label != .ListItem { list = docling.doc.NONE }
         match p.label {
             .Table | .DocumentIndex => { b.add_table(mut doc, p, parent) },
             .Picture => { b.add_picture(mut doc, p, parent) },
             .Form | .KeyValueRegion => {
                 let group = doc.group(if p.label == .Form { .FormArea } else { .KeyValueArea }, "group", parent)
-                b.add_parts(mut doc, p.inner, group, p.label == .Form)
+                b.add_parts(mut doc, p.inner, group)
             },
             .Code => {
                 let id = doc.code(p.text, "", parent)
@@ -66,7 +67,6 @@ priv fn Builder.add_parts(b: Builder, mut doc: docling.doc.Doc, order: [u32], pa
                 b.finish(mut doc, p, id)
             },
             _ => {
-                list = docling.doc.NONE
                 let id = add_text(mut doc, p.label, p.text, parent)
                 b.finish(mut doc, p, id)
                 for m in p.merged { b.append(mut doc, id, p, b.part(m)) }
@@ -99,6 +99,7 @@ priv fn add_text(mut doc: docling.doc.Doc, label: docling.doc.Label, text: [u8],
 /// The place and the link of a text.
 priv fn Builder.finish(b: Builder, mut doc: docling.doc.Doc, p: Part, id: u32) {
     b.locate(mut doc, id, p.page, p.rect, 0, docling.text.count_chars(p.text))
+    if p.label == .SectionHeader { doc.nodes[id.to_u64()].level = p.level }
     if p.label == .Formula {
         // Docling has no text for a formula until a model reads it.
         doc.set_text(id, "")

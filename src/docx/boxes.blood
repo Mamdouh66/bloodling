@@ -153,6 +153,8 @@ priv fn Conv.shape_text(mut c: Conv, x: Part, node: u32, mut refs: Vec<u32>) {
     // `.//a:bodyPr/ancestor::*//a:t` climbs up to the root, so one `a:bodyPr` finds the shape text of the
     // whole part.
     let whole = d.find(node, c.t.body_pr) != docling.xml.NONE
+    // After the first time nothing is left.
+    if whole && c.is_done(docling.xml.ROOT) { return }
     let out = std.bytes.Bytes.new()
     let any = false
     let from = if whole { docling.xml.ROOT } else { node }
@@ -167,6 +169,7 @@ priv fn Conv.shape_text(mut c: Conv, x: Part, node: u32, mut refs: Vec<u32>) {
         out.push_bytes(text)
     }
     if any { c.mark_done(node) }
+    if whole { c.mark_done(docling.xml.ROOT) }
     if docling.text.strip_start(out) == out.len() { return }
     let group = c.add_group(.Section, "shape-text", c.lists.parent(c.lists.level() - 1))
     refs.push(group)

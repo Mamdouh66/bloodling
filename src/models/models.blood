@@ -7,9 +7,12 @@ namespace docling.models
 pub struct Options {
     /// The smaller table model instead of the accurate one.
     pub fast_tables: bool = false
-    /// The language of text in pictures: a name or a code from `script_for`. None is Chinese, Japanese and the languages
-    /// with Latin letters.
-    pub language: str = ""
+    /// Who reads text in pictures: macOS, or the models of RapidOCR. With both it is RapidOCR if macOS does not know the
+    /// languages.
+    pub vision: bool = false
+    pub rapidocr: bool = true
+    /// The languages of that text, with commas between them, or none for the usual ones.
+    pub languages: str = ""
 }
 
 pub struct Models {
@@ -95,7 +98,7 @@ pub fn Models.table(m: Models, page: docling.pdf.Raster, table: docling.pdf.Rect
 pub fn Models.read(m: Models, page: docling.pdf.Raster, areas: [docling.pdf.Rect], pace: docling.pdf.Pace) -> Option<Vec<docling.pdf.TextCell>> needs { std.sys.Process, std.sys.Clock, std.tasks.Tasks } fails { docling.Error } {
     if areas.is_empty() { return .Some([]) }
     let body = std.bytes.Bytes.with_capacity(page.rgb.len() + areas.len() * 16 + 40)
-    put_areas(mut body, m.options.language, areas)
+    put_areas(mut body, m.options, areas)
     put_page(mut body, page)
     let answer = m.ask(ASK_READ, body, pace)? ?? return .None
     .Some(take_cells(answer) ?? fail .Unsupported { what: CRASHED })

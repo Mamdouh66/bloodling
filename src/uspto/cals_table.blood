@@ -417,6 +417,9 @@ pub fn parse_cals_table(raw_table: [u8], mut budget: u64) -> Option<ParsedUsptoT
                 }
 
                 let pad = ncols
+                let cost = ncols_max.saturating_sub(ncols) * 64
+                if cost > budget { fail docling.Error.TooLarge { what: "USPTO table cells" } }
+                budget -= cost
                 while pad < ncols_max {
                     local_row.push(ParsedCell {
                         col_header: is_header

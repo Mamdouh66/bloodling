@@ -460,12 +460,17 @@ priv fn parse_header_with_params(raw: [u8]) -> (std.bytes.Bytes, Vec<Param>) {
         }
         if key.len() > 0 {
             raw_params.push(Param { name: key, value: val })
+            // Each one is compared with the others.
+            if raw_params.len() == MAX_PARAMS { break }
         }
     }
 
     let params = collapse_rfc2231_params(raw_params)
     (main_val, params)
 }
+
+/// More parameters of one header are left out.
+priv const MAX_PARAMS: u64 = 1000
 
 /// Collapse RFC 2231 continuations (`name*0`, `name*1*`) and extended parameters (`name*`).
 priv fn collapse_rfc2231_params(raw_params: [Param]) -> Vec<Param> {

@@ -8,14 +8,20 @@ pub struct DownloadError { pub what: str }
 /// The largest archive when it is unpacked.
 priv const MAX_UNPACKED: u64 = 1_073_741_824
 
-/// Put every file that is missing or damaged into `dir`, and tell about each one on standard error. The models that read
-/// text in most languages always come, and those for `languages` too.
-pub fn download(dir: str, languages: [str], fast_tables: bool) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.os.Libc } fails { docling.Error, DownloadError } {
+/// What to download. The models that read text in most languages always come, but not to a Mac, which can read it without.
+/// Those for `languages` come too.
+priv fn wanted_files(languages: [str], fast_tables: bool, mac: bool) -> Vec<File> needs { std.sys.Env } fails { docling.Error } {
     let files: Vec<File> = [ONNX_RUNTIME.file()?, PDFIUM.file()?, LAYOUT.clone(), TABLES[0].clone()]
     if fast_tables { files.push(TABLES[1].clone()) }
-    let wanted: Vec<str> = [""]
+    let wanted: Vec<str> = if mac { [] } else { [""] }
     for l in languages { wanted.push(l.clone()) }
     for l in wanted { for f in script_for(l)?.files() { if files.find_index({ g => g.path == f.path }) is .None { files.push(f.clone()) } } }
+    files
+}
+
+/// Put every file that is missing or damaged into `dir`, and tell about each one on standard error.
+pub fn download(dir: str, languages: [str], fast_tables: bool) needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio, std.os.Libc } fails { docling.Error, DownloadError } {
+    let files = wanted_files(languages, fast_tables, std.os.target() == .MacOs)?
     make_folders(dir) catch { std.sys.IoError { .. } => fail DownloadError { what: "$dir: cannot create this folder" } }
     refuse_open(dir)?
     // Two downloads at once would write to the same files.

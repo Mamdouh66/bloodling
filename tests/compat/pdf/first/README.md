@@ -14,9 +14,9 @@ and the outcome. They also give denominators and results by kind.
 
 | Inputs | Pairs with output | All measured features equal | Text score | Prose equal after whitespace | Corpus CER | Mean file CER | Order |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| [Upstream PDFs](pdf-docling-simple.json) | 20/20 | 2 | 63.3 | 3/20 | 35.6 | 63.6 | 72.2 |
-| [Open PDFs](open-docling-simple.json) | 73/78 | 1 | 60.8 | 1/77 | 27.4 | 54.6 | 66.8 |
-| Open including images | 73/91 | 1 | 52.0 | 1/90 | 27.4 | 54.6 | 57.1 |
+| [Upstream PDFs](pdf-docling-simple.json) | 20/20 | 2 | 63.3 | 3/20 | 35.6 | 36.7 | 72.2 |
+| [Open PDFs](open-docling-simple.json) | 73/78 | 1 | 60.8 | 1/77 | 27.4 | 32.2 | 66.8 |
+| Open including images | 73/91 | 1 | 52.0 | 1/90 | 27.4 | 32.2 | 57.1 |
 
 | Inputs | Heading precision | Recall | Level F1 | Lists | Grid | Table text | Pictures | Captions | Headers | Footers |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
@@ -97,3 +97,8 @@ fixture. The four OCR fixtures use ocrmac with PDF-aware layout regions.
 The 31-document Docling self-comparison scored 100% for every applicable
 feature. The self-comparison tests the scorer. Independent reruns of the
 ten sample pages also matched exactly on this installation.
+
+The file CER means above cap each rate at 100%. Per-file rates and the
+pooled corpus edit ratio remain raw. The same saved outputs scored with
+tables in reading order give 77.1% all-text agreement on upstream PDFs,
+70.8% on open PDFs and 60.7% on open PDFs and images together.

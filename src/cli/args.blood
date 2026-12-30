@@ -34,10 +34,13 @@ pub enum TableMode {
     Accurate
 }
 
-/// RapidOCR is the only one. The names are those of upstream.
+/// The names are those of upstream. `auto` is `ocrmac` on a Mac, and RapidOCR elsewhere.
 @derive(cli.Value, Copy, Eq)
 pub enum OcrEngine {
     Auto
+    /// The text recognition of macOS.
+    @cli.Value(name: "ocrmac")
+    OcrMac
     @cli.Value(name: "rapidocr")
     RapidOcr
 }
@@ -46,7 +49,7 @@ pub enum OcrEngine {
 @derive(cli.Command)
 @cli.Command(
     name: "bloodling"
-    version: "bloodling 0.1.0-beta.3"
+    version: "bloodling 0.1.0-beta.4"
     after_help: "Reads DOCX, PPTX, XLSX, ODT, ODS, ODP, HTML, MHTML, EPUB, Markdown, AsciiDoc, LaTeX, CSV, WebVTT, JATS and USPTO XML,\nemail (EML, MSG), calendars (ICS), Box notes, DoclingDocument JSON, PDF and images (PNG, JPEG, TIFF, WebP, BMP, GIF).\n\n'bloodling models download' gets what PDF files and images need. No other command uses the network."
 )
 pub struct Args {
@@ -68,13 +71,15 @@ pub struct Args {
     document_timeout: Option<f64>,
     @cli.Command(long: "pdf-password", value_name: "PASSWORD", help: "Password for protected PDF files. Other users of this computer can see it in the list of processes")
     pdf_password: Option<str>,
+    @cli.Command(help: "Read PDF files without models, many times faster and less exact. Not for scans")
+    fast: bool,
     @cli.Command(negatable: true, help: "Read the text in pictures and scanned pages", default: "true")
     ocr: bool,
     @cli.Command(long: "force-ocr", help: "Read all pages of PDF files as pictures, instead of the text in the file")
     force_ocr: bool,
-    @cli.Command(long: "ocr-engine", value_name: "ENGINE", help: "Program that reads text in pictures. Both names mean the same one", default: "auto")
+    @cli.Command(long: "ocr-engine", value_name: "ENGINE", help: "Program that reads text in pictures: ocrmac is the one of macOS, and auto takes it on a Mac", default: "auto")
     ocr_engine: OcrEngine,
-    @cli.Command(long: "ocr-lang", value_name: "LANG", help: "Language of the text in pictures, such as ru, ar or korean; several, as in en,fr, if one model reads them all [default: Chinese, Japanese and most languages with Latin letters]")
+    @cli.Command(long: "ocr-lang", value_name: "LANG", help: "Language of the text in pictures, such as ru, ar or ko. Several with commas between them need one model that reads them all, but not for ocrmac")
     ocr_lang: Option<str>,
     @cli.Command(long: "table-mode", value_name: "MODE", help: "Model for the tables of PDF files and images", default: "accurate")
     table_mode: TableMode,

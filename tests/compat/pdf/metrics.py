@@ -18,8 +18,8 @@ def resolve(doc, ref):
     return doc[kind][int(index)]
 
 
-def body(doc):
-    """Follow references in tree order. Pictures and tables have their own scores."""
+def body(doc, include_tables=False):
+    """Follow references in tree order. Optionally include tables and captions."""
     stack = [doc["body"]]
     seen = set()
     while stack:
@@ -31,8 +31,43 @@ def body(doc):
             continue
         if node.get("self_ref", "").startswith("#/texts/"):
             yield node
-        if node["label"] not in ("picture", "table", "document_index"):
+        if node["label"] in ("table", "document_index", "picture"):
+            if include_tables:
+                for ref in node.get("captions", []):
+                    yield resolve(doc, ref)
+                if node["label"] != "picture":
+                    yield node
+                for ref in node.get("footnotes", []):
+                    yield resolve(doc, ref)
+        else:
             stack.extend(resolve(doc, r) for r in reversed(node.get("children", [])))
+
+
+def value(node):
+    if node["label"] in ("table", "document_index"):
+        cells = sorted(node["data"]["table_cells"],
+                       key=lambda c: (c["start_row_offset_idx"], c["start_col_offset_idx"]))
+        return " ".join(c.get("text", "") for c in cells)
+    return node["text"]
+
+
+def all_text(doc):
+    return clean(" ".join(value(node) for node in body(doc, include_tables=True)))
+
+
+def retention(expected, actual, doc):
+    """Diagnose text placement without giving credit for a bag of characters."""
+    def words(text):
+        return Counter(re.findall(r"\w+|[^\w\s]", text))
+
+    def letters(text):
+        return Counter(c for c in text if c.isalnum())
+
+    stored = " ".join([n["text"] for n in doc["texts"]] + [value(t) for t in doc["tables"]])
+    reference = words(expected)
+    return dict(tokens=reference.total(), absent_from_body=(reference - words(actual)).total(),
+                absent_from_storage=(reference - words(stored)).total(),
+                absent_alphanumeric=(letters(expected) - letters(stored)).total())
 
 
 def prose(doc):
@@ -145,7 +180,7 @@ def pictures(a, b):
             f1(captions, sum(len(x[2]) for x in ref), sum(len(x[2]) for x in got)))
 
 
-METRICS = ("text", "equal_ws", "order", "heading_p", "heading_r", "level", "lists", "grid",
+METRICS = ("text", "all_text", "equal_ws", "order", "heading_p", "heading_r", "level", "lists", "grid",
            "table_text", "pictures", "captions", "page_header", "page_footer", "pages")
 
 
@@ -164,13 +199,19 @@ def compare(ref, got):
     grid_b, text_b = tables(got)
     pics, caps = pictures(ref, got)
     text = max(0, 1 - cer) if chars else (0 if edits else None)
-    scores = dict(text=text, equal_ws=int(a == b) if chars or edits else None,
+    full_a, full_b = all_text(ref), all_text(got)
+    full_edits = Levenshtein.distance(full_a, full_b)
+    full_cer = full_edits / len(full_a) if full_a else None
+    full = max(0, 1 - full_cer) if full_a else (0 if full_b else None)
+    scores = dict(text=text, all_text=full, equal_ws=int(a == b) if chars or edits else None,
                   order=same / tokens if tokens else None,
                   heading_p=hits / max(m, 1) if n or m else None, heading_r=hits / max(n, 1) if n or m else None,
                   grid=match(grid_a, grid_b), table_text=match(text_a, text_b), pictures=pics, captions=caps,
                   pages=match(list(ref["pages"]), list(got["pages"])))
     for name in ("lists", "level", "page_header", "page_footer"):
         scores[name] = match(heads[name], other[name])
-    return dict(scores=scores, cer=cer, edits=edits, chars=chars,
+    return dict(scores=scores, cer=cer, edits=edits, chars=chars, all_cer=full_cer,
+                all_edits=full_edits, all_chars=len(full_a),
+                retention=retention(full_a, full_b, got),
                 headings=[n, m, hits], tables=[len(ref["tables"]), len(got["tables"])],
                 page_count=[len(ref["pages"]), len(got["pages"])])

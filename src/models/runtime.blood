@@ -33,6 +33,17 @@ pub shareable extern service Native {
     @indirect fn lookup(fp: u64, object: u64, allocator: u64, key: std.ffi.CStr, @ptr mut out: [u64]) -> u64
     @indirect fn give_back(fp: u64, allocator: u64, memory: u64) -> u64
     @indirect fn get_shape(fp: u64, info: u64, @ptr mut out: [i64], rank: u64) -> u64
+    // The rest is for `vision.blood`.
+    @indirect fn find(fp: u64, name: std.ffi.CStr) -> u64
+    @indirect fn send(fp: u64, object: u64, message: u64, first: u64, second: u64) -> u64
+    @indirect fn send_text(fp: u64, object: u64, message: u64, text: std.ffi.CStr) -> u64
+    @indirect fn ask_text(fp: u64, object: u64, message: u64) -> Option<std.ffi.CStr>
+    @indirect fn ask_number(fp: u64, object: u64, message: u64) -> f32
+    @indirect fn ask_spot(fp: u64, object: u64, message: u64) -> Spot
+    @indirect fn ask_frame(fp: u64, object: u64, message: u64) -> Frame
+    @indirect fn make_data(fp: u64, allocator: u64, @ptr from: [u8], size: i64) -> u64
+    @indirect fn make_source(fp: u64, data: u64) -> u64
+    @indirect fn make_picture(fp: u64, width: u64, height: u64, color_bits: u64, pixel_bits: u64, row: u64, colors: u64, layout: u32, source: u64, decode: u64, smooth: bool, intent: i32) -> u64
 }
 
 /// Places in the table of functions.

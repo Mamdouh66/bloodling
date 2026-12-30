@@ -88,7 +88,7 @@ fn Conv.table(mut c: Conv, x: Part, node: u32, mut refs: Vec<u32>) fails { docli
             }
             let text = c.cell_text(mut w, x, tc)
             let rich = NONE
-            if c.is_rich(d, tc) {
+            if c.is_rich(x, tc) {
                 let saved = c.lists.clone()
                 c.lists.forget()
                 let inner: Vec<u32> = []
@@ -156,7 +156,8 @@ priv fn Conv.cell_text(mut c: Conv, mut w: Para, x: Part, tc: u32) -> docling.do
 }
 
 /// Whether a cell holds more than one plain, unformatted paragraph.
-priv fn Conv.is_rich(c: Conv, d: docling.xml.Dom, tc: u32) -> bool {
+priv fn Conv.is_rich(c: Conv, x: Part, tc: u32) -> bool {
+    let d = x.dom
     let first = NONE
     let k = d.first(tc)
     while k != docling.xml.NONE {
@@ -172,7 +173,7 @@ priv fn Conv.is_rich(c: Conv, d: docling.xml.Dom, tc: u32) -> bool {
     if first == NONE { return false }
     let mask = c.scan(d, first)
     if mask & (HAS_BLIP | HAS_DRAWING) != 0 { return true }
-    if mask & HAS_BOX != 0 && c.has_box_text(d, first) { return true }
+    if mask & HAS_BOX != 0 && c.has_box_text(x, first) { return true }
     let r = d.child(first, c.t.r)
     while r != docling.xml.NONE {
         if run_format(d, c.t, r, false) != docling.doc.PLAIN { return true }
@@ -186,13 +187,14 @@ priv fn Conv.is_rich(c: Conv, d: docling.xml.Dom, tc: u32) -> bool {
 }
 
 /// Whether there is a text box or shape text below `node`.
-fn Conv.has_box_text(c: Conv, d: docling.xml.Dom, node: u32) -> bool {
+fn Conv.has_box_text(c: Conv, x: Part, node: u32) -> bool {
+    let d = x.dom
     for i in node + 1..d.end(node) {
         let n = d.name(i)
         if n == c.t.txbx_content { return true }
         if n == c.t.p && (d.inside(i, c.t.textbox) || d.inside(i, c.t.wps_txbx) || d.inside(i, c.t.wrap)) { return true }
         if n == c.t.at && d.inside(i, c.t.tx_body) { return true }
-        if n == c.t.body_pr && d.find(docling.xml.ROOT, c.t.at) != docling.xml.NONE { return true }
+        if n == c.t.body_pr && x.shapes { return true }
     }
     false
 }

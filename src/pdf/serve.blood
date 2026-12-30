@@ -86,6 +86,12 @@ priv fn talk(library: std.Result<str, docling.Error>, document: [u8], password: 
                 if slow.contains(no) && image is .Some(r) { keep_image(mut kept, no, move r) }
                 bytes
             },
+            ASK_PART => {
+                let place = std.bytes.Bytes.new()
+                if !fill(mut place, 16) { return false }
+                let part = Rect { l: f32.from_bits(std.bytes.load_u32_le(place, 0)), t: f32.from_bits(std.bytes.load_u32_le(place, 4)), r: f32.from_bits(std.bytes.load_u32_le(place, 8)), b: f32.from_bits(std.bytes.load_u32_le(place, 12)) }
+                read_raster(c, file, no, if slow.contains(no) { std.f32.min(scale, 1.0) } else { scale }, .Some(part)).map { move r => encode_raster(r) }
+            },
             _ => if kept.find({ k => k.0 == no }) is .Some((_, r)) { .Some(encode_raster(r)) }
                 else { read_raster(c, file, no, if slow.contains(no) { std.f32.min(scale, 1.0) } else { scale }).map { move r => encode_raster(r) } },
         }

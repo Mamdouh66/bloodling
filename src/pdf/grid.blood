@@ -1,0 +1,321 @@
+/// Finds the rows, the columns and the merged cells of a table from the places of its words and from its drawn lines,
+/// without a model.
+namespace docling.pdf
+
+/// Words of one line that stand close together.
+priv struct Piece {
+    /// Indexes of the words.
+    words: Vec<u32>
+    rect: Rect
+    /// The columns that it covers, the second one not included.
+    from: u64 = 0
+    to: u64 = 0
+}
+
+/// The pieces that stand in one row, from left to right.
+priv struct Line {
+    pieces: Vec<Piece>
+    t: f32
+    b: f32
+    /// That of most words. Small raised letters would move the one between `t` and `b`.
+    middle: f32
+}
+
+/// A range along one direction.
+@derive(Copy)
+priv struct Range { from: f32, to: f32 }
+
+/// The horizontal lines of a page or of a table, from top to bottom, and the vertical ones, each with its pieces joined.
+struct Rules { across: Vec<Rect>, down: Vec<Rect> }
+
+/// A page with more pieces of lines is a drawing.
+priv const MAX_PIECES: u64 = 2000
+
+fn rules_of(page: Page) -> Rules {
+    let across: Vec<Rect> = []
+    let down: Vec<Rect> = []
+    if page.rules.len() + page.bars.len() > MAX_PIECES { return Rules { across, down } }
+    for r in page.rules {
+        add_line(r, page.width, NEAR, mut across)
+        add_line(flip(r), page.height, NEAR, mut down)
+    }
+    for r in page.bars {
+        add_line(r, page.width, MAX_THICKNESS, mut across)
+        add_line(flip(r), page.height, MAX_THICKNESS, mut down)
+    }
+    let rules = Rules { across: joined(across), down: joined(down).map { r => flip(r) } }
+    rules.across.sort_by { a, b => compare(a.t, b.t) }
+    rules
+}
+
+/// The same with x and y swapped.
+priv fn flip(r: Rect) -> Rect { Rect { l: r.t, t: r.l, r: r.b, b: r.r } }
+
+/// The table that the words in `box` form, or nothing if they have no columns or no rows.
+fn grid_of(words: [TextCell], rules: Rules, box: Rect) -> Option<Grid> {
+    let across: Vec<Rect> = []
+    for r in rules.across { if r.t > box.t - 2.0 && r.t < box.b + 2.0 && r.l < box.r && r.r > box.l { across.push(r) } }
+    let down: Vec<Rect> = []
+    for r in rules.down { if r.l > box.l + 2.0 && r.l < box.r - 2.0 && r.t < box.b && r.b > box.t { down.push(r) } }
+    let lines = lines_of(words, down)
+    let columns = columns_of(lines, down, box)
+    if columns.len() < 2 { return .None }
+    for i in 0..lines.len() {
+        for k in 0..lines[i].pieces.len() {
+            let r = lines[i].pieces[k].rect
+            // A drawn line below several cells is no sign that one of them reaches over all of it.
+            let near = lines[i - std.num.min(i, 1)..std.num.min(i + 2, lines.len())]
+            let under: Vec<Rect> = []
+            for a in across {
+                if a.t < r.b - 2.0 || a.t > r.b + r.height() { continue }
+                if !near.any({ l => l.pieces.any({ p => (p.rect.r < r.l || p.rect.l > r.r) && p.rect.l < a.r && p.rect.r > a.l && p.rect.b < a.t + 2.0 }) }) { under.push(a) }
+            }
+            place(mut lines[i].pieces[k], columns, under)
+        }
+    }
+    let rows = rows_of(words, lines, across, columns, box)
+    if rows.len() < 2 { return .None }
+    .Some(cells_of(lines, rows, columns, across, words.len(), box))
+}
+
+/// Sort words into lines, and join those of a line that only a space separates.
+priv fn lines_of(words: [TextCell], down: [Rect]) -> Vec<Line> {
+    let order: Vec<u32> = []
+    for i in 0..words.len() { order.push(i.to_u32()) }
+    order.sort_by { a, b => compare(middle(words[a.to_u64()].rect, false), middle(words[b.to_u64()].rect, false)) }
+    let groups: Vec<(Rect, Vec<u32>)> = []
+    for id in order {
+        let r = words[id.to_u64()].rect
+        let last = groups.len()
+        if last > 0 {
+            let g = groups[last - 1].0
+            if std.f32.min(g.b, r.b) - std.f32.max(g.t, r.t) > 0.5 * std.f32.min(g.height(), r.height()) {
+                // The tallest word says where the line is.
+                if r.height() > g.height() { groups[last - 1].0 = r }
+                groups[last - 1].1.push(id)
+                continue
+            }
+        }
+        groups.push((r, [id]))
+    }
+    groups.map { g => line_of(words, g.1, down) }
+}
+
+priv fn line_of(words: [TextCell], ids: [u32], down: [Rect]) -> Line {
+    let sorted = ids.to_vec()
+    sorted.sort_by { a, b => compare(words[a.to_u64()].rect.l, words[b.to_u64()].rect.l) }
+    let line = Line { pieces: [], t: words[ids[0].to_u64()].rect.t, b: words[ids[0].to_u64()].rect.b, middle: middle(words[ids[ids.len() / 2].to_u64()].rect, false) }
+    for id in sorted {
+        let r = words[id.to_u64()].rect
+        line.t = std.f32.min(line.t, r.t)
+        line.b = std.f32.max(line.b, r.b)
+        let n = line.pieces.len()
+        if n > 0 {
+            let before = line.pieces[n - 1].rect
+            let split = down.any { d => d.l >= before.r - 1.0 && d.l <= r.l + 1.0 && d.t < r.b && d.b > r.t }
+            if !split && r.l - before.r <= 0.5 * std.f32.max(r.height(), before.height()) {
+                line.pieces[n - 1].rect = before.union(r)
+                line.pieces[n - 1].words.push(id)
+                continue
+            }
+        }
+        line.pieces.push(Piece { words: [id], rect: r })
+    }
+    line
+}
+
+/// Where the columns are: what the pieces cover together, without the few that span several columns.
+priv fn columns_of(lines: [Line], down: [Rect], box: Rect) -> Vec<Range> {
+    let edges: Vec<(f32, i32)> = []
+    let counted: i32 = 0
+    for l in lines {
+        // A line with a single piece can be the title of a group of rows.
+        if l.pieces.len() < 2 { continue }
+        counted += 1
+        for p in l.pieces { edges.push((p.rect.l, 1)); edges.push((p.rect.r, -1)) }
+    }
+    edges.sort_by { a, b => compare(a.0, b.0) }
+    let columns: Vec<Range> = []
+    let depth: i32 = 0
+    let spanning = counted / 8
+    for (x, step) in edges {
+        if depth == spanning && step > 0 { columns.push(Range { from: x, to: x }) }
+        depth += step
+        if depth == spanning && step < 0 { columns[columns.len() - 1].to = x }
+    }
+    // Columns with fewer entries than that.
+    for l in lines {
+        if l.pieces.len() < 2 { continue }
+        for p in l.pieces {
+            let near = columns.find_index { c => c.from < p.rect.r && p.rect.l < c.to }
+            // A wide space in a line of text starts no column.
+            if near.is_none() && !l.pieces.any({ q => q.rect.r < p.rect.l && p.rect.l - q.rect.r < p.rect.height() }) { columns.push(Range { from: p.rect.l, to: p.rect.r }) }
+        }
+    }
+    for d in down {
+        if d.height() < 0.5 * box.height() { continue }
+        let k = columns.find_index({ c => c.from < d.l - 1.0 && d.l + 1.0 < c.to }) ?? continue
+        columns.push(Range { from: d.l, to: columns[k].to })
+        columns[k].to = d.l
+    }
+    columns.sort_by { a, b => compare(a.from, b.from) }
+    columns
+}
+
+/// Find the columns that a piece covers. A line right below it, one of `under`, shows how far it reaches.
+priv fn place(mut p: Piece, columns: [Range], under: [Rect]) {
+    let reach = Range { from: p.rect.l, to: p.rect.r }
+    let width = columns[columns.len() - 1].to - columns[0].from
+    for r in under {
+        if r.l <= p.rect.l + 2.0 && r.r >= p.rect.r - 2.0 && r.width() < 0.9 * width { reach = Range { from: r.l, to: r.r } }
+    }
+    let best: u64 = 0
+    let most: f32 = -std.f32.INFINITY
+    for k in 0..columns.len() {
+        let shared = reach.shared(columns[k])
+        if shared > most { most = shared; best = k }
+    }
+    p.from = best
+    p.to = best + 1
+    while p.from > 0 && reach.covers(columns[p.from - 1]) { p.from -= 1 }
+    while p.to < columns.len() && reach.covers(columns[p.to]) { p.to += 1 }
+}
+
+priv fn Range.shared(a: Range, b: Range) -> f32 { std.f32.min(a.to, b.to) - std.f32.max(a.from, b.from) }
+
+/// Whether a piece reaches far enough into a column to belong to it too.
+priv fn Range.covers(r: Range, column: Range) -> bool { r.shared(column) > 0.4 * (column.to - column.from) }
+
+/// How many columns have something in a line.
+priv fn Line.filled(l: Line) -> u64 {
+    let n: u64 = 0
+    for p in l.pieces { n += p.to - p.from }
+    n
+}
+
+/// The rows of a table, as ranges of its lines.
+priv fn rows_of(words: [TextCell], lines: [Line], across: [Rect], columns: [Range], box: Rect) -> Vec<(u64, u64)> {
+    // The lines above each long rule.
+    let bands: Vec<(u64, u64)> = []
+    let from: u64 = 0
+    for r in across {
+        if r.width() < 0.5 * box.width() { continue }
+        let to = from
+        while to < lines.len() && 0.5 * (lines[to].t + lines[to].b) < r.t { to += 1 }
+        if to > from { bands.push((from, to)) }
+        from = to
+    }
+    if from < lines.len() { bands.push((from, lines.len())) }
+    // With a rule below each row nothing else counts.
+    let ruled = bands.len() >= 4 && lines.len() <= 3 * bands.len()
+    let rows: Vec<(u64, u64)> = []
+    for i in 0..bands.len() {
+        if i == 0 && bands.len() > 1 && bands[0].1 <= 5 { head_rows(lines, across, bands[0].1, mut rows) }
+        else if ruled { rows.push(bands[i]) }
+        else { body_rows(words, lines, bands[i], columns, mut rows) }
+    }
+    rows
+}
+
+/// The rows of the head: one, or more if a cell spans several columns.
+priv fn head_rows(lines: [Line], across: [Rect], end: u64, mut rows: Vec<(u64, u64)>) {
+    let from: u64 = 0
+    for i in 1..end {
+        let ruled = across.any { r => r.t > lines[i - 1].b - 2.0 && r.t < lines[i].t + 2.0 }
+        if ruled || lines[i - 1].pieces.any({ p => p.to - p.from > 1 }) {
+            rows.push((from, i))
+            from = i
+        }
+    }
+    rows.push((from, end))
+}
+
+/// The rows between two rules. A row has several lines if its cells do.
+priv fn body_rows(words: [TextCell], lines: [Line], band: (u64, u64), columns: [Range], mut rows: Vec<(u64, u64)>) {
+    let tight = std.f32.INFINITY
+    let height: f32 = 0.0
+    for i in band.0 + 1..band.1 {
+        tight = std.f32.min(tight, lines[i].middle - lines[i - 1].middle)
+        height = std.f32.max(height, lines[i].b - lines[i].t)
+    }
+    let loose = tight + 0.15 * height
+    let wide = false
+    for i in band.0 + 1..band.1 { if lines[i].middle - lines[i - 1].middle > loose { wide = true } }
+    let from = band.0
+    for i in band.0 + 1..band.1 {
+        let few = lines[i].filled() * 2 <= columns.len()
+        let (full, small) = wraps(words, lines[i - 1], lines[i], columns)
+        let later = lines[i].pieces[0].from > 0
+        // Without more space between the rows, only an empty first column or the text itself tells that a row goes on.
+        let goes_on = lines[i].middle - lines[i - 1].middle <= loose && if wide { few || (full > 0 && (small || later)) } else { (small && (later || full == lines[i].pieces.len())) || (few && later) }
+        if !goes_on {
+            rows.push((from, i))
+            from = i
+        }
+    }
+    rows.push((from, band.1))
+}
+
+/// How many cells of `b` can go on with a text of `a`, because their first word had no room there, and whether one of those
+/// starts with a small letter or with a word in brackets.
+priv fn wraps(words: [TextCell], a: Line, b: Line, columns: [Range]) -> (u64, bool) {
+    let (full, small): (u64, bool) = (0, false)
+    for p in b.pieces {
+        let first = words[p.words[0].to_u64()]
+        let up = a.pieces.find({ q => q.from == p.from && q.words.len() > 1 }) ?? continue
+        if up.rect.r + first.rect.width() <= columns[up.to - 1].to { continue }
+        full += 1
+        let c = docling.text.char_at(first.text, 0)
+        if is_lower(c) || (c == '(' && count_letters(first.text) > 0) { small = true }
+    }
+    (full, small)
+}
+
+/// Cells for all places, with the words in them.
+priv fn cells_of(lines: [Line], rows: [(u64, u64)], columns: [Range], across: [Rect], words: u64, box: Rect) -> Grid {
+    let grid = Grid { rows: rows.len().to_u32(), cols: columns.len().to_u32(), cells: [], words: Vec.filled(words, docling.doc.NONE) }
+    let head = across.any { r => r.width() >= 0.5 * box.width() && r.t > lines[rows[0].1 - 1].b - 2.0 && r.t < lines[rows[0].1].t + 2.0 }
+    // The cell above in each column, for cells that go over several rows.
+    let above = Vec.filled(columns.len(), docling.doc.NONE)
+    let filled = Vec.filled(columns.len(), false)
+    for i in 0..rows.len() {
+        let (from, to) = rows[i]
+        let top = if i == 0 { box.t } else { 0.5 * (lines[from - 1].b + lines[from].t) }
+        let bottom = if i + 1 == rows.len() { box.b } else { 0.5 * (lines[to - 1].b + lines[to].t) }
+        // The drawn lines between this row and the one above.
+        let between: Vec<Rect> = []
+        if i > 0 { for r in across { if r.t > lines[from - 1].middle && r.t < lines[from].middle { between.push(r) } } }
+        // The first column of the cell that each column belongs to.
+        let start: Vec<u64> = []
+        for k in 0..columns.len() { start.push(k) }
+        let used = Vec.filled(columns.len(), false)
+        for l in lines[from..to] { for p in l.pieces { for k in p.from..p.to { start[k] = std.num.min(start[k], start[p.from]); used[k] = true } } }
+        // A title of the rows below it.
+        if i > 0 && i + 1 < rows.len() && lines[to].pieces[0].from == 0 && used[0] && !used[1..].any({ u => u }) { for k in 0..columns.len() { start[k] = 0 } }
+        let ids: Vec<u32> = []
+        for k in 0..columns.len() {
+            if start[k] < k {
+                let id = ids[start[k]]
+                grid.cells[id.to_u64()].col_span = (k - start[k]).to_u32() + 1
+                grid.cells[id.to_u64()].rect.r = columns[k].to
+                ids.push(id)
+                continue
+            }
+            let up = above[k]
+            // No line between a cell and the one above it, but beside them.
+            if (filled[k] || !used[k]) && up != docling.doc.NONE && grid.cells[up.to_u64()].col_span == 1 && between.any({ r => r.width() > 0.3 * box.width() }) && !between.any({ r => columns[k].shared(Range { from: r.l, to: r.r }) > 0.5 * (columns[k].to - columns[k].from) }) {
+                grid.cells[up.to_u64()].row_span += 1
+                grid.cells[up.to_u64()].rect.b = bottom
+                used[k] = used[k] || filled[k]
+                ids.push(up)
+                continue
+            }
+            ids.push(grid.cells.len().to_u32())
+            grid.cells.push(GridCell { rect: Rect { l: columns[k].from, t: top, r: columns[k].to, b: bottom }, row: i.to_u32(), col: k.to_u32(), column_header: head && i == 0 })
+        }
+        for l in lines[from..to] { for p in l.pieces { for w in p.words { grid.words[w.to_u64()] = ids[p.from] } } }
+        above = ids
+        filled = used
+    }
+    grid
+}

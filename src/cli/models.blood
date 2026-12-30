@@ -10,7 +10,7 @@ namespace docling.cli
 priv struct Download {
     @cli.Command(short: "o", long: "output-dir", value_name: "DIR", help: "Folder for the files [default: BLOODLING_MODELS, or bloodling/models in ~/.cache]")
     dir: Option<str>,
-    @cli.Command(long: "ocr-lang", value_name: "LANG", help: "Also get the models that read text in this language, such as ru, ar or korean. Chinese, Japanese and most languages with Latin letters are always there")
+    @cli.Command(long: "ocr-lang", value_name: "LANG", help: "Also get the RapidOCR models that read text in this language, such as ru, ar or ko. Those for Chinese, Japanese and most languages with Latin letters always come, except on a Mac, which reads text without them: there, ch gets them")
     languages: Vec<str>,
     @cli.Command(long: "fast-tables", help: "Also get the smaller table model")
     fast_tables: bool,

@@ -21,10 +21,12 @@ An image is a page without any text in the file. A TIFF file can have several.
 | `areas`, `ocr` | the parts of a page that need OCR, and its text beside that of the file | `base_ocr_model.py` |
 | `turn` | turns pages that were scanned on their side or upside down | |
 | `prose` | joins lines to texts, finds list markers | `page_assemble_model.py`, `text_normalization.py`, `list_marker_processor.py` |
-| `order`, `separators` | reading order | `reading_order_rb.py` |
+| `order` | [reading order](#reading-order) | |
+| `separators` | drawn lines that divide a page | `reading_order_rb.py` |
 | `draft`, `document` | captions, footnotes, merged paragraphs, and the document | `readingorder_model.py` |
 | `legible` | finds pages whose text is in their pictures | |
-| `guess` | regions from the place and the font of the text: the simple mode | |
+| `guess` | the [fast mode](#the-fast-mode): regions from the place and the font of the text, without models | |
+| `strips`, `heads`, `floats`, `grid` | its paragraphs, its headings, its tables and figures, and the cells of a table from words and lines | |
 
 `src/image/` turns image files into pages: `scan` has the color, the orientation and the size of a page, `sheets` and `fax`
 read TIFF files, and `resample` makes images smaller or larger with the same pixels as Pillow 13.
@@ -38,8 +40,10 @@ The models for layout, tables and text recognition are in `src/models/`. [models
 | There is | PDF file | Image |
 |---|---|---|
 | PDFium and the models | the full mode | the full mode |
-| only PDFium | the simple mode, with a note on standard error | an error |
+| only PDFium | the fast mode, with a note on standard error | an error |
 | neither | an error | an error |
+
+`--fast` chooses the fast mode for PDF files also when the models are there. Images still use the full mode.
 
 In a folder, files that would be an error for this reason are left out, and the summary counts them.
 
@@ -81,11 +85,13 @@ time.
   a container, so in one with 2 GB this happens. The output is right, but `--threads 4` is faster there.
 - If several pages fail, the error is the one of the first.
 
-On a Mac with Apple silicon a model process needs about 330 MB for the layout, 660 MB from the first table on, and up to 1.2 GB with OCR for the scans we
-measured. On a Mac with 14 cores and 48 GB there are three. All processes together then took up to 4.9 GB for the 20 PDF
-files of Docling's tests, 3.6 GB with `--threads 8` and 2.0 GB with `--threads 4`. The system may count up to 150 MB more for the weights of the models, which are not copied but read from their
-files. The reader and the converter together stay below 200 MB for ordinary pages. They take 500 MB or more for an image
-without a resolution, such as a photo, because its page image has nearly 40 million pixels then.
+On a Mac with Apple silicon a model process needs about 330 MB for the layout and 660 MB from the first table on. For
+the scans we measured it was 0.6 GB with the text recognition of macOS, and up to 1.4 GB with RapidOCR. On a Mac with 14
+cores and 48 GB there are three. All processes together then took 3.0 GB for the 20 PDF files of Docling's tests, 2.3 GB
+with `--threads 8` and 1.3 GB with `--threads 4`. The system may count up to 150 MB more for the weights of the models,
+which are not copied but read from their files. The reader and the converter together stay below 200 MB for ordinary
+pages. They take 500 MB or more for an image without a resolution, such as a photo, because its page image has nearly 40
+million pixels then.
 
 | Limit | Value |
 |---|---|
@@ -102,8 +108,8 @@ without a resolution, such as a photo, because its page image has nearly 40 mill
 
 `--document-timeout` works as in Docling: when the time is over, the output has the pages that are ready, and a warning
 tells how many of how many. The exit code is still 0. Without a single page the file is an error. In a folder the time
-in which all pages of a file wait for other files does not count. In the simple mode the text of all pages comes first. If time runs out
-for the pictures after that, the warning says so.
+in which all pages of a file wait for other files does not count. In the fast mode the text of all pages comes first. If
+time runs out for the pictures after that, the warning says so.
 
 ## Page images
 
@@ -119,10 +125,62 @@ With Docling's own image our layout model finds exactly the regions that Docling
 have both. To measure the rest, we gave it Docling's image and ours for 176 pages of 76 other documents. 97.2 % of the
 regions are the same. With PDFium's usual drawing it was 94.9 %.
 
+Drawing once at 216 dpi and shrinking the result changes the layout even when the image has the right size.
+On the nine pages of `2206.01062.pdf` in Docling's tests, the separate drawing gave 289 candidate regions.
+After shrinking with a box filter, 31 of those had no match and 28 new ones appeared. We paired regions of
+the same kind once each, where the intersection covered at least 95 % of the union, before grouping the text.
+
 ## Tables
 
 TableFormer finds the rows, the columns and the cells, and the words of the page fill them. `--table-mode fast` uses a
 smaller model. As in Docling, a table that the model can make nothing of keeps its text as paragraphs.
+
+TableFormer reads the structure one tag at a time. It computes the keys and values for the picture once per
+table. Each decoder layer keeps the keys and values for earlier tags and adds only the new pair at each step.
+The boxes of up to four cells go through the model together. Tables on different pages can run in parallel.
+
+## Reading order
+
+Docling links each part of a page to its neighbours and follows the links. One box that is a little too wide is enough
+to send it into the wrong column. The boxes of OCR lines often are. Here the order has two rules (`order.blood`):
+
+- A part comes after the parts above it in its column. A drawn line across the page counts as a part.
+- If nothing stands beside the topmost part that is left, it is next. Otherwise the leftmost part is.
+
+A heading counts together with the text below it, and the caption of a table with its table. OCR lines don't make a
+region larger than the layout model saw it.
+
+We compared the text of 52 scans of article pages and of 30 articles as PDF files with that of the publisher. The scores
+are those of [the comparison](../tests/compat/pdf/sources.md), from 0 to 100.
+
+| | Text | Order |
+|---|---|---|
+| Scans, with Docling's rules and RapidOCR | 91.8 | 95.0 |
+| Scans, with the rules above and RapidOCR | 99.5 | 99.2 |
+| Articles, with Docling's rules | 92.4 | 91.9 |
+| Articles, with the rules above | 93.4 | 92.7 |
+
+No scan and no article got worse. Some of the gain in the articles comes from a sidebar on the first page. It now stands
+before the text, and not between its first and its second page.
+
+In 111 other PDF files and images the order of 98 of 714 pages changed. We looked at about half of them. Letters, reports,
+slides and papers were better or as good. In forms and invoices the names of all fields can now come before their values,
+where Docling had some of them in pairs. Columns are read from left to right also on pages in Arabic or Persian, as in Docling.
+
+## Headings
+
+Docling gives nearly all headings of a PDF file the same level. Here they have levels, with and without models
+(`heads.blood`):
+
+- A heading that starts with a number such as `2.1` has the level of that number.
+- For all others the look decides: size, weight, capitals, slant and font. A look is one level below the look that it most
+  often stands under in this document. A look that only one heading has, like that of a title, is above no other.
+- Text from OCR has no font. Without a number such headings are on the first level.
+
+There are five levels, so that Markdown never has more than six `#`.
+
+The layout model takes the names of parts of a figure for headings, such as `a. Picture of a table:`. If one that starts
+with a small letter stands right above a picture or a table, it is a paragraph here.
 
 ## Images
 
@@ -137,8 +195,8 @@ A page has the size in the file's resolution. Without one, a pixel is a point.
 
 ## Text recognition (OCR)
 
-The recognition is that of RapidOCR, see [models.md](models.md#text-recognition). As in Docling, only some parts of a PDF
-page go through it:
+On a Mac the system reads the text, and elsewhere RapidOCR, see [models.md](models.md#text-recognition-on-a-mac). As in
+Docling, only some parts of a PDF page go through it:
 
 - a region of the layout model with a bitmap in it,
 - a region without any text that can be seen. Many scans have an invisible text layer, which counts only where OCR finds
@@ -152,11 +210,12 @@ those of Docling's own code. The others have form fields, a bitmap inside a patt
 |---|---|
 | `--no-ocr` | leaves OCR out. It is faster, and pages without text in the file are empty |
 | `--force-ocr` | reads whole pages and ignores the text in the file. It is for files whose text is wrong |
-| `--ocr-lang LANG` | another script, see [models.md](models.md#languages) |
-| `--ocr-engine` | `rapidocr` is the only one. `auto` means the same |
+| `--ocr-lang LANG` | the language, see [models.md](models.md#languages) |
+| `--ocr-engine` | `ocrmac` is the text recognition of macOS, and `rapidocr` works everywhere. `auto` takes `ocrmac` on a Mac |
 
 OCR takes most of the time of a scan. On a Mac with Apple silicon, two pages with two columns of small print took 6
-seconds with OCR and 0.7 without.
+seconds with RapidOCR and 0.7 without OCR. For the [scan of nine pages](../README.md#pdf-files-and-scans) macOS took
+half as long as RapidOCR.
 
 ## Turned pages
 
@@ -171,7 +230,8 @@ places in the JSON, the size of the page and the pictures are those of the page 
 
 We turned eight pages of PDF files by 90, 180 and 270 degrees, among them pages with two columns and with tables. The 21
 images of seven pages have the text, the tables and the boxes of the upright page, apart from four characters. The eighth is
-in Korean, which needs `--ocr-lang`: without it too little can be read to see the direction.
+in Korean, which needs `--ocr-lang` with RapidOCR: without it too little can be read to see the direction. With the text
+recognition of macOS we turned nine scans, and all 27 images have at least 99.8 % of the text of the upright page.
 
 Pages with vertical Japanese or Chinese are turned too. Their columns then follow each other from right to left, as they
 are read. Otherwise they come from left to right.
@@ -196,26 +256,44 @@ report, and two pages with other text that the model takes for a picture. One of
 with the text. Of 61 pages that we drew as pictures, it adds text on two slides and a cheat sheet.
 
 The lines keep the order of the file, or that of text recognition, which goes from row to row. So columns beside each other
-in a photo are mixed line by line. Docling's rules for the reading order would keep some columns together, but they pull
-the rows of tables apart and put the titles of slides in the middle.
+in a photo are mixed line by line. The rules for the reading order would keep columns together, but they pull the rows of
+tables apart.
 
-## The simple mode
+## The fast mode
 
-Without models, `guess.blood` finds the regions. It knows the size and the weight of most of the text in the file.
-Larger or bolder short blocks become headings, blocks that start with a marker list items. Lines at the top or bottom that
-several pages share become page headers and footers. Everything after the regions is the same code as with models.
+`--fast` reads a PDF file without any model. It looks for prose first: wide lines in the font of most of the text. What lies
+between prose, captions and drawn lines is a table, a figure or small print.
 
-It has clear limits, and the program says on standard error that this mode was used:
+- Headings are short blocks that are larger or bolder than most text, or in another font than the text below them.
+- Tables need drawn lines. Rows and columns come from the lines and from how the words are aligned. Cells can span columns
+  and rows.
+- Text inside a figure stays out of the paragraphs. That includes small text less than four lines away from it, such as an
+  address above it.
+- Lines at the top or bottom that several pages share become page headers and footers.
+- Pages whose text runs up or down are turned.
 
-- It finds no tables. Their text comes out as paragraphs, cell by cell.
-- The text inside drawn figures, such as the axes of a chart, comes out as paragraphs. Bitmaps become pictures.
-- All headings have the same level, as in Docling's default.
+Everything after the regions is the same code as with models. These files come out badly:
+
+- Pages with hardly any readable text: scans, also with a stamp or a page number on them, and pages whose font does not say
+  what its characters are. If all pages are like that, the file is an error that names the full mode. Otherwise the output
+  has what can be read, and a warning names the pages.
+- Tables without lines come out as paragraphs. In tables with few lines, rows can be split or joined.
+- Tax forms, slides and cheat sheets with many small boxes keep their text, but often in the wrong groups.
+- Formulas and program code are plain text.
+
+On articles of journals its scores are [as good as those of the full mode](#against-the-publishers-text) or better, because
+the lines of their tables are drawn and their headings are set in bold. Part of the lead in text and order comes from the
+comparison itself: the fast mode calls more of the small print on first pages a footnote, and footnotes don't count there.
 
 ## Differences from Docling
 
 - The JSON has no images of whole pages.
-- OCR is always RapidOCR. Docling on a Mac uses the recognition of macOS, unless you pass `--ocr-engine rapidocr`.
+- On a Mac, OCR finds out the language of the text. Docling reads all of it as English, unless you pass `--ocr-lang`.
 - Markdown, HTML, text and chunks have the [text in pictures](#text-in-pictures) if a page has little else.
+- The [reading order](#reading-order) has other rules.
+- [Headings](#headings) have levels.
+- A table or a picture between two list items ends the list. In Docling the items after it come before it.
+- A caption finds its picture or table also if there is text on the edge of the picture in between, such as a label.
 - Pages that were scanned on their side or upside down [are turned](#turned-pages) before the models see them. Docling has an
   option for that, `detect_orientation`, which is off.
 - Where two parts for OCR overlap, Docling can have a line twice, or once more cut off. Here it is there once.
@@ -223,8 +301,7 @@ It has clear limits, and the program says on standard error that this mode was u
 - Docling reads images up to 179 million pixels. The limit here is 67 million.
 - Pillow gives noise or an error for some uncompressed TIFF files with a plane for each color. Here they are read.
 - A turned TIFF page whose resolution differs in width and height keeps its proportions. In Docling it is stretched.
-- `--ocr-lang` takes several languages only if one recognition model reads them all, as in `en,fr`. Docling uses the first
-  one and warns.
+- With RapidOCR, `--ocr-lang` takes several languages only if one model reads them all. Docling uses the first one and warns.
 - A soft hyphen at the end of a line joins the halves of the word. Docling keeps it in some texts, with a space after it.
 - Where a font names a character only by its glyph, such as `SM590000`, Docling prints that name. Here it is the character
   that PDFium knows, or a replacement character.
@@ -243,8 +320,8 @@ published results don't have.
 
 | File | Text | Order | Headings | Lists | Table cells | Text in cells | Pictures |
 |---|---|---|---|---|---|---|---|
-| 2203.01017v2 | 100 | 100 | 100 | 98 | 97 | 96 | 100 |
-| 2206.01062 | 100 | 100 | 100 | 100 | 100 | 100 | 100 |
+| 2203.01017v2 | 100 | 100 | 98 | 98 | 97 | 96 | 100 |
+| 2206.01062 | 97 | 98 | 100 | 100 | 100 | 100 | 100 |
 | 2305.03393v1-pg9 | 100 | 100 | 100 | - | 100 | 100 | - |
 | 2305.03393v1 | 100 | 100 | 100 | 100 | 100 | 100 | 100 |
 | acroform_sample | 89 | 91 | - | - | - | - | - |
@@ -257,13 +334,16 @@ published results don't have.
 | picture_classification | 100 | 100 | 100 | - | - | - | 100 |
 | redp5110_sampled | 99 | 99 | 100 | 31 | 97 | 51 | 100 |
 | right_to_left_01 | 95 | 95 | 100 | - | - | - | - |
-| right_to_left_02 | 94 | 85 | - | - | - | - | - |
+| right_to_left_02 | 93 | 84 | - | - | - | - | - |
 | right_to_left_03 | 99 | 92 | 25 | 0 | 100 | 6 | 100 |
-| table_misidentified_as_form | 95 | 98 | 100 | 100 | 100 | 100 | 100 |
+| table_misidentified_as_form | 85 | 86 | 100 | 100 | 100 | 100 | 100 |
 | table_mislabeled_as_picture | 60 | 77 | - | 33 | 24 | 0 | - |
-| **mean, full mode** | 96 | 96 | 95 | 76 | 92 | 75 | 100 |
-| mean, simple mode | 72 | 79 | 58 | 38 | 0 | 0 | 40 |
+| **mean, full mode** | 95 | 95 | 95 | 76 | 92 | 75 | 100 |
+| mean, fast mode | 81 | 85 | 62 | 50 | 50 | 31 | 61 |
 | mean, Docling itself | 98 | 97 | 89 | 90 | 99 | 95 | 100 |
+
+The published results have Docling's [reading order](#reading-order), so another one costs points here even where it is right.
+The score for headings compares their text, but not their levels, because Docling gives all of them the same one.
 
 The low scores have these reasons:
 
@@ -277,24 +357,57 @@ The low scores have these reasons:
 
 ### Against the publisher's text
 
-Docling's output is not the truth. For the tables in the [README](../README.md#pdf-files-and-scans) we took 30 articles of
-six journals, five from each, with an open license and the XML of the publisher: Journal of Open Source Software, Journal of
-Open Source Education, PLOS ONE, PLOS Computational Biology, BMC Public Health and Journal of Medical Case Reports. Both
-programs ran with their default options, Docling 2.159.2 on macOS.
+Docling's output is not the truth. So we took 60 articles of six journals, ten from each, with an open license and the XML of
+the publisher: Journal of Open Source Software, Journal of Open Source Education, PLOS ONE, PLOS Computational Biology, BMC
+Public Health and Journal of Medical Case Reports. 30 of them, the open ones, were in view while we worked. The other 30 were
+held back. When the code was final, an agent that had not worked on it converted and scored them once. The tables in the
+[README](../README.md#pdf-files-and-scans) are from this held half. All programs ran with their default options, Docling
+2.159.2 on macOS 26.5.2.
+
+| Open / held articles | Docling | Bloodling | Bloodling `--fast` |
+|---|---:|---:|---:|
+| Text | 92.5 / 93.8 | 93.4 / 95.2 | 95.4 / 96.7 |
+| Words, in any order | 95.2 / 95.7 | 95.7 / 96.5 | 96.6 / 97.4 |
+| Order | 91.9 / 93.0 | 92.7 / 94.3 | 94.5 / 96.0 |
+| Headings of the article that are found | 94.8 / 95.5 | 93.4 / 95.1 | 92.7 / 92.6 |
+| Headings found that are in the article | 88.1 / 86.4 | 95.4 / 96.3 | 98.0 / 97.6 |
+| Headings with the right level | 56.5 / 58.0 | 94.2 / 93.8 | 95.0 / 94.7 |
+| List items, 12 / 7 articles | 61.5 / 55.6 | 64.6 / 65.4 | 72.0 / 68.8 |
+| Grid of tables, 20 / 18 articles | 75.7 / 79.1 | 76.4 / 80.2 | 89.1 / 81.9 |
+| Text in table cells, 20 / 18 articles | 66.0 / 65.4 | 66.8 / 66.7 | 79.8 / 65.9 |
+
+| Open / held scans, 52 each | Docling | Docling with RapidOCR | Bloodling | Bloodling with RapidOCR |
+|---|---:|---:|---:|---:|
+| Text | 98.9 / 96.8 | 93.0 / 89.9 | 99.6 / 99.3 | 99.5 / 98.7 |
+| Words, in any order | 99.0 / 98.5 | 99.3 / 98.6 | 98.9 / 98.5 | 99.4 / 98.6 |
+| Order | 98.4 / 96.7 | 95.5 / 92.7 | 98.8 / 97.9 | 99.2 / 97.9 |
 
 - **Text** is 100 minus the share of characters that would have to change to get the publisher's text. It counts from the
-  first heading to the end of the text, without captions, footnotes and tables. For eight articles the comparison starts too
-  early, which costs both programs about three points.
+  first heading to the end of the text, without captions, footnotes and tables. For some articles the comparison starts too
+  early, which costs all programs about the same.
 - **Order** is the longest sequence of words that both have in common.
-- **Headings** and **list items** must have the same text. With their level only 56 of 100 headings are right in both
-  programs, because Docling gives nearly all headings of a file the same level.
+- **Headings** and **list items** must have the same text.
 - **Grid** compares the size of a table, its merged cells and which cells are neighbors.
+- Lists and tables count only for articles that have them. In six of the held articles without lists Docling finds some, and
+  the fast mode in one. Docling and the full mode find a table in one article that has none.
 
-The scans are pages of 20 of these articles, drawn with 200 and 300 dots per inch, some of them turned by a degree and with
-noise. The scripts and the list of articles are not in this version. They will come with the next one.
+How sure is this? We drew new samples from the 30 held articles, over and over, and looked at the middle 95 % of the results.
+Against Docling, the full mode is better by 0.4 to 2.5 points for text, 0.2 to 2.5 for order, 26 to 46 for headings with their
+level, and 2 to 21 for list items. For tables and for headings that are found, the results go both ways or are equal. The
+fast mode is better by 1.5 to 4.3 points for text and finds 1 to 5 points fewer headings. Its lead for tables on the open
+articles did not show again on the held ones. On held scans the full mode is better by 0.2 to 5.4 points for text and by 0
+to 2.9 for order.
+
+What this does not show: other kinds of documents, and other languages than English. For 78 more PDF files that we held back,
+such as invoices, forms, slides and papers, there is only Docling's output to compare with, without OCR. The text of the full
+mode agrees with it by 83 of 100, that of the fast mode by 60. Where Docling finds 32 tables in five invoices, the fast mode
+finds 9, and 10 instead of 32 in five files made of tables. It refuses 8 of the 78 files, and the full mode refuses 1.
+
+The scans are pages of 20 articles of each half, drawn with 200 and 300 dots per inch. Six of the pages are there again,
+turned by a degree and with noise. [tests/compat/pdf/sources.md](../tests/compat/pdf/sources.md) has the list, the method and the commands.
 
 ### Replay
 
-`tests/compat/pdf_replay.py` runs the steps after the layout model on what Docling recorded for ten pages. The regions,
-the reading order and the document are equal on all ten. `tests/compat/pdf_cells.py` compares the words and lines with
-those of docling-parse: 99.2 % of 52,501 words are the same.
+`tests/compat/pdf_replay.py` runs the steps after the layout model on what Docling recorded for ten pages. Five documents
+are equal. In two only the boxes of OCR text differ, in one only the order, and in two both.
+`tests/compat/pdf_cells.py` compares the words and lines with those of docling-parse: 99.2 % of 52,501 words are the same.

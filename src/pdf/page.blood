@@ -19,6 +19,8 @@ pub struct Page {
     /// Drawn horizontal and vertical lines, and boxes around connected drawings that can be seen.
     pub rules: Vec<Rect>
     pub shapes: Vec<Rect>
+    /// Filled boxes that are as thin as a line. In `shapes` they are part of the box around all that they touch.
+    pub bars: Vec<Rect> = []
     pub links: Vec<Link>
 }
 
@@ -551,8 +553,10 @@ priv fn read_page(c: Calls, document: u64, no: u32, described: std.BTreeMap<str,
         Native.drop(c.close_text, text)
     }
     let t = page_text(pool, mut glyphs)
+    let bars: Vec<Rect> = []
+    for r in d.shapes { if (r.width() <= MAX_THICKNESS || r.height() <= MAX_THICKNESS) && bars.len() < MAX_RULES { bars.push(r) } }
     .Some(Page {
         no, width: f.width, height: f.height, lines: t.lines, styles: t.styles, words: t.words, fonts: fonts.known
-        bitmaps: d.bitmaps, rules: d.rules, shapes: connected(d.shapes), links: read_links(c, document, page, f)
+        bitmaps: d.bitmaps, rules: d.rules, shapes: connected(d.shapes), bars, links: read_links(c, document, page, f)
     })
 }

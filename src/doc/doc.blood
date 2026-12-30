@@ -139,6 +139,8 @@ pub struct Table {
 pub struct Link {
     pub node: u32
     pub next: u32 = NONE
+    /// The end of the list. Only the first entry keeps it.
+    pub last: u32 = NONE
     /// Character range of a comment target; used only if `ranged`.
     pub ranged: bool = false
     pub from: u32 = 0
@@ -159,6 +161,8 @@ pub struct Prov {
     pub from: u32 = 0
     pub to: u32 = 0
     pub next: u32 = NONE
+    /// The end of the list. Only the first entry keeps it.
+    pub last: u32 = NONE
 }
 
 @derive(Copy)
@@ -512,11 +516,10 @@ pub fn Doc.set_image(mut d: Doc, id: u32, move bytes: Vec<u8>, mime: [u8], width
 
 priv fn Doc.append_link(mut d: Doc, head: u32, link: Link) -> u32 {
     let at = d.links.len().to_u32()
-    d.links.push(link)
+    d.links.push(Link { last: at, ..link })
     if head == NONE { return at }
-    let i = head
-    while d.links[i.to_u64()].next != NONE { i = d.links[i.to_u64()].next }
-    d.links[i.to_u64()].next = at
+    d.links[d.links[head.to_u64()].last.to_u64()].next = at
+    d.links[head.to_u64()].last = at
     head
 }
 
@@ -547,15 +550,14 @@ pub fn Doc.add_comment_ref(mut d: Doc, target: u32, comment: u32, ranged: bool, 
 
 pub fn Doc.add_prov(mut d: Doc, id: u32, prov: Prov) {
     let at = d.provs.len().to_u32()
-    d.provs.push(prov)
+    d.provs.push(Prov { last: at, ..prov })
     let h = d.nodes[id.to_u64()].prov
     if h == NONE {
         d.nodes[id.to_u64()].prov = at
         return
     }
-    let i = h
-    while d.provs[i.to_u64()].next != NONE { i = d.provs[i.to_u64()].next }
-    d.provs[i.to_u64()].next = at
+    d.provs[d.provs[h.to_u64()].last.to_u64()].next = at
+    d.provs[h.to_u64()].last = at
 }
 
 pub fn Doc.add_page(mut d: Doc, no: u32, width: f64, height: f64) {

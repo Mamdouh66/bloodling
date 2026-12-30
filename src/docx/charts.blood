@@ -4,6 +4,8 @@ namespace docling.docx
 /// Upstream's limits.
 priv const MAX_CELLS: u64 = 100_000
 priv const MAX_CATEGORY_LEVELS: u64 = 16
+/// Drawings can name the same chart again and again. Then its data is in the document that often.
+priv const MAX_DATA: u64 = 4_000_000
 
 /// A column of the data table. Missing points are absent spans.
 priv struct Column { name: docling.doc.Span, values: Vec<docling.doc.Span> }
@@ -22,6 +24,7 @@ fn Conv.chart(mut c: Conv, id: [u8]) -> u32 fails { docling.Error } {
     if d.len() == 0 { return c.add_picture(parent, false) }
     let kind = c.chart_kind(d)
     let table = c.chart_table(d)
+    if c.doc.cells.len() > MAX_DATA { fail docling.Error.TooLarge { what: "data of charts" } }
     let title = c.chart_title(d)
     let caption = NONE
     if title.len() > 0 { caption = c.add_text(.Caption, title, parent) }

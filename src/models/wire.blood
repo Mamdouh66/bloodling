@@ -150,18 +150,24 @@ priv fn take_grid(body: [u8]) -> Option<docling.pdf.Grid> {
     .Some(g)
 }
 
-/// A question about text: the language, and the areas to read. The page follows.
-priv fn put_areas(mut out: std.bytes.Bytes, language: str, areas: [docling.pdf.Rect]) {
-    docling.pdf.put_text(mut out, language)
+/// A question about text: who may read it, the languages, and the areas to read. The page follows.
+priv fn put_areas(mut out: std.bytes.Bytes, o: Options, areas: [docling.pdf.Rect]) {
+    out.push_byte(if o.vision { 1 } else { 0 })
+    out.push_byte(if o.rapidocr { 1 } else { 0 })
+    docling.pdf.put_text(mut out, o.languages)
     out.push_u32_le(areas.len().to_u32())
     for a in areas { docling.pdf.put_rect(mut out, a) }
 }
 
-priv fn take_areas(mut r: std.bytes.Reader) -> Option<(str, Vec<docling.pdf.Rect>)> {
-    let language = docling.pdf.take_text(mut r) ?? return .None
+priv fn take_areas(mut r: std.bytes.Reader) -> Option<(Options, Vec<docling.pdf.Rect>)> {
+    let options = Options {
+        vision: (r.u8() ?? return .None) == 1
+        rapidocr: (r.u8() ?? return .None) == 1
+        languages: docling.pdf.take_text(mut r) ?? return .None
+    }
     let areas: Vec<docling.pdf.Rect> = []
     for _ in 0..r.u32_le() ?? return .None { areas.push(take_rect(mut r) ?? return .None) }
-    .Some((language, areas))
+    .Some((options, areas))
 }
 
 priv fn put_cells(mut out: std.bytes.Bytes, cells: [docling.pdf.TextCell]) {

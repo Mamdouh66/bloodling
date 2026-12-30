@@ -30,6 +30,8 @@ priv fn marker(s: str) -> str {
 
 priv fn item(id: u32, l: f32, t: f32, r: f32, b: f32) -> Item { Item { id, rect: Rect { l, t, r, b } } }
 
+priv fn heading(id: u32, l: f32, t: f32, r: f32, b: f32) -> Item { Item { id, rect: Rect { l, t, r, b }, label: .SectionHeader } }
+
 priv fn part(label: docling.doc.Label, t: f32, b: f32) -> Part {
     Part {
         label, page: 1, rect: Rect { l: 0.0, t, r: 100.0, b }, text: "", children: [], inner: [], table: .None, image: [], captions: [], footnotes: [], merged: []
@@ -119,9 +121,45 @@ test "list markers end before a space" {
 
 test "a page with two columns is read column by column" {
     // A heading over both columns, the right column, the left one, and a line of text below both.
-    let items = [item(0, 50.0, 50.0, 550.0, 70.0), item(1, 310.0, 100.0, 550.0, 200.0), item(2, 310.0, 210.0, 550.0, 300.0)
-        item(3, 50.0, 100.0, 290.0, 180.0), item(4, 50.0, 190.0, 290.0, 300.0), item(5, 50.0, 400.0, 550.0, 420.0)]
-    assert read_order(items, [], 600.0, 800.0) == [0, 3, 4, 1, 2, 5]
+    assert read_order([item(0, 50.0, 50.0, 550.0, 70.0), item(1, 310.0, 100.0, 550.0, 200.0), item(2, 310.0, 210.0, 550.0, 300.0)
+        item(3, 50.0, 100.0, 290.0, 180.0), item(4, 50.0, 190.0, 290.0, 300.0), item(5, 50.0, 400.0, 550.0, 420.0)]) == [0, 3, 4, 1, 2, 5]
+    // Headings beside each other, and a line of the right column beside a gap in the left one.
+    assert read_order([heading(0, 50.0, 50.0, 100.0, 60.0), heading(1, 310.0, 50.0, 360.0, 60.0), item(2, 50.0, 70.0, 290.0, 200.0)
+        item(3, 310.0, 70.0, 550.0, 215.0), item(4, 310.0, 220.0, 550.0, 230.0), item(5, 50.0, 250.0, 290.0, 400.0)]) == [0, 2, 5, 1, 3, 4]
+}
+
+test "a line across the page ends its columns" {
+    let line = Item { id: docling.doc.NONE, rect: Rect { l: 50.0, t: 200.0, r: 550.0, b: 200.0 } }
+    let parts: Vec<Item> = [item(0, 50.0, 100.0, 290.0, 190.0), item(1, 310.0, 100.0, 550.0, 190.0), item(2, 50.0, 210.0, 290.0, 300.0), item(3, 310.0, 210.0, 550.0, 300.0)]
+    assert read_order(parts.clone()) == [0, 2, 1, 3]
+    parts.push(line)
+    assert read_order(parts) == [0, 1, 2, 3]
+}
+
+test "what has nothing beside it is read from top to bottom" {
+    // The title of an article, its author at the right, and a narrow heading over the text at the left.
+    assert read_order([item(0, 200.0, 50.0, 400.0, 70.0), item(1, 350.0, 80.0, 400.0, 90.0), heading(2, 150.0, 120.0, 200.0, 130.0)
+        item(3, 50.0, 140.0, 290.0, 300.0), item(4, 310.0, 120.0, 550.0, 300.0)]) == [0, 1, 2, 3, 4]
+    // A title, and a sidebar that starts beside the text.
+    assert read_order([item(0, 200.0, 50.0, 550.0, 70.0), heading(1, 200.0, 90.0, 260.0, 100.0), item(2, 200.0, 110.0, 550.0, 200.0)
+        item(3, 200.0, 210.0, 550.0, 400.0), item(4, 50.0, 150.0, 180.0, 160.0), item(5, 50.0, 170.0, 180.0, 250.0)]) == [0, 4, 5, 1, 2, 3]
+}
+
+test "a caption stays with the table below two columns" {
+    let items: Vec<Item> = [item(0, 50.0, 50.0, 290.0, 300.0), item(1, 310.0, 50.0, 550.0, 300.0)]
+    items.push(Item { id: 2, rect: Rect { l: 50.0, t: 320.0, r: 200.0, b: 330.0 }, label: .Caption })
+    items.push(Item { id: 3, rect: Rect { l: 50.0, t: 335.0, r: 550.0, b: 500.0 }, label: .Table })
+    assert read_order(items) == [0, 1, 2, 3]
+}
+
+test "a line of OCR that reaches into the next column does not make its region wider" {
+    let page = page_of([line("Right", 288.0, 100.0, 540.0, 110.0), line("half.", 304.0, 112.0, 400.0, 122.0)
+        line("Left", 55.0, 100.0, 294.0, 110.0), line("and across", 55.0, 112.0, 540.0, 122.0)])
+    for i in 0..page.lines.len() { page.lines[i].ocr = true }
+    let layout = arrange(page, [named(.Text, 56.0, 100.0, 291.0, 122.0, 0.9), named(.Text, 304.0, 100.0, 539.0, 122.0, 0.9)])
+    assert layout.top.len() == 2
+    for id in layout.top { assert layout.clusters[id.to_u64()].rect.width() <= 235.0 }
+    assert markdown(page, layout)?.starts_with("Left")
 }
 
 test "a caption goes to the nearer picture, but gives way to one without a choice" {
@@ -132,6 +170,10 @@ test "a caption goes to the nearer picture, but gives way to one without a choic
     let two: Vec<Part> = [part(.Picture, 0.0, 100.0), part(.Caption, 130.0, 140.0), part(.Picture, 145.0, 200.0), part(.Caption, 201.0, 210.0)]
     pair_captions(mut two, [0, 1, 2, 3])
     assert two[0].captions == [1] && two[2].captions == [3]
+    // The label of an axis was found as a paragraph.
+    let three: Vec<Part> = [part(.Picture, 0.0, 100.0), part(.Text, 95.0, 105.0), part(.Caption, 110.0, 120.0)]
+    pair_captions(mut three, [0, 1, 2])
+    assert three[0].captions == [2]
 }
 
 test "a line belongs to the region that covers most of it, and text outside of all regions stays" {
@@ -160,8 +202,17 @@ priv fn markdown(page: Page, layout: Layout) -> str fails { docling.Error } {
     for _ in layout.top { tables.push(.None); images.push([]) }
     draft.add_page(page, layout, tables, images)
     draft.merge()
+    draft.set_levels()
     let doc = draft.build(docling.Info { filename: "a.pdf", dir: "" }, "application/pdf")
     docling.markdown.write(doc, docling.markdown.Options {})?.into_str_lossy()
+}
+
+test "headings that a model found get levels, and the name of a part of a figure is none" {
+    for (text, picture, md) in [("b. With noise:", 122.0f32, "b. With noise:"), ("b. With noise:", 300.0, "## b. With noise:"), ("2.1 Noise", 122.0, "### 2.1 Noise"), ("(b) Noise", 122.0, "(b) Noise"), ("Noise", 122.0, "## Noise")] {
+        let page = page_of([line(text, 50.0, 100.0, 120.0, 110.0)])
+        let layout = arrange(page, [named(.SectionHeader, 50.0, 100.0, 120.0, 110.0, 0.9), named(.Picture, 50.0, picture, 300.0, picture + 90.0, 0.9)])
+        assert markdown(page, layout)? == "$md\n\n<!-- image -->"
+    }
 }
 
 test "regions become parts as Docling makes them, on the page of acroform_sample.pdf" {
@@ -270,7 +321,7 @@ test "drawings that touch, also over others, get one box" {
     assert found.len() == 2 && found[0].l == 0.0 && found[0].r == 30.0 && found[0].b == 25.0 && found[1].l == 50.0
 }
 
-test "the simple mode finds headings, columns, paragraphs over a column break, lists and page numbers" {
+test "the fast mode finds headings, columns, paragraphs over a column break, lists and page numbers" {
     let lines: Vec<TextCell> = [
         line("A Title", 50.0, 150.0, 200.0, 170.0)
         line("Left text starts here and", 50.0, 200.0, 280.0, 210.0)
@@ -280,18 +331,19 @@ test "the simple mode finds headings, columns, paragraphs over a column break, l
         line("2. Second item", 320.0, 242.0, 420.0, 252.0)
         line("7", 300.0, 780.0, 306.0, 790.0)
     ]
-    let pages = [page_of(lines)]
-    let layouts = guess(pages)
-    assert markdown(pages[0], layouts[0])? == "## A Title\n\nLeft text starts here and ends in the middle of a word.\n\n1. First item\n2. Second item"
+    let pages: Vec<Page> = [page_of(lines)]
+    let layouts = guess(mut pages)
+    assert markdown(pages[0], layouts[0].layout)? == "## A Title\n\nLeft text starts here and ends in the middle of a word.\n\n1. First item\n2. Second item"
 }
 
 test "an answer of the reader that is cut short is refused" {
     let page = page_of([line("Some text", 50.0, 150.0, 200.0, 170.0)])
     page.links.push(Link { rect: Rect { l: 1.0, t: 2.0, r: 3.0, b: 4.0 }, uri: "https://example.com/" })
     page.rules.push(Rect { l: 1.0, t: 2.0, r: 3.0, b: 2.0 })
+    page.bars.push(Rect { l: 5.0, t: 2.0, r: 9.0, b: 2.5 })
     let bytes = encode_page(page)
     let same = decode_page(bytes) ?? page_of([])
-    assert same.lines[0].text == "Some text" && same.links[0].uri == "https://example.com/" && same.rules.len() == 1
+    assert same.bars[0].l == 5.0 && same.lines[0].text == "Some text" && same.links[0].uri == "https://example.com/" && same.rules.len() == 1
     for n in 0..bytes.len() { assert decode_page(bytes.view_range(0, n)).is_none() }
     let longer = std.bytes.Bytes.from_vec(bytes.view_of().to_vec())
     longer.push_byte(0)
@@ -376,14 +428,14 @@ test "an image with fewer pixels than the models want is one of a smaller page" 
     assert (place.scaled(share).l - 100.0).abs() < 0.01 && (back.l - 300.0).abs() < 0.01 && (back.b - 1.0).abs() < 0.001
 }
 
-test "a line of spaces at the start of a paragraph does no harm in the simple mode" {
-    let layouts = guess([page_of([line("   ", 40.0, 300.0, 200.0, 310.0), line("Some text that goes on", 40.0, 312.0, 200.0, 322.0)])])
-    assert layouts[0].top.len() > 0
+test "a line of spaces at the start of a paragraph does no harm in the fast mode" {
+    let pages: Vec<Page> = [page_of([line("   ", 40.0, 300.0, 200.0, 310.0), line("Some text that goes on", 40.0, 312.0, 200.0, 322.0)])]
+    let layouts = guess(mut pages)
+    assert layouts[0].layout.top.len() > 0
 }
 
-test "only in a form does other text end a list" {
-    // As in `readingorder_model.py` of Docling, which starts a new list group there and nowhere else.
-    for (label, lists) in [(docling.doc.Label.Form, 2u64), (.KeyValueRegion, 1)] {
+test "a picture between two list items ends a list" {
+    for label in [docling.doc.Label.Form, .KeyValueRegion] {
         let draft = Draft.new()
         draft.sheets = [Sheet { no: 1, width: 100.0, height: 100.0 }]
         draft.parts = [part(label, 0.0, 90.0), part(.ListItem, 0.0, 10.0), part(.Picture, 20.0, 30.0), part(.ListItem, 40.0, 50.0)]
@@ -393,6 +445,6 @@ test "only in a form does other text end a list" {
         assert docling.markdown.write(doc, docling.markdown.Options {})?.len() > 0
         let count: u64 = 0
         for n in doc.nodes { if n.label == .List { count += 1 } }
-        assert count == lists
+        assert count == 2
     }
 }

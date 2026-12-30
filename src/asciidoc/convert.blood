@@ -642,14 +642,17 @@ priv fn wrap_item(mut doc: docling.doc.Doc, item_id: u32, line: [u8]) -> bool {
         || is_caption(line) {
         return false
     }
-    let old_span = doc.nodes[item_id.to_u64()].text
-    let old_bytes = make_bytes(doc.get(old_span))
-    let lines: Vec<std.bytes.Bytes> = []
-    lines.push(old_bytes)
-    lines.push(make_bytes(stripped))
-    let joined = join_lines(lines)
-    doc.set_text(item_id, joined.view_of())
-    doc.set_orig(item_id, joined.view_of())
+    let old = doc.nodes[item_id.to_u64()].text
+    let text = doc.get(old)
+    if !slice_ends_with(text, " +") {
+        doc.join_text(item_id, " ", 1, stripped)
+        return true
+    }
+    // A hard line break. Shorten the text at its place, so that `join_text` has nothing to copy.
+    let kept = rtrim_range(text, 0, text.len() - 2).e.to_u32()
+    if old.off + old.len == doc.pool.len().to_u32() { doc.pool.truncate((old.off + kept).to_u64()) }
+    doc.nodes[item_id.to_u64()].text.len = kept
+    doc.join_text(item_id, "\n", 1, stripped)
     true
 }
 

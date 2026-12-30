@@ -39,13 +39,13 @@ priv fn take_text(mut r: std.bytes.Reader) -> Option<str> {
     (try std.text.from_utf8_slice(r.take(n) ?? return .None)).ok()
 }
 
-/// The states in a record: the job starts, its outputs, its error, what is missing in the outputs, and that no model has
-/// seen the PDF file.
+/// The states in a record: the job starts, its outputs, its error, what is missing in the outputs, and that a PDF
+/// file was read without models because there are none.
 priv const STARTED: u64 = 0
 priv const DONE: u64 = 1
 priv const FAILED: u64 = 2
 priv const WARNING: u64 = 3
-priv const SIMPLE: u64 = 4
+priv const FALLBACK: u64 = 4
 priv const STATES: u64 = 5
 
 /// Each record has a job number and a state, and the length of the following error, output or warning.
@@ -56,7 +56,7 @@ priv fn report(k: u64, result: Option<Outcome>) needs { std.sys.Stdio } fails { 
         put_header(k, WARNING, o.warning.len())?
         std.sys.Stdio.write_out(o.warning)?
     }
-    if o.simple { put_header(k, SIMPLE, 0)? }
+    if o.fallback { put_header(k, FALLBACK, 0)? }
     if !o.error.is_empty() {
         put_header(k, FAILED, o.error.len())?
         std.sys.Stdio.write_out(o.error)?

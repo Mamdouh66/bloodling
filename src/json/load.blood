@@ -1159,6 +1159,7 @@ priv fn parse_graph_data(
 /// Validate tree acyclicity, single reachability, parent pointers, and rich-cell ownership.
 priv fn validate_tree(doc: docling.doc.Doc, root: u32) -> () fails { docling.Error } {
     let visited = Vec.filled<bool>(doc.nodes.len(), false)
+    let shared = Vec.filled<bool>(doc.nodes.len(), false)
     let stack: Vec<u32> = [root]
     visited[root.to_u64()] = true
     while (try stack.pop()).ok() is .Some(cur) {
@@ -1177,19 +1178,14 @@ priv fn validate_tree(doc: docling.doc.Doc, root: u32) -> () fails { docling.Err
         // Rich table cell ownership check
         if doc.nodes[cur.to_u64()].kind is .Table && doc.nodes[cur.to_u64()].table != docling.doc.NONE {
             let t = doc.tables[doc.nodes[cur.to_u64()].table.to_u64()]
-            let seen_rich: Vec<u32> = []
             for ci in 0..t.count {
                 let r = doc.cells[(t.start + ci).to_u64()].rich
                 if r == docling.doc.NONE { continue }
-                for si in 0..seen_rich.len() {
-                    if seen_rich[si] == r {
-                        fail docling.Error.Malformed { what: "rich table cell ref shared by multiple cells" }
-                    }
-                }
-                seen_rich.push(r)
                 if doc.nodes[r.to_u64()].parent != cur {
                     fail docling.Error.Malformed { what: "rich table cell ref is not a child of its table" }
                 }
+                if shared[r.to_u64()] { fail docling.Error.Malformed { what: "rich table cell ref shared by multiple cells" } }
+                shared[r.to_u64()] = true
             }
         }
     }
