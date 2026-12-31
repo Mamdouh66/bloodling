@@ -33,12 +33,16 @@ priv fn command_bit(s: [u8], at: u64) -> u64 {
     (1u64 << ((h >> 20) & 63)) | (1u64 << ((h >> 26) & 63))
 }
 
-/// The bits of all commands in a text.
-priv fn command_bits(s: [u8]) -> u64 {
+/// Keep the pairs too. In a long formula both bits of an absent command can
+/// easily be set by two different commands. Index each pair by its lower bit.
+priv fn command_bits(s: [u8], mut pairs: [u64; 64]) -> u64 {
+    pairs = [0; 64]
     let bits: u64 = 0
     let at = s.find_byte(0, s.len(), 92)
     while at < s.len() {
-        bits = bits | command_bit(s, at + 1)
+        let mask = command_bit(s, at + 1)
+        if mask != 0 { pairs[mask.trailing_zeros()] |= mask }
+        bits |= mask
         at = s.find_byte(at + 1, s.len(), 92)
     }
     bits

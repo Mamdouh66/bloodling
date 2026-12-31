@@ -62,6 +62,7 @@ struct Md {
     over: bool
     /// Whether the document has carriage returns: 0 if nobody asked yet, 1 for no, 2 for yes.
     returns: u8 = 0
+    uris: docling.image.DataUris = docling.image.DataUris {}
 }
 
 /// Where a node is being written.
@@ -96,6 +97,7 @@ fn Md.new(d: docling.doc.Doc, opts: Options, capacity: u64) -> Md {
         last_child: NONE
         last_position: 0
         over: false
+        uris: if opts.images is .Embedded && !opts.plain && !opts.chunk { docling.image.DataUris.new(d, false) } else { docling.image.DataUris {} }
     }
     m.flags[0] = VISITED
     m
@@ -270,7 +272,7 @@ fn Md.picture(mut m: Md, d: docling.doc.Doc, id: u32, ctx: Ctx) -> u32 {
         let can_embed = im.blob != NONE || (im.uri.is_some() && !is_remote_uri(d.get(im.uri)))
         if m.opts.images is .Embedded && can_embed {
             m.out.push_str("![Image](")
-            if im.blob != NONE { docling.image.push_data_uri(mut m.out, d.blobs[im.blob.to_u64()]) } else { push_destination(mut m.out, d.get(im.uri)) }
+            if im.blob != NONE { m.uris.push(mut m.out, d, im.blob) } else { push_destination(mut m.out, d.get(im.uri)) }
             m.out.push_byte(')')
         } else if m.opts.images is .Embedded {
             // Upstream's words, so that the output stays the same.

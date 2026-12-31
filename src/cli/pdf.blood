@@ -114,7 +114,7 @@ fn read_pdf(a: Args, data: [u8], path: str, tools: PdfTools, mut o: Outcome) -> 
         else if tools.files.has_graphics { FAILED_NOTE.clone() }
         else { MISSING_NOTE.clone() }
     let docling.pdf.Converted { doc: d, .. } = c
-    d.set_hash(docling.hash_of(data))
+    if needs_hash(a.to) { d.set_hash(docling.hash_of(data)) }
     d
 }
 

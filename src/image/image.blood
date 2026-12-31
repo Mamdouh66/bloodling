@@ -123,6 +123,49 @@ pub fn push_data_uri(mut out: std.bytes.Bytes, bytes: [u8]) {
     docling.base64.encode(mut out, bytes[..png_end(bytes)])
 }
 
+/// Caches encoded `data:` URIs for pictures referenced more than once in one document.
+/// Pictures used once are written straight to the output without keeping a copy.
+pub struct DataUris {
+    remaining: Vec<u32> = []
+    cached: Vec<std.bytes.Bytes> = []
+}
+
+priv fn count_image(d: docling.doc.Doc, image: u32, mut remaining: Vec<u32>, mut repeated: bool) {
+    if image == docling.doc.NONE { return }
+    let b = d.images[image.to_u64()].blob
+    if b == docling.doc.NONE { return }
+    remaining[b.to_u64()] += 1
+    if remaining[b.to_u64()] == 2 { repeated = true }
+}
+
+/// Count references per blob in `d.nodes` (and `d.pages` when `include_pages`).
+pub fn DataUris.new(d: docling.doc.Doc, include_pages: bool) -> DataUris {
+    let n = d.blobs.len()
+    if n == 0 { return DataUris {} }
+    let remaining = std.Vec.filled<u32>(n, 0)
+    let repeated = false
+    for node in d.nodes { count_image(d, node.image, mut remaining, mut repeated) }
+    if include_pages { for page in d.pages { count_image(d, page.image, mut remaining, mut repeated) } }
+    if !repeated { return DataUris {} }
+    DataUris { remaining, cached: std.Vec.filled(n, std.bytes.Bytes.new()) }
+}
+
+/// Append the `data:` URI for `d.blobs[blob]`, reusing a cached copy while more occurrences remain.
+pub fn DataUris.push(mut c: DataUris, mut out: std.bytes.Bytes, d: docling.doc.Doc, blob: u32) {
+    let b = blob.to_u64()
+    if c.cached.is_empty() { push_data_uri(mut out, d.blobs[b]); return }
+    if c.cached[b].len() > 0 {
+        out.push_bytes(c.cached[b].view_of())
+        if c.remaining[b] > 0 { c.remaining[b] -= 1 }
+        if c.remaining[b] == 0 { c.cached[b] = std.bytes.Bytes.new() }
+        return
+    }
+    let start = out.len()
+    push_data_uri(mut out, d.blobs[b])
+    if c.remaining[b] > 0 { c.remaining[b] -= 1 }
+    if c.remaining[b] > 0 { c.cached[b].push_bytes(out.view_range(start, out.len())) }
+}
+
 /// Whether upstream takes an image for a layout spacer: 25 pixels or less, all white, or all
 /// transparent.
 pub fn is_spacer(bytes: [u8]) -> bool {

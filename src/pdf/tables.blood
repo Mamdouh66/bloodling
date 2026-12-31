@@ -48,6 +48,55 @@ fn Grid.is_sound(g: Grid) -> bool {
     true
 }
 
+/// Correct a merged or split row only in a simple table. A rule must run under every column and
+/// each band must hold a single line of text, with a word in every column. Keep the model's columns.
+fn ruled_rows(g: Grid, words: [TextCell], rules: [Rect], scale: (f32, f32)) -> Option<Grid> {
+    if g.cols < 2 || rules.len() < 2 || words.is_empty() || words.len() != g.words.len() { return .None }
+    if g.cells.any({ c => c.row_span != 1 || c.col_span != 1 || c.row_section }) { return .None }
+    let bounds = words[0].rect
+    for w in words { bounds = bounds.union(w.rect) }
+    let cuts: Vec<f32> = []
+    for r in rules {
+        if r.height() > NEAR { continue }
+        let line = r.scaled(scale)
+        if line.l <= bounds.l && line.r >= bounds.r && line.t > bounds.t && line.t < bounds.b { cuts.push(line.t) }
+    }
+    if cuts.len() < 2 || cuts.len() > 256 { return .None }
+    cuts.sort_by { a, b => compare(a, b) }
+    let rows = cuts.len() + 1
+    let cols = g.cols.to_u64()
+    if rows == g.rows.to_u64() || rows * cols > words.len() { return .None }
+    let result = Grid { rows: rows.to_u32(), cols: g.cols, cells: [], words: [] }
+    let slots = Vec.filled(rows * cols, docling.doc.NONE)
+    let seen = Vec.filled(g.cells.len(), false)
+    let common = Vec.filled(rows, bounds)
+    for i in 0..words.len() {
+        let at = g.words[i].to_u64()
+        if at >= g.cells.len() { return .None }
+        seen[at] = true
+        let c = g.cells[at]
+        let w = words[i].rect
+        let row: u64 = 0
+        while row < cuts.len() && cuts[row] <= w.t { row += 1 }
+        if row < cuts.len() && cuts[row] < w.b { return .None }
+        common[row] = common[row].common(w)
+        if common[row].height() <= 0.0 || (c.column_header && row != 0) { return .None }
+        let slot = row * cols + c.col.to_u64()
+        if slots[slot] == docling.doc.NONE {
+            slots[slot] = result.cells.len().to_u32()
+            result.cells.push(GridCell { row: row.to_u32(), rect: w, ..c })
+        } else {
+            let k = slots[slot].to_u64()
+            let other = result.cells[k]
+            if c.row_header != other.row_header || c.column_header != other.column_header { return .None }
+            result.cells[k].rect = other.rect.union(w)
+        }
+        result.words.push(slots[slot])
+    }
+    if result.cells.len() != rows * cols || seen.contains(false) { return .None }
+    .Some(result)
+}
+
 /// Put the words into the cells of the grid that was made from them.
 fn fill_cells(move grid: Grid, words: [TextCell]) -> Filled {
     let texts: Vec<std.bytes.Bytes> = []

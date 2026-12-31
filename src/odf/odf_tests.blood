@@ -117,6 +117,7 @@ test "odt headings lists comments hidden text and tables" {
     let zip = make_zip_pair("mimetype", "application/vnd.oasis.opendocument.text", "content.xml", content)
     let d = convert(zip.view_of(), docling.Info { filename: "sample.odt", dir: "" })?
     assert(d.name == "sample")
+    assert d.origin is .Some(o) && o.hash == docling.hash_of(zip.view_of())
     let live_tables: u64 = 0
     for i in 0..d.nodes.len() {
         if !d.nodes[i].dead && d.nodes[i].kind == .Table { live_tables += 1 }

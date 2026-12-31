@@ -103,6 +103,35 @@ test "a hyphen at the end of a line goes only if it splits a word" {
     assert joined_text([" one", "  ", "two "]) == "one two"
 }
 
+test "a typographic hyphen splits a word only at a line break" {
+    for h in ["\u{2010}", "\u{2011}"] {
+        assert joined_text(["algo$h", "rithms"]) == "algorithms"
+        assert joined_text(["DNA$h", "binding"]) == "DNA${h}binding"
+        assert joined_text(["co${h}author", "today"]) == "co${h}author today"
+        assert joined_text([h.clone(), "one"]) == "$h one"
+        assert joined_text(["a word$h"]) == "a word$h"
+    }
+}
+
+test "a word continues across a column break after a nonbreaking hyphen" {
+    let page = page_of([line("The algo\u{2011}", 50.0, 80.0, 250.0, 90.0), line("rithm works.", 310.0, 80.0, 550.0, 90.0)])
+    let regions = [named(.Text, 50.0, 80.0, 250.0, 90.0, 0.9), named(.Text, 310.0, 80.0, 550.0, 90.0, 0.9)]
+    assert markdown(page, arrange(page, regions))? == "The algorithm works."
+}
+
+test "source spans follow the text when pages join without a space" {
+    let d = Draft.new()
+    for (no, text) in [(1u32, "The algo\u{2011}"), (2, "rithm uses DNA-"), (3, "binding.")] {
+        let page = page_of([line(text, 50.0, 80.0, 250.0, 90.0)])
+        page.no = no
+        d.add_page(page, arrange(page, [found(.Text, 80.0, 90.0, 0.9)]), [.None], [[]])
+    }
+    d.merge()
+    let doc = d.build(docling.Info { filename: "sample.pdf", dir: "" }, "application/pdf")
+    assert docling.markdown.write(doc, docling.markdown.Options {})?.into_str_lossy() == "The algorithm uses DNA-binding."
+    assert doc.provs.map { p => (p.from, p.to) } == [(0u32, 8u32), (8, 23), (23, 31)]
+}
+
 test "ligatures and typographic characters become plain ones" {
     assert tidy("\u{FB01} eld \u{201C}a\u{201D}") == "field \"a\""
     assert tidy("\u{0132} is") == "IJ is"
@@ -213,6 +242,26 @@ test "headings that a model found get levels, and the name of a part of a figure
         let layout = arrange(page, [named(.SectionHeader, 50.0, 100.0, 120.0, 110.0, 0.9), named(.Picture, 50.0, picture, 300.0, picture + 90.0, 0.9)])
         assert markdown(page, layout)? == "$md\n\n<!-- image -->"
     }
+}
+
+test "a title in two languages does not push every section down a level" {
+    let page = page_of([line("The seasons", 50.0, 40.0, 240.0, 62.0), line("Les saisons", 50.0, 76.0, 240.0, 98.0)
+        line("Spring", 50.0, 180.0, 120.0, 196.0), line("Summer", 50.0, 320.0, 120.0, 336.0)])
+    let regions = [found(.Title, 40.0, 62.0, 0.9), found(.Title, 76.0, 98.0, 0.9)
+        found(.SectionHeader, 180.0, 196.0, 0.9), found(.SectionHeader, 320.0, 336.0, 0.9)]
+    assert markdown(page, arrange(page, regions))? == "## The seasons\n\n## Les saisons\n\n## Spring\n\n## Summer"
+}
+
+test "titles on separate pages can have sections below them" {
+    let d = Draft.new()
+    for no in 1u32..3 {
+        let page = page_of([line("Chapter $no", 50.0, 40.0, 240.0, 62.0), line("Summary", 50.0, 100.0, 120.0, 116.0)])
+        page.no = no
+        let regions = [found(.Title, 40.0, 62.0, 0.9), found(.SectionHeader, 100.0, 116.0, 0.9)]
+        d.add_page(page, arrange(page, regions), [.None, .None], [[], []])
+    }
+    d.set_levels()
+    assert d.parts.map { p => p.level } == [1u32, 2, 1, 2]
 }
 
 test "a link at a figure does not go into the paragraph around it" {

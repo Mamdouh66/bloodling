@@ -141,6 +141,11 @@ the same kind once each, where the intersection covered at least 95 % of the uni
 TableFormer finds the rows, the columns and the cells, and the words of the page fill them. `--table-mode fast` uses a
 smaller model. As in Docling, a table that the model can make nothing of keeps its text as paragraphs.
 
+For a simple table with a line drawn between each pair of rows, the lines can correct a missing or extra row.
+The correction needs at least two separators across the full width of the text. Every row must have a single line of
+text with something in each column. If a separator cuts a word, a cell spans rows or columns, or a word has no cell,
+the model's rows stay as they are.
+
 TableFormer reads the structure one tag at a time. It computes the keys and values for the picture once per
 table. Each decoder layer keeps the keys and values for earlier tags and adds only the new pair at each step.
 The boxes of up to four cells go through the model together. Tables on different pages can run in parallel.
@@ -181,6 +186,8 @@ Docling gives nearly all headings of a PDF file the same level. Here they have l
 - A heading that starts with a number such as `2.1` has the level of that number.
 - For all others the look decides: size, weight, capitals, slant and font. A look is one level below the look that it most
   often stands under in this document. A look that only one heading has, like that of a title, is above no other.
+- When the layout model identifies two or more titles on the same page, their fonts do not set the levels of the
+  sections below them. This can happen when the title appears in two languages.
 - Text from OCR has no font. Without a number such headings are on the first level.
 
 There are five levels, so that Markdown never has more than six `#`.
@@ -330,6 +337,8 @@ lines of their tables are drawn and their headings are set in bold. This did not
 - Pillow gives noise or an error for some uncompressed TIFF files with a plane for each color. Here they are read.
 - A turned TIFF page whose resolution differs in width and height keeps its proportions. In Docling it is stretched.
 - With RapidOCR, `--ocr-lang` takes several languages only if one model reads them all. Docling uses the first one and warns.
+- At the end of a line, the full mode treats a typographic hyphen (U+2010) or a nonbreaking one (U+2011) like a
+  plain hyphen when deciding whether to join a divided word. Inside a line it keeps the original character.
 - A soft hyphen at the end of a line joins the halves of the word. Docling keeps it in some texts, with a space after it.
 - Where a font names a character only by its glyph, such as `SM590000`, Docling prints that name. Here it is the character
   that PDFium knows, or a replacement character.

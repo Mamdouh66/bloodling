@@ -124,3 +124,30 @@ test "a definition on the line after a verbatim block is a plain macro, as in do
     assert next.nodes[0].layer == .Body && next.nodes.len()+1 == later.nodes.len()
     assert has(next,.Text,"c x") && has(later,.Text,"c x") && has(later,.Text,"\\renewcommand{\\zz}{x}")
 }
+
+test "math expansion follows redefinitions and newly introduced commands in included formulas" {
+    let files: Vec<Resource> = [Resource { path: "part.tex", bytes: b"\\newcommand{\\c}{via}$$\\a+\\c$$".to_vec() }]
+    let d = read("\\def\\a{\\b}\\newcommand{\\b}{old}\\begin{document}\\renewcommand{\\b}{new}\\newcommand{\\!}{bang}\\let\\z=\\a $$\\a+\\!+\\z+\\csname a\\endcsname$$\\input{part}\\end{document}",
+        Options { resources: files })?
+    // The backend leaves indirect names and declarations inside an input alone.
+    assert has(d,.Formula,"new+bang+\\z+\\csname a\\endcsname")
+    assert has(d,.Formula,"new+\\c")
+}
+
+test "math expansion refreshes the command pairs between passes and respects both budgets" {
+    let s = "\\def\\a{X}\\def\\b{\\a}\\begin{document}$$\\b+\\a$$\\end{document}"
+    assert has(read(s,Options {})?,.Formula,"X+X")
+    assert has(read(s,Options { max_macro_expansions: 2 })?,.Formula,"\\a+X")
+    assert has(read(s,Options { max_macro_expansion_chars: 1 })?,.Formula,"\\b+X")
+}
+
+test "two different commands can supply the bits of an absent command" {
+    let pairs: [u64; 64] = [0; 64]
+    let used = command_bits("\\d\\n", mut pairs)
+    let e = command_bit("e",0)
+    assert used & e == e && pairs[e.trailing_zeros()] & e != e
+    let c = Conv { d: docling.doc.Doc.new("test"), remaining: 1, chars: 1, work: 5 }
+    let commands: Vec<SourceCommand> = []
+    let _ = preprocess(mut c.defs, mut commands, "\\def\\e{x}")?
+    assert (try expand_math(mut c,"\\d\\n")).is_err()
+}

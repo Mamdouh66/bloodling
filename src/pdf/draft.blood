@@ -86,7 +86,14 @@ fn Draft.add_page(mut d: Draft, page: Page, layout: Layout, move tables: Vec<Opt
     let base = d.parts.len().to_u32()
     // Where the parts of the page are in `d.parts`.
     let place = Vec.filled(layout.clusters.len(), docling.doc.NONE)
-    for k in 0..layout.top.len() { place[layout.top[k].to_u64()] = base + k.to_u32() }
+    // Two translations of an article title on the same page can share a font. A title repeated
+    // on different pages, such as a book cover and its back, can still have headings below it.
+    let titles: u64 = 0
+    for k in 0..layout.top.len() {
+        let id = layout.top[k].to_u64()
+        place[id] = base + k.to_u32()
+        if layout.clusters[id].title { titles += 1 }
+    }
     let targets = targets_of(page.links)
     let faces = faces_of(page, mut d.fonts)
     let left = MAX_LINK_CHECKS
@@ -100,7 +107,7 @@ fn Draft.add_page(mut d: Draft, page: Page, layout: Layout, move tables: Vec<Opt
         std.mem.swap(mut image, mut images[k])
         d.parts.push(Part {
             label: c.label
-            weight: if c.label == .SectionHeader { weight_of(page, faces, c.cells) } else { .None }
+            weight: if c.label == .SectionHeader && !(c.title && titles > 1) { weight_of(page, faces, c.cells) } else { .None }
             page: page.no
             rect: c.rect
             text: if plain { join_lines(page.lines, c.cells) } else { "" }
@@ -332,6 +339,6 @@ priv fn goes_on(a: [u8], b: [u8]) -> bool {
     if docling.text.count_chars(a) < 2 || docling.text.count_chars(b) < 2 { return false }
     let last = char_before(a, a.len())
     let next = docling.text.char_at(b, 0)
-    let open = (last >= 'a' && last <= 'z') || last == ',' || last == '-' || last == 0xAD
+    let open = (last >= 'a' && last <= 'z') || last == ',' || hyphen_bytes(last) > 0 || last == 0xAD
     open && ((next | 32) >= 'a' && (next | 32) <= 'z' || (next >= 0xC0 && next <= 0x24F))
 }

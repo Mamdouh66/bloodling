@@ -7,6 +7,8 @@ struct Cluster {
     label: docling.doc.Label
     rect: Rect
     score: f32
+    /// Whether the model called this heading a title.
+    title: bool = false
     /// Indexes of lines of the page, in order.
     cells: Vec<u32>
     /// Parts inside a table, a picture or a form, as indexes into the clusters of the page.
@@ -62,7 +64,7 @@ fn arrange(page: Page, regions: [Region]) -> Layout {
         if is_special(r.label) { special.push(id) } else { regular.push(id) }
         // Docling has no titles for PDF files.
         let label = if r.label == .Title { docling.doc.Label.SectionHeader } else { r.label }
-        all.push(Cluster { label, rect: r.rect, score: r.score, cells: [], children: [], found: r.rect })
+        all.push(Cluster { label, title: r.label == .Title, rect: r.rect, score: r.score, cells: [], children: [], found: r.rect })
     }
     regular = arrange_regular(mut all, regular, page.lines)
     special = arrange_special(mut all, special, regular, page.width * page.height)

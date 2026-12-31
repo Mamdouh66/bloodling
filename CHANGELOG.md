@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.1.0-beta.6
+
+- Folder conversions limit how many threads write files at once. Each file still gets its final name only
+  after the write succeeds. Repeated pictures in a document need encoding only once per export.
+- LaTeX and patent conversion do less work on text. The command skips the source hash when no output needs it.
+  JSON, chunks and the library keep the hash.
+- In PDF tables with a full line between rows, the lines can correct a split or merged row. Tables with spanning
+  cells still use the model's rows.
+- PDF text joins words divided by a typographic or nonbreaking hyphen at a line break. The character ranges in
+  JSON follow the joined word across columns and pages.
+- When the layout model recognizes a title in two languages, its repeated style no longer pushes sections down a level.
+
 ## 0.1.0-beta.5
 
 - `bloodling models download --fast` gets only PDFium, 4 MB instead of 420. `--fast` needs nothing else to read PDF files.

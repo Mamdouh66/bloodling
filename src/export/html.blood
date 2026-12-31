@@ -27,6 +27,7 @@ struct Page {
     pictures: std.bytes.Bytes
     /// The page went over the limit. Nothing more is written.
     over: bool
+    uris: docling.image.DataUris = docling.image.DataUris {}
 }
 
 /// A code item that is written as it is, because it is HTML.
@@ -53,6 +54,7 @@ priv fn new_page(d: docling.doc.Doc, opts: Options) -> Page {
         depth: 0
         pictures: std.bytes.Bytes.new()
         over: false
+        uris: if opts.embed_images { docling.image.DataUris.new(d, false) } else { docling.image.DataUris {} }
     }
 }
 
@@ -211,7 +213,7 @@ fn Page.image(mut p: Page, d: docling.doc.Doc, image: u32) {
     let im = d.images[image.to_u64()]
     if im.blob == NONE && (!im.uri.is_some() || is_remote_image_uri(d.get(im.uri))) { return }
     p.out.push_str("<img src=\"")
-    if im.blob != NONE { docling.image.push_data_uri(mut p.out, d.blobs[im.blob.to_u64()]) } else { push_escaped(mut p.out, d.get(im.uri), true) }
+    if im.blob != NONE { p.uris.push(mut p.out, d, im.blob) } else { push_escaped(mut p.out, d.get(im.uri), true) }
     p.out.push_str("\">")
 }
 

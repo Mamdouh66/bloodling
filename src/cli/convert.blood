@@ -14,9 +14,16 @@ fn message(e: docling.Error) -> str {
 
 priv const NO_STDOUT: str = "cannot write to standard output"
 
+fn needs_hash(targets: [Target]) -> bool {
+    for t in targets {
+        if t is .Json | .Chunks { return true }
+    }
+    false
+}
+
 /// Convert a file. With `print_now` each output for standard output is printed when it is ready, which only works for
 /// one file at a time. The result has an error text instead of outputs if something went wrong.
-fn one(a: Args, formats: [Wanted], job: Job, to_stdout: bool, print_now: bool, renderer: str, tools: PdfTools, tokenizer: Option<docling.chunk.Tokenizer>) -> Outcome needs { std.sys.Fs, std.sys.Stdio, std.os.Libc, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+fn one(a: Args, formats: [Wanted], job: Job, to_stdout: bool, print_now: bool, renderer: str, tools: PdfTools, tokenizer: Option<docling.chunk.Tokenizer>, writes: std.sync.Semaphore) -> Outcome needs { std.sys.Fs, std.sys.Stdio, std.os.Libc, std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
     let o = Outcome {}
     let input = std.bytes.Bytes.new()
     o.error = read_input(job, tools.files, mut input) catch { std.sys.IoError { .. } => "cannot read this file" }
@@ -35,7 +42,11 @@ fn one(a: Args, formats: [Wanted], job: Job, to_stdout: bool, print_now: bool, r
     let targets = targets_of(a)
     // One output alone is printed as it is. Several need at least a line end between them.
     let several = !print_now || targets.len() > 1
-    let read = if format is .Pdf | .Image { try read_pdf(a, data, job.path, tools, mut o) } else { try docling.convert_path(data, job.path, format, renderer) }
+    let read = if format is .Pdf | .Image {
+        try read_pdf(a, data, job.path, tools, mut o)
+    } else {
+        try docling.convert_for_output(data, job.path, format, renderer, needs_hash(targets))
+    }
     let doc = match move read {
         .Ok(d) => d,
         .Err(e) => {
@@ -73,7 +84,7 @@ fn one(a: Args, formats: [Wanted], job: Job, to_stdout: bool, print_now: bool, r
             return o
         }
         if t is .Json && !to_stdout {
-            o.error = stream_json(doc, path, limit(a))
+            o.error = stream_json(doc, path, limit(a), writes)
             if o.error.len() > 0 { return o }
             continue
         }
@@ -96,14 +107,8 @@ fn one(a: Args, formats: [Wanted], job: Job, to_stdout: bool, print_now: bool, r
             }
             continue
         }
-        // Without a flush to the disk, which takes ten times as long as the conversion.
-        match try std.sys.Fs.write_atomic(path, out) {
-            .Ok(_) => {},
-            .Err(_) => {
-                o.error = "cannot write $path"
-                return o
-            },
-        }
+        o.error = write_output(writes, path, out)
+        if o.error.len() > 0 { return o }
     }
     o
 }
@@ -128,21 +133,43 @@ fn export(d: docling.doc.Doc, t: Target, images: bool, source: str, max_bytes: u
     }
 }
 
+priv fn write_output(writes: std.sync.Semaphore, path: str, out: [u8]) -> str needs { std.sys.Fs } {
+    writes.acquire(1)
+    defer writes.release(1)
+    // Without a flush to the disk, which takes ten times as long as the conversion.
+    match try std.sys.Fs.write_atomic(path, out) {
+        .Ok(_) => "",
+        .Err(_) => "cannot write $path",
+    }
+}
+
 /// Write JSON to a file piece by piece. Returns an error text, or nothing if it worked. An error leaves no file.
-priv fn stream_json(d: docling.doc.Doc, path: str, max_bytes: u64) -> str needs { std.sys.Fs } {
+priv fn stream_json(d: docling.doc.Doc, path: str, max_bytes: u64, writes: std.sync.Semaphore) -> str needs { std.sys.Fs } {
     let failed = "cannot write $path"
-    let file = match try std.sys.AtomicFile.create(path, 0o644) { .Ok(f) => f, .Err(_) => return failed }
+    writes.acquire(1)
+    let created = try std.sys.AtomicFile.create(path, 0o644)
+    writes.release(1)
+    let file = match move created { .Ok(f) => f, .Err(_) => return failed }
     let result = try docling.json.stream(d, docling.json.Options { ascii: true, max_bytes }, |piece| {
         match try file.write_all(piece) { .Ok(_) => true, .Err(_) => false }
     })
     match result {
-        .Ok(true) => match try (move file).commit_with(.None) { .Ok(_) => "", .Err(_) => failed },
+        .Ok(true) => {
+            writes.acquire(1)
+            let committed = try (move file).commit_with(.None)
+            writes.release(1)
+            match committed { .Ok(_) => "", .Err(_) => failed }
+        },
         .Ok(false) => {
+            writes.acquire(1)
             (move file).abort()
+            writes.release(1)
             failed
         },
         .Err(e) => {
+            writes.acquire(1)
             (move file).abort()
+            writes.release(1)
             message(e)
         },
     }

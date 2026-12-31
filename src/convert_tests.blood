@@ -1,0 +1,20 @@
+namespace docling
+
+test "public conversion keeps the hash even if the first export is Markdown" {
+    provide { std.sys.Host, std.os.Libc } {
+        let data = "A paragraph"
+        let d = convert(data, "a.md", .Md)?
+        let _ = docling.markdown.write(d, docling.markdown.Options {})?
+        assert d.origin is .Some(o) && o.hash == hash_of(data)
+        let full = convert_path(data, "a.md", .Md, "")?
+        assert full.origin is .Some(o) && o.hash == hash_of(data)
+        let rendered = convert_for_output(data, "a.md", .Md, "", false)?
+        assert rendered.origin is .Some(o) && o.hash == 0
+    }
+}
+
+test "Markdown with HTML keeps the hash of the generated page" {
+    let data = "<div>Hello</div>\n"
+    let full = convert(data, "a.md", .Md)?
+    assert full.origin is .Some(o) && o.mime == "text/html" && o.hash != 0 && o.hash != hash_of(data)
+}

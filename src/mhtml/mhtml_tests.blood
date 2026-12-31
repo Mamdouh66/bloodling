@@ -31,9 +31,10 @@ test "mhtml: embedded images resolved by location and cid when enabled" {
     let doc_def = convert(raw, info_mhtml("imgs.mhtml"))?
     assert(doc_def.images.len() == 0)
 
-    // With fetch_images=true both images resolve
+    // With fetch_images=true both images resolve and share one stored blob
     let doc_img = convert_with(raw, info_mhtml("imgs.mhtml"), Options { fetch_images: true })?
-    assert(doc_img.blobs.len() == 2)
+    assert(doc_img.blobs.len() == 1 && doc_img.images.len() == 2)
+    assert(doc_img.images[0].blob != docling.doc.NONE && doc_img.images[1].blob == doc_img.images[0].blob)
     assert(doc_img.images[0].width == 1.0 && doc_img.images[0].height == 1.0 && doc_img.images[0].dpi == 72)
     assert(doc_img.images[1].width == 1.0 && doc_img.images[1].height == 1.0)
 
@@ -53,8 +54,10 @@ test "mhtml: non-utf8 charset, file root, scope isolation, duplicate cid, data u
     // 2. file:///C:/saved/page.html root with relative Content-Location
     let raw_file = "MIME-Version: 1.0\r\nContent-Type: multipart/related; boundary=\"B\"\r\n\r\n--B\r\nContent-Type: text/html; charset=utf-8\r\nContent-Location: file:///C:/saved/page.html\r\n\r\n<html><body><img src=\"images/file.png\"><img src=\"data:image/png;base64,${RED_PNG_B64}\"><img src=\"https://example.com/missing.png\"><img src=\"cid:vec@ex\"></body></html>\r\n--B\r\nContent-Type: image/png\r\nContent-Location: images/file.png\r\nContent-Transfer-Encoding: base64\r\n\r\n${RED_PNG_B64}\r\n--B\r\nContent-Type: image/svg+xml\r\nContent-ID: <vec@ex>\r\n\r\n<svg xmlns=\"http://www.w3.org/2000/svg\"></svg>\r\n--B--\r\n"
     let doc_file = convert_with(raw_file, info_mhtml("file.mhtml"), Options { fetch_images: true })?
-    // images/file.png + data: URI resolved; remote missing.png and SVG stay placeholders
-    assert(doc_file.blobs.len() == 2)
+    // images/file.png + data: URI resolved (sharing one blob); remote missing.png and SVG stay placeholders
+    let resolved: u64 = 0
+    for im in doc_file.images { if im.blob != docling.doc.NONE { resolved += 1 } }
+    assert(resolved == 2 && doc_file.blobs.len() == 1)
 
     // 3. Scope isolation + duplicate Content-ID keeps first part (1x1 vs invalid)
     let raw_scope = "MIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=\"OUT\"\r\n\r\n--OUT\r\nContent-Type: multipart/related; boundary=\"ONE\"\r\n\r\n--ONE\r\nContent-Type: text/html\r\n\r\n<html><body><img src=\"cid:shared@ex\"><img src=\"cid:other@ex\"></body></html>\r\n--ONE\r\nContent-Type: image/png\r\nContent-ID: <shared@ex>\r\nContent-Transfer-Encoding: base64\r\n\r\n${RED_PNG_B64}\r\n--ONE\r\nContent-Type: image/png\r\nContent-ID: <shared@ex>\r\nContent-Transfer-Encoding: base64\r\n\r\nAAAA\r\n--ONE--\r\n--OUT\r\nContent-Type: multipart/related; boundary=\"TWO\"\r\n\r\n--TWO\r\nContent-Type: text/html\r\n\r\n<p>Other</p>\r\n--TWO\r\nContent-Type: image/png\r\nContent-ID: <other@ex>\r\nContent-Transfer-Encoding: base64\r\n\r\n${RED_PNG_B64}\r\n--TWO--\r\n--OUT--\r\n"

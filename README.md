@@ -7,7 +7,7 @@ This is an unofficial rewrite of [Docling](https://github.com/docling-project/do
 [Blood](https://github.com/anomalyco/blood). It is not made or endorsed by the Docling project. The goal is the same
 output as Docling, byte for byte, in much less time. It covers most of the formats that Docling reads without machine
 learning. PDF files and images go through the same models as in Docling. There the output is close to Docling's but
-[not the same](docs/pdf.md#scores), and on a Mac it is about [two to five times as fast](#pdf-files-and-scans).
+[not the same](docs/pdf.md#scores). See the [PDF and scan comparison](#pdf-files-and-scans).
 
 This is a beta. AI agents wrote it. Blood itself is pre-alpha. This project pins Blood to 0.0.25.
 
@@ -42,8 +42,8 @@ Take one from [Releases](https://github.com/Mamdouh66/bloodling/releases), or ch
 
 ```sh
 platform=macos-arm64
-archive="bloodling-0.1.0-beta.5-$platform.tar.gz"
-url=https://github.com/Mamdouh66/bloodling/releases/download/v0.1.0-beta.5
+archive="bloodling-0.1.0-beta.6-$platform.tar.gz"
+url=https://github.com/Mamdouh66/bloodling/releases/download/v0.1.0-beta.6
 curl -fLO "$url/$archive" -fLO "$url/SHA256SUMS.txt"
 grep -F "  $archive" SHA256SUMS.txt | shasum -a 256 -c -
 ```
@@ -62,8 +62,8 @@ check that you trust the download and verified the checksum before running
 `xattr -d com.apple.quarantine ./bloodling`. The binary declares macOS 15.0 as its
 minimum. We tested it on Apple silicon running macOS 26.5.2 only.
 
-Both Linux binaries require glibc 2.25 or later. We tested them on Fedora 26 (glibc 2.25)
-and Ubuntu 20.04 (glibc 2.31). The x86-64 tests ran under emulation.
+Both Linux binaries require glibc 2.25 or later. We tested the beta.6 downloads on Ubuntu 20.04 (glibc 2.31).
+The x86-64 download ran under emulation.
 
 ### Build from source
 
@@ -91,9 +91,10 @@ bloodling report.docx --to chunks --chunks-tokenizer ./model   # pieces that fit
 ```
 
 PDF files, scans and images (PNG, JPEG, TIFF, WebP, BMP, GIF) need models and two libraries, about 450 MB (420 MB on a Mac).
-`bloodling models download` gets them once. See [docs/pdf.md](docs/pdf.md). On a Mac it then compiles the model that finds
-the parts of a page for the graphics processor, which takes some seconds and another 330 MB on the disk. With `--device cpu`
-it leaves that out, and a conversion with `--device cpu` does without the graphics processor.
+`bloodling models download` gets them once, with the `curl` command, which small Linux images often don't have. See
+[docs/pdf.md](docs/pdf.md). On a Mac it then compiles the model that finds the parts of a page for the graphics processor,
+which takes some seconds and another 330 MB on the disk. With `--device cpu` it leaves that out, and a conversion with
+`--device cpu` does without the graphics processor.
 
 `--fast` reads PDF files without the models, from their fonts, positions and drawn lines. Without pictures, 105 pages
 take 0.6 seconds on one core. It suits articles and reports. It cannot read scans, and tables without lines, forms,
@@ -142,6 +143,9 @@ let chunks = docling.chunk.split(doc)?
 
 ### Office, web and text formats
 
+The tables below show the original benchmark from beta.1 and beta.2. Beta.6 changes how folders, pictures,
+LaTeX, patents and OpenDocument files are processed. We have not repeated the full benchmark for beta.6.
+
 <!-- benchmark: written by bench/run.py -->
 | Files per second | Docling | Bloodling | |
 |---|---:|---:|---:|
@@ -186,8 +190,7 @@ Times and memory are medians of 5 to 10 runs after a warm-up. Install size is me
 one. The commit they name is from before this repository was published with a single first commit. It has the code of
 beta.1 and beta.2. beta.3 took 0.5% more time and 2% more memory than beta.2 on the same kinds of files. beta.4 ran as
 many processor instructions as beta.3, to within 4% for every format and for the large files, and took the same memory.
-This version runs as many as beta.4, to within about 1% for the four largest test files of each format. The program has grown
-from 6.1 to 7.3 MB.
+Beta.5 ran as many as beta.4, to within about 1% for the four largest test files of each format.
 
 What to know about these numbers:
 
@@ -209,6 +212,9 @@ of memory. The first time it also downloads Docling, its test files and the real
 the documents with Docling once.
 
 ### PDF files and scans
+
+The timings and article scores in this section are for **beta.5**. Beta.6 changes how some table rows, divided
+words and headings are read. See the [changelog](CHANGELOG.md) for the details.
 
 <!-- pdf benchmark: written by bench/run.py -->
 | | Docling | Docling, RapidOCR | Bloodling | Bloodling, RapidOCR | Bloodling `--fast` |

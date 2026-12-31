@@ -8,8 +8,10 @@ namespace docling.latex
 priv fn expand_math(mut c: Conv, s: str) -> str fails { docling.Error } {
     let result = s.clone()
     // A paper can have hundreds of definitions and thousands of formulas, so most pairs must cost next to nothing.
-    let used = command_bits(result)
-    if c.defs.items.is_empty() || used == 0 { return result }
+    if c.defs.items.is_empty() { return result }
+    let pairs: [u64; 64] = [0; 64]
+    let used = command_bits(result, mut pairs)
+    if used == 0 { return result }
     for _ in 0..10 {
         if c.exhausted { break }
         charge(mut c,c.defs.items.len()/16+1)?
@@ -21,6 +23,8 @@ priv fn expand_math(mut c: Conv, s: str) -> str fails { docling.Error } {
             let key = c.defs.items[k].name
             let value = c.defs.items[k].value
             charge(mut c,result.len()+1)?
+            // Keep the old work limit even when the pair rules out a match.
+            if pairs[bits.trailing_zeros()] & bits != bits { continue }
             let b: [u8] = result
             let start: u64 = 0
             let at: u64 = 0
@@ -42,7 +46,7 @@ priv fn expand_math(mut c: Conv, s: str) -> str fails { docling.Error } {
                 out.push(result[start..])
                 if out != result { changed = true }
                 result = out
-                used = command_bits(result)
+                used = command_bits(result, mut pairs)
             }
         }
         if !changed { break }

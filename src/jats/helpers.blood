@@ -27,6 +27,12 @@ pub fn eq_bytes(a: [u8], b: [u8]) -> bool {
 /// Python `" ".join(text.split())` (splits on any Unicode whitespace run).
 pub fn normalize_whitespace(s: [u8]) -> std.bytes.Bytes {
     let out = std.bytes.Bytes.with_capacity(s.len())
+    if (try std.bytes.validate_utf8(s)) is .Ok(_) {
+        docling.text.push_collapsed(mut out, docling.text.trim(s))
+        return out
+    }
+    // On damaged input the old decoder can consume a space as part of
+    // another character. Keep those boundaries, even at a truncated tail.
     let i: u64 = 0
     let first = true
     while i < s.len() {
@@ -40,7 +46,7 @@ pub fn normalize_whitespace(s: [u8]) -> std.bytes.Bytes {
         }
         if !first { out.push_byte(' ') }
         first = false
-        out.push_bytes(s[start..i])
+        out.push_bytes(s[start..std.num.min(i, s.len())])
     }
     out
 }

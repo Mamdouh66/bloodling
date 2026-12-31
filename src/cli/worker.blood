@@ -83,10 +83,17 @@ fn thread_count(a: Args) -> u64 needs { std.tasks.Tasks } {
     match a.threads { .Some(n) if n > 0 => n, _ => std.tasks.Tasks.width() }
 }
 
+/// Writing many files into one output folder at the same time contends on the folder's
+/// directory lock, so cap concurrent atomic writes.
+priv const MAX_WRITERS: u64 = 4
+
+priv fn write_limit(threads: u64) -> u64 { std.num.max(std.num.min(threads, MAX_WRITERS), 1) }
+
 priv fn worker(a: Args, jobs: [Job], formats: [Wanted], renderer: str, tokenizer: Option<docling.chunk.Tokenizer>) -> u8 needs { System, std.sys.Fs, std.sys.Stdio, std.tasks.Tasks, std.os.Libc, std.sys.Process, std.sys.Clock, std.sys.Env } {
     let threads = thread_count(a)
     let stop = std.sync.Atomic.new(false)
     let pipe = std.sync.Mutex.new(false)
+    let writes = std.sync.Semaphore.new(write_limit(threads))
     // All threads share the processes with models.
     let tools = PdfTools.new(a, jobs)
     tools.models.readers.to_come.store(jobs.len(), .Relaxed)
@@ -96,7 +103,7 @@ priv fn worker(a: Args, jobs: [Job], formats: [Wanted], renderer: str, tokenizer
             if (try report(k, .None)) is .Err(_) { failed = true }
         }
         let o = if stop.load(.Relaxed) { Outcome { error: "skipped" } }
-            else { one(a, formats, jobs[k], a.output == "-", false, renderer, tools, tokenizer) }
+            else { one(a, formats, jobs[k], a.output == "-", false, renderer, tools, tokenizer, writes) }
         if a.abort && !o.error.is_empty() { stop.store(true, .Relaxed) }
         pipe.with { mut failed =>
             if (try report(k, .Some(move o))) is .Err(_) {

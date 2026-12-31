@@ -520,9 +520,8 @@ priv fn attach_mhtml_images(
         doc.images[i].dpi = if density >= 1.0 && density < 1e9 { density.to_u32() } else { docling.image.DPI }
         doc.images[i].width = w.to_f64()
         doc.images[i].height = h.to_f64()
-        doc.images[i].blob = doc.blobs.len().to_u32()
+        doc.images[i].blob = doc.add_blob(move bytes)
         doc.images[i].uri = docling.doc.NO_SPAN
-        doc.blobs.push(move bytes)
         loaded[i] = i.to_u32()
     }
     for k in 0..doc.nodes.len() {

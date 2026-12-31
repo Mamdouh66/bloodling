@@ -243,6 +243,7 @@ priv fn read_table(file: File, page: Page, mut layout: Layout, id: u32, raster: 
         for i in 0..words.len() { words[i].rect = words[i].rect.scaled(share) }
         let grid = models.table(raster, box, words, file.pace)? ?? fail Late {}
         if !grid.is_sound() { fail docling.Error.Unsupported { what: "a table, because the model process gave cells outside of it" } }
+        if grid.rows > 0 && ruled_rows(grid, words, page.rules, share) is .Some(fixed) { grid = move fixed }
         for i in 0..grid.cells.len() {
             grid.cells[i].rect = grid.cells[i].rect.scaled_back(share)
             if !grid.cells[i].rect.is_possible() { fail docling.Error.Unsupported { what: "a table, because the model process gave cells far away from the page" } }

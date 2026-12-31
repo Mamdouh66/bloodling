@@ -185,30 +185,35 @@ priv fn Builder.add_table(b: Builder, mut doc: docling.doc.Doc, p: Part, parent:
 /// Append `p`, which goes on where the paragraph `first` ended, in the next column or on the next page.
 priv fn Builder.append(b: Builder, mut doc: docling.doc.Doc, id: u32, first: Part, p: Part) {
     let text = doc.get(doc.nodes[id.to_u64()].text).to_vec()
-    let before = docling.text.count_chars(text)
-    b.locate(mut doc, id, p.page, p.rect, before + 1, before + 1 + docling.text.count_chars(p.text))
     let more: [u8] = p.text
     let last = char_before(text, text.len())
     let next = docling.text.char_at(more, 0)
     let out = std.bytes.Bytes.with_capacity(text.len() + more.len() + 1)
-    let belongs = last == '-' && hyphen_belongs(text, next)
-    if last == 0xAD || (last == '-' && !belongs && is_lower(next)) {
-        out.push_bytes(text[..text.len() - (if last == 0xAD { 2 } else { 1 })])
+    let width = hyphen_bytes(last)
+    let belongs = width > 0 && hyphen_belongs(text[..text.len() - width], next)
+    if last == 0xAD || (width > 0 && !belongs && is_lower(next)) {
+        out.push_bytes(text[..text.len() - (if last == 0xAD { 2 } else { width })])
+        // The previous source span loses one character, regardless of its byte width.
+        let head = doc.nodes[id.to_u64()].prov
+        let tail = doc.provs[head.to_u64()].last
+        doc.provs[tail.to_u64()].to -= 1
     } else {
         out.push_bytes(text)
         if !belongs { out.push_byte(' ') }
     }
+    let start = docling.text.count_chars(out)
+    b.locate(mut doc, id, p.page, p.rect, start, start + docling.text.count_chars(more))
     out.push_bytes(more)
     doc.set_text(id, out)
     doc.set_orig(id, out)
     if p.href != first.href { doc.nodes[id.to_u64()].href = docling.doc.NO_SPAN }
 }
 
-/// Whether the hyphen at the end of `text` is part of the word: after a single letter, before a digit, or after an
+/// Whether the hyphen after `text` is part of the word: after a single letter, before a digit, or after an
 /// abbreviation that goes on in small letters.
 priv fn hyphen_belongs(text: [u8], next: u32) -> bool {
-    let end = text.len() - 1
+    let end = text.len()
     if end == 0 || !docling.unicode.is_word(char_before(text, end)) { return false }
-    let (_, word) = end_words(text[..end]) ?? return false
+    let (_, word) = end_words(text) ?? return false
     docling.text.count_chars(word) == 1 || docling.unicode.is_decimal(next) || (is_upper(char_before(text, end)) && is_lower(next))
 }

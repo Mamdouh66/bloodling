@@ -45,6 +45,10 @@ priv const PLAIN_STYLE: Style = Style { href: docling.doc.NO_SPAN }
 
 /// Convert a Markdown file.
 pub fn convert(data: [u8], info: docling.Info) -> docling.doc.Doc fails { docling.Error } {
+    read(data, info, true)?
+}
+
+fn read(data: [u8], info: docling.Info, with_hash: bool) -> docling.doc.Doc fails { docling.Error } {
     if data.len() > 0x2000_0000 { fail docling.Error.TooLarge { what: "Markdown over 512 MB" } }
     let text = prepare(data)?
     let buf = text.view_of()
@@ -64,17 +68,17 @@ pub fn convert(data: [u8], info: docling.Info) -> docling.doc.Doc fails { doclin
         convert_block(mut c, t, id, docling.doc.BODY, NONE)?
         id = t.blocks[id.to_u64()].next
     }
-    if c.html.len() > 0 { return through_html(c, data, info)? }
+    if c.html.len() > 0 { return through_html(c, data, info, with_hash)? }
     let Conv { doc, .. } = move c
     doc
 }
 
 /// Convert a document that has HTML blocks. Upstream writes the whole document as a web page and reads that.
-priv fn through_html(c: Conv, data: [u8], info: docling.Info) -> docling.doc.Doc fails { docling.Error } {
+priv fn through_html(c: Conv, data: [u8], info: docling.Info, with_hash: bool) -> docling.doc.Doc fails { docling.Error } {
     let pictures = "data:application/x-docling-md-picture,${std.enc.hex_str(std.crypto.sha256(data))}/"
     let page = docling.webpage.write_raw(c.doc, c.html, pictures)?
     let doc = docling.doc.Doc.new(info.stem())
-    let hash = docling.hash_of(page.view_of())
+    let hash = if with_hash { docling.hash_of(page.view_of()) } else { 0 }
     doc.origin = .Some(docling.doc.Origin { mime: "text/html", hash, filename: info.filename.clone() })
     docling.html.fill(move doc, page.view_of(), docling.html.Options { title: false, furniture: false })?
 }

@@ -196,7 +196,7 @@ priv fn run(a: Args, args: [str], given: [Job], renderer: str) -> u8 needs { Sys
     let outcomes: Vec<Outcome> = []
     if jobs.len() == 1 {
         let tools = PdfTools.new(a, jobs)
-        outcomes.push(one(a, formats, jobs[0], to_stdout, to_stdout, renderer, tools, tokenizer))
+        outcomes.push(one(a, formats, jobs[0], to_stdout, to_stdout, renderer, tools, tokenizer, std.sync.Semaphore.new(1)))
         (move tools).close()
     } else if jobs.len() > 1 {
         for _ in jobs { outcomes.push(Outcome {}) }

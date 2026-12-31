@@ -59,11 +59,15 @@ pub fn Format.from_name(s: str) -> Format {
 /// Convert a document. `path` gives the file name and the folder; the file is not read again. PDF files and
 /// images need helper processes and have an entry point of their own, `docling.pdf.convert`.
 pub fn convert(data: [u8], path: str, format: Format) -> docling.doc.Doc fails { Error } {
+    read(data, path, format, true)?
+}
+
+priv fn read(data: [u8], path: str, format: Format, with_hash: bool) -> docling.doc.Doc fails { Error } {
     let info = Info { filename: file_name(path).to_owned(), dir: std.path.parent(path) ?? "" }
     let d = match format {
         .Docx => docling.docx.convert(data, info)?,
         .Html => docling.html.convert(data, info)?,
-        .Md => docling.md.convert(data, info)?,
+        .Md => docling.md.read(data, info, with_hash)?,
         .Epub => docling.epub.convert(data, info)?,
         .Pptx => docling.pptx.convert(data, info)?,
         .Xlsx => docling.xlsx.convert(data, info)?,
@@ -83,7 +87,7 @@ pub fn convert(data: [u8], path: str, format: Format) -> docling.doc.Doc fails {
         .Pdf | .Image => fail Error.Unsupported { what: "PDF files and images here. Use docling.pdf.convert" },
         .Unknown => fail Error.Unsupported { what: "this format" },
     }
-    if !(format is .Json) && d.origin is .Some(o) && o.hash == 0 { d.set_hash(hash_of(data)) }
+    if with_hash && !(format is .Json | .Odf) && d.origin is .Some(o) && o.hash == 0 { d.set_hash(hash_of(data)) }
     check_size(d)?
     d
 }
@@ -101,7 +105,10 @@ fn check_size(d: docling.doc.Doc) fails { Error } {
 
 /// The hash of a file in the JSON export: the low 64 bits of its SHA-256.
 pub fn hash_of(data: [u8]) -> u64 {
-    let digest = std.crypto.sha256(data)
+    origin_hash(std.crypto.sha256(data))
+}
+
+fn origin_hash(digest: [u8]) -> u64 {
     let hash: u64 = 0
     for i in 24u64..32u64 { hash = (hash << 8) | digest[i].to_u64() }
     hash
@@ -119,7 +126,14 @@ pub fn file_name(path: str) -> view str {
 /// point above never opens the input folder.
 pub fn convert_path(data: [u8], path: str, format: Format, renderer: str) -> docling.doc.Doc
     needs { std.sys.Fs, std.os.Libc, std.sys.Process } fails { Error } {
-    if format != .Latex { return convert(data,path,format)? }
+    convert_for_output(data, path, format, renderer, true)?
+}
+
+/// Only internal exporters can omit the origin hash. Both public entry points
+/// return complete documents, since their callers can export JSON later.
+fn convert_for_output(data: [u8], path: str, format: Format, renderer: str, with_hash: bool) -> docling.doc.Doc
+    needs { std.sys.Fs, std.os.Libc, std.sys.Process } fails { Error } {
+    if format != .Latex { return read(data, path, format, with_hash)? }
     let info = Info { filename: file_name(path).to_owned(), dir: std.path.parent(path) ?? "." }
     let files = docling.latex.resources(data,if info.dir.is_empty() { "." } else { info.dir },renderer)?
     let d = docling.latex.convert_with(data,info,docling.latex.Options { resources: files })?

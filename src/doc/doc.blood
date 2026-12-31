@@ -268,6 +268,8 @@ pub struct Doc {
     pub graphs: Vec<Graph>
     /// Next `ord` for each kind.
     priv counts: [u32; 11]
+    priv blob_seed: u64 = 0
+    priv blob_hashes: Vec<u64> = []
 }
 
 pub fn Doc.new(name: str) -> Doc {
@@ -504,10 +506,30 @@ pub fn Doc.picture(mut d: Doc, parent: u32) -> u32 {
     d.add(Node { kind: .Picture, label: .Picture, layer: .Body }, parent)
 }
 
+/// Store image bytes once, returning the existing index when identical bytes are already stored.
+pub fn Doc.add_blob(mut d: Doc, move bytes: Vec<u8>) -> u32 {
+    if d.blobs.len() == 0 {
+        d.blobs.push(move bytes)
+        return 0
+    }
+    if d.blob_hashes.is_empty() {
+        d.blob_seed = std.hash.wyhash(d.blobs[0], d.name.len())
+        d.blob_hashes.push(std.hash.wyhash(d.blobs[0], d.blob_seed))
+    }
+    let h = std.hash.wyhash(bytes, d.blob_seed)
+    for i in 0..d.blob_hashes.len() {
+        if d.blob_hashes[i] == h && std.bytes.eq(d.blobs[i], bytes) { return i.to_u32() }
+    }
+    let at = d.blobs.len().to_u32()
+    d.blobs.push(move bytes)
+    // Cap the linear hash table so hostile documents with thousands of distinct pictures stay linear.
+    if d.blob_hashes.len() < 256 { d.blob_hashes.push(h) }
+    at
+}
+
 /// Attach encoded image bytes to a picture.
 pub fn Doc.set_image(mut d: Doc, id: u32, move bytes: Vec<u8>, mime: [u8], width: f64, height: f64, dpi: u32) {
-    let blob = d.blobs.len().to_u32()
-    d.blobs.push(bytes)
+    let blob = d.add_blob(move bytes)
     let m = d.put(mime)
     let at = d.images.len().to_u32()
     d.images.push(Image { mime: m, dpi, width, height, blob })

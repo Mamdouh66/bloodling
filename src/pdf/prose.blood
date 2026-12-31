@@ -62,6 +62,11 @@ priv fn stripped(lines: [TextCell], ids: [u32]) -> Vec<[u8]> from { lines } {
     kept
 }
 
+/// Bytes of a hyphen at a line break. Some publishers use the nonbreaking glyph even to divide a word.
+fn hyphen_bytes(c: u32) -> u64 {
+    match c { '-' => 1, 0x2010 | 0x2011 => 3, _ => 0 }
+}
+
 /// The text of a paragraph. Lines join with a space, or without the hyphen that splits a word between them.
 fn join_lines(lines: [TextCell], ids: [u32]) -> str {
     let parts = stripped(lines, ids)
@@ -69,13 +74,15 @@ fn join_lines(lines: [TextCell], ids: [u32]) -> str {
     for i in 0..parts.len() {
         let s = parts[i]
         if i + 1 == parts.len() { out.push_bytes(s); break }
-        if s[s.len() - 1] != '-' {
+        let width = hyphen_bytes(char_before(s, s.len()))
+        if width == 0 {
             out.push_bytes(s)
             out.push_byte(' ')
             continue
         }
-        let attached = s.len() > 1 && docling.unicode.is_alnum(char_before(s, s.len() - 1))
-        out.push_bytes(if attached && splits_word(s, parts[i + 1]) { s[..s.len() - 1] } else { s })
+        let end = s.len() - width
+        let attached = end > 0 && docling.unicode.is_alnum(char_before(s, end))
+        out.push_bytes(if attached && splits_word(s, parts[i + 1]) { s[..end] } else { s })
         if !attached { out.push_byte(' ') }
     }
     tidy(out)

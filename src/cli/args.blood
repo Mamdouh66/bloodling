@@ -57,7 +57,7 @@ pub enum Device {
 @derive(cli.Command)
 @cli.Command(
     name: "bloodling"
-    version: "bloodling 0.1.0-beta.5"
+    version: "bloodling 0.1.0-beta.6"
     after_help: "Reads DOCX, PPTX, XLSX, ODT, ODS, ODP, HTML, MHTML, EPUB, Markdown, AsciiDoc, LaTeX, CSV, WebVTT, JATS and USPTO XML,\nemail (EML, MSG), calendars (ICS), Box notes, DoclingDocument JSON, PDF and images (PNG, JPEG, TIFF, WebP, BMP, GIF).\n\n'bloodling models download' gets what PDF files and images need. No other command uses the network."
 )
 pub struct Args {

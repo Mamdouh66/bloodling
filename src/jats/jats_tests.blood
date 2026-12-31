@@ -195,3 +195,16 @@ test "a footnote in a JATS table cell joins the text before it, and a paragraph 
     for c in d.cells { texts.push_bytes(d.get(c.text)); texts.push_byte('|') }
     assert std.bytes.eq(texts.view_of(), "au|a u|au b|a  b|")
 }
+
+test "JATS and patent whitespace follows Python across UTF-8 boundaries" {
+    let s = "\u{a0}\u{1f}one  two\u{85}\u{1680}\u{200a}日本\u{2028}\u{2029}\u{202f}\u{205f}é\u{3000}"
+    assert std.bytes.eq(normalize_whitespace(s).view_of(), "one two 日本 é")
+    assert normalize_whitespace("\u{a0}\t \u{2000}").is_empty()
+}
+
+test "damaged UTF-8 keeps the old character boundaries in normalized text" {
+    // A continuation in place of a lead byte absorbs the next byte.
+    assert std.bytes.eq(normalize_whitespace(b" x\x81 y ").view_of(), b"x\x81 y")
+    assert std.bytes.eq(normalize_whitespace(b"a\xc0\xa0b").view_of(), "a b")
+    assert std.bytes.eq(normalize_whitespace(b"a \xe2\x80").view_of(), b"a \xe2\x80")
+}

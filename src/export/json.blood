@@ -29,6 +29,7 @@ struct Writer {
     /// The output went over the limit, or its receiver wants no more.
     over: bool = false
     stopped: bool = false
+    uris: docling.image.DataUris = docling.image.DataUris {}
 }
 
 priv const SPACES: [u8; 64] = b"                                                                "
@@ -406,7 +407,7 @@ priv fn Writer.image(mut w: Writer, d: docling.doc.Doc, depth: u64, at: u32) {
         push_string(mut w.out, d.get(im.uri))
     } else {
         w.out.push_byte('"')
-        docling.image.push_data_uri(mut w.out, d.blobs[im.blob.to_u64()])
+        w.uris.push(mut w.out, d, im.blob)
         w.out.push_byte('"')
     }
     w.line(depth)
@@ -837,6 +838,7 @@ pub fn write(d: docling.doc.Doc, opts: Options) -> std.bytes.Bytes fails { docli
     let w = Writer {
         out: std.bytes.Bytes.with_capacity(4096 + std.num.min(d.pool.len() * 3 + d.nodes.len() * 512 + d.cells.len() * 1024, 268_435_456))
         opts
+        uris: docling.image.DataUris.new(d, true)
     }
     w.document(d, |_piece| true)
     let _ = w.flush_piece(|_piece| true)
@@ -848,7 +850,7 @@ pub fn write(d: docling.doc.Doc, opts: Options) -> std.bytes.Bytes fails { docli
 /// Write the document as JSON in pieces, without having all of it in memory: the JSON of a large table is about a
 /// hundred times as long as its text. `sink` returns false to stop. The result is false if it did.
 pub fn stream(d: docling.doc.Doc, opts: Options, sink: |[u8]| -> bool) -> bool fails { docling.Error } {
-    let w = Writer { out: std.bytes.Bytes.with_capacity(PIECE + PIECE / 4), opts, whole: false }
+    let w = Writer { out: std.bytes.Bytes.with_capacity(PIECE + PIECE / 4), opts, whole: false, uris: docling.image.DataUris.new(d, true) }
     w.document(d, sink)
     let done = w.flush_piece(sink)
     if w.over { fail docling.too_long() }

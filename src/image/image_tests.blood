@@ -115,3 +115,65 @@ test "PNG: bytes behind the picture are ignored, and a wrong checksum in front o
     for b in png.view_of()[33..] { text.push(b) }
     assert size(png) == .Some((1, 1)) && size(text) == .None
 }
+
+test "DataUris caches repeated blobs, skips unique ones, and drops copies after the last use" {
+    let a = tiff(2, 1, 8, 1, 1, 1, 1, b"\x01\x02")
+    let b = tiff(2, 1, 8, 1, 1, 1, 1, b"\x03\x04")
+
+    // Unique pictures only: nothing is cached.
+    let uniq = docling.doc.Doc.new("u")
+    let u1 = uniq.add(docling.doc.Node { kind: .Picture, label: .Picture, layer: .Body }, docling.doc.BODY)
+    let u2 = uniq.add(docling.doc.Node { kind: .Picture, label: .Picture, layer: .Body }, docling.doc.BODY)
+    assert attach(mut uniq, u1, a.clone(), DPI) != docling.doc.NONE
+    assert attach(mut uniq, u2, b.clone(), DPI) != docling.doc.NONE
+    assert DataUris.new(uniq, false).cached.is_empty()
+
+    // Shared image index, a second attach with identical bytes (same blob), and a same-size distinct picture.
+    let d = docling.doc.Doc.new("r")
+    let p1 = d.add(docling.doc.Node { kind: .Picture, label: .Picture, layer: .Body }, docling.doc.BODY)
+    let img1 = attach(mut d, p1, a.clone(), DPI)
+    let p2 = d.add(docling.doc.Node { kind: .Picture, label: .Picture, layer: .Body }, docling.doc.BODY)
+    d.nodes[p2.to_u64()].image = img1
+    let p3 = d.add(docling.doc.Node { kind: .Picture, label: .Picture, layer: .Body }, docling.doc.BODY)
+    let img3 = attach(mut d, p3, a.clone(), DPI)
+    let p4 = d.add(docling.doc.Node { kind: .Picture, label: .Picture, layer: .Body }, docling.doc.BODY)
+    let img4 = attach(mut d, p4, b.clone(), DPI)
+    let ba = d.images[img1.to_u64()].blob
+    let bb = d.images[img4.to_u64()].blob
+    assert d.images[img3.to_u64()].blob == ba && bb != ba && d.blobs.len() == 2
+
+    let want_a = std.bytes.Bytes.new()
+    push_data_uri(mut want_a, a)
+    let want_b = std.bytes.Bytes.new()
+    push_data_uri(mut want_b, b)
+
+    let cache = DataUris.new(d, false)
+    let o1 = std.bytes.Bytes.new()
+    cache.push(mut o1, d, ba)
+    assert std.bytes.eq(o1.view_of(), want_a.view_of()) && cache.cached[ba.to_u64()].len() == want_a.len() && cache.remaining[ba.to_u64()] == 2
+    let o2 = std.bytes.Bytes.new()
+    cache.push(mut o2, d, ba)
+    assert std.bytes.eq(o2.view_of(), want_a.view_of()) && cache.cached[ba.to_u64()].len() == want_a.len() && cache.remaining[ba.to_u64()] == 1
+    let o3 = std.bytes.Bytes.new()
+    cache.push(mut o3, d, ba)
+    assert std.bytes.eq(o3.view_of(), want_a.view_of()) && cache.cached[ba.to_u64()].len() == 0 && cache.remaining[ba.to_u64()] == 0
+    // An extra emit past the counted references encodes again without underflowing or re-caching.
+    let o3_extra = std.bytes.Bytes.new()
+    cache.push(mut o3_extra, d, ba)
+    assert std.bytes.eq(o3_extra.view_of(), want_a.view_of()) && cache.cached[ba.to_u64()].len() == 0 && cache.remaining[ba.to_u64()] == 0
+    let o4 = std.bytes.Bytes.new()
+    cache.push(mut o4, d, bb)
+    assert std.bytes.eq(o4.view_of(), want_b.view_of()) && cache.cached[bb.to_u64()].len() == 0
+
+    let md = docling.markdown.write(d, docling.markdown.Options { images: .Embedded })?
+    let html = docling.webpage.write(d, docling.webpage.Options { embed_images: true })?
+    let js = docling.json.write(d, docling.json.Options { ascii: true })?
+    let streamed = std.bytes.Bytes.new()
+    assert docling.json.stream(d, docling.json.Options { ascii: true }, |piece| { streamed.push_bytes(piece); true })?
+    assert std.bytes.eq(js.view_of(), streamed.view_of())
+    let wa = want_a.to_str() ?? ""
+    let wb = want_b.to_str() ?? ""
+    assert (md.to_str() ?? "").contains(wa) && (md.to_str() ?? "").contains(wb)
+    assert (html.to_str() ?? "").contains(wa) && (html.to_str() ?? "").contains(wb)
+    assert (js.to_str() ?? "").contains(wa) && (js.to_str() ?? "").contains(wb)
+}

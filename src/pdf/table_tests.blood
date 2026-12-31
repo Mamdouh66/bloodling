@@ -85,3 +85,26 @@ test "cells outside of the table, or far too many rows, are refused" {
     }
     assert !Grid { rows: most, cols: 1, cells: [GridCell { rect: NOWHERE, row: 0, col: 0, row_span: most }] }.is_sound()
 }
+
+test "full rules repair merged and split rows only when each band is one complete line" {
+    let words = all_of([row(10.0, [(10.0, "Name"), (80.0, "Age")]), row(30.0, [(10.0, "Ada"), (80.0, "34")]), row(50.0, [(10.0, "Ali"), (80.0, "40")])])
+    let rules = [rule(0.0, 140.0, 25.0), rule(0.0, 140.0, 45.0)]
+    let g = Grid { rows: 2, cols: 2, cells: [], words: [0, 1, 2, 3, 2, 3] }
+    for i in 0u32..4 { g.cells.push(GridCell { rect: NOWHERE, row: i / 2, col: i % 2, column_header: i < 2 }) }
+    let fixed = ruled_rows(g, words, rules, (1.0, 1.0)) ?? g.clone()
+    assert fixed.rows == 3 && fixed.cells[0].column_header && fixed.cells[4].row == 2
+    assert fill_cells(fixed, words).texts == ["Name", "Age", "Ada", "34", "Ali", "40"]
+    assert ruled_rows(g, words, [rules[0], rule(0.0, 60.0, 45.0)], (1.0, 1.0)).is_none()
+    assert ruled_rows(g, words, [rules[0], rule(0.0, 140.0, 35.0)], (1.0, 1.0)).is_none()
+    g.cells[2].row_span = 2
+    assert ruled_rows(g, words, rules, (1.0, 1.0)).is_none()
+    g.cells[2].row_span = 1
+    g.rows = 4
+    g.cells[3].row = 2
+    for col in 0u32..2 { g.cells.push(GridCell { rect: NOWHERE, row: 3, col }) }
+    g.words = [0, 1, 2, 3, 4, 5]
+    let joined = ruled_rows(g, words, rules, (1.0, 1.0)) ?? g.clone()
+    assert joined.rows == 3 && joined.cells[2].row == 1 && joined.cells[3].row == 1
+    g.words[3] = docling.doc.NONE
+    assert ruled_rows(g, words, rules, (1.0, 1.0)).is_none()
+}

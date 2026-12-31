@@ -267,3 +267,28 @@ test "page numbers become ranges" {
     for i in 0u32..15 { odd.push(2 * i + 1) }
     assert page_list(odd) == "pages 1, 3, 5, 7, 9, 11, 13, 15, 17, 19 and 5 more"
 }
+
+test "a JSON or chunk target anywhere in the output list needs the source hash" {
+    assert !needs_hash([]) && !needs_hash([.Text, .Html, .Markdown])
+    assert needs_hash([.Markdown, .Json]) && needs_hash([.Chunks, .Text])
+}
+
+test "atomic writes are capped and release permits after errors" {
+    assert write_limit(0) == 1 && write_limit(1) == 1 && write_limit(2) == 2 && write_limit(4) == 4 && write_limit(14) == MAX_WRITERS
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("out")?
+        let writes = std.sync.Semaphore.new(1)
+        assert write_output(writes, "missing/a.md", b"hello") == "cannot write missing/a.md"
+        assert writes.available_permits() == 1
+        assert write_output(writes, "out/a.md", b"hello").is_empty()
+        assert writes.available_permits() == 1
+        assert std.sys.Fs.read_text("out/a.md")? == "hello"
+        let d = docling.convert(b"hello", "a.md", .Md)?
+        assert stream_json(d, "missing/a.json", docling.MAX_OUTPUT, writes) == "cannot write missing/a.json"
+        assert writes.available_permits() == 1
+        assert stream_json(d, "out/a.json", docling.MAX_OUTPUT, writes).is_empty()
+        assert writes.available_permits() == 1
+        assert stream_json(d, "out/small.json", 1, writes).starts_with("too large:")
+        assert writes.available_permits() == 1
+    }
+}

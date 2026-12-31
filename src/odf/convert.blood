@@ -25,7 +25,12 @@ pub fn convert(data: [u8], info: docling.Info) -> docling.doc.Doc fails { doclin
         .None => (false, docling.xml.parse(mut names, b"<empty/>".to_vec(), docling.xml.Options {})?),
     }
 
-    let sip_key = derive_sip_key(data)
+    // The style maps need a key even for plain text. Use the other end of
+    // the origin digest so the archive is read only once for both purposes.
+    let digest = std.crypto.sha256(data)
+    let key: [u8; 16] = [0; 16]
+    for i in 0u64..16u64 { key[i] = digest[i] }
+    let sip_key = std.crypto.SipKey.from_bytes(key)
     let idx = build_style_index(content, has_styles, styles, has_manifest, manifest_dom, on, sip_key)
     let del_c: Vec<bool> = Vec.filled(content.len().to_u64(), false)
     let del_s: Vec<bool> = Vec.filled(styles.len().to_u64(), false)
@@ -78,7 +83,7 @@ pub fn convert(data: [u8], info: docling.Info) -> docling.doc.Doc fails { doclin
     }
 
     let doc = docling.doc.Doc.new(doc_name)
-    doc.origin = .Some(docling.doc.Origin { mime: mime_str, hash: 0, filename: fname })
+    doc.origin = .Some(docling.doc.Origin { mime: mime_str, hash: docling.origin_hash(digest), filename: fname })
 
     if kind == 1 {
         // Upstream takes the first element, whatever its name is.
